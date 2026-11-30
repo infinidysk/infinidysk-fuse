@@ -35,7 +35,7 @@ async-process = { version = "2.5.0", optional = true }
 bytes = "1.11.1"
 futures-util = { version = "0.3.32", features = ["sink"] }
 libc = "0.2.183"
-nix = { version = "0.31.2", default-features = false, features = ["fs", "mount", "user"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs", "mount", "user"] }
 slab = "0.4.12"
 tracing = "0.1.44"
 trait-make = "0.1"
@@ -49,7 +49,7 @@ optional = true
 
 # The macOS mount always receives the device descriptor over a socket.
 [target.'cfg(target_os = "macos")'.dependencies]
-nix = { version = "0.31.2", default-features = false, features = ["socket"] }
+nix = { version = "0.32.0", default-features = false, features = ["socket"] }
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
