@@ -49,7 +49,7 @@ optional = true
 
 # The macOS mount always receives the device descriptor over a socket.
 [target.'cfg(target_os = "macos")'.dependencies]
-nix = { version = "0.31.2", default-features = false, features = ["socket"] }
+nix = { version = "0.32.0", default-features = false, features = ["socket"] }
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
