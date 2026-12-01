@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.12.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.11.0...v0.12.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **session:** atomic O_TRUNC, export support, POSIX ACLs, symlink caching and macOS case-insensitive names are no longer negotiated by default, and default_permissions(true) no longer enables POSIX ACLs. Enable the matching MountOptions setter to keep a capability.
+
+### Features
+
+* **session:** negotiate INIT capabilities only when opted in ([#69](https://github.com/infinidysk/infinidysk-fuse/issues/69)) ([7779c24](https://github.com/infinidysk/infinidysk-fuse/commit/7779c24bca586e26d14991b576f939af47a12314)), closes [#20](https://github.com/infinidysk/infinidysk-fuse/issues/20)
+
+
+### Bug Fixes
+
+* **connection:** spawned child processes no longer inherit the fuse device ([#68](https://github.com/infinidysk/infinidysk-fuse/issues/68)) ([5426901](https://github.com/infinidysk/infinidysk-fuse/commit/54269017deaddf7ccae9e5ff5b92f89fcd3a7f6d))
+* **deps:** bump nix from 0.31.3 to 0.32.0 ([#72](https://github.com/infinidysk/infinidysk-fuse/issues/72)) ([1e79900](https://github.com/infinidysk/infinidysk-fuse/commit/1e799003a615701b3b1783693e4022afd272ef7e))
+* **deps:** bump the cargo-minor-patch group with 4 updates ([#71](https://github.com/infinidysk/infinidysk-fuse/issues/71)) ([c13f47b](https://github.com/infinidysk/infinidysk-fuse/commit/c13f47b2ed2d722ab0a6bd43cdc35d9cba4f521d))
+* **deps:** raise libc minimum to 0.2.186 for nix 0.32 ([#73](https://github.com/infinidysk/infinidysk-fuse/issues/73)) ([d092e3b](https://github.com/infinidysk/infinidysk-fuse/commit/d092e3bc69a28834e3e64d470c7085e91b2edd79))
+
 ## [0.11.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.10.1...v0.11.0) (2026-11-19)
 
 
