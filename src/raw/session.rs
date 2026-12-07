@@ -598,7 +598,7 @@ impl MountHandleInner {
             }
             UnmountOutcome::Refused(err) | UnmountOutcome::UnknownOwnership { err, .. } => Err(err),
         };
-        match session {
+        let result = match session {
             Err(err) => {
                 if let Err(unmount_err) = unmounted {
                     error!(%unmount_err, "unmount after a session error failed");
@@ -606,7 +606,16 @@ impl MountHandleInner {
                 Err(err)
             }
             Ok(()) => unmounted,
+        };
+        if let Some(path) = self.mount_target.path() {
+            debug!(
+                path = %path.display(),
+                on_drop,
+                ok = result.is_ok(),
+                "mount teardown finished"
+            );
         }
+        result
     }
 
     /// Waits up to [`READER_EXIT`] until no blocking read runs.
@@ -788,7 +797,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", canonical_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
@@ -838,7 +847,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", canonical_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
@@ -882,7 +891,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             self.mount_options.flags(),
             Some(options.as_os_str()),
         ) {
-            error!("mount {:?} failed", canonical_path);
+            error!(path = %canonical_path.display(), %err, "mount failed");
 
             return Err(err.into());
         }
@@ -900,7 +909,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", canonical_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
@@ -935,7 +944,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             debug!("mount options {:?}", &nmount);
 
             if let Err(err) = nmount.nmount(self.mount_options.flags()) {
-                error!("mount {} failed: {}", canonical_path.display(), err);
+                error!(path = %canonical_path.display(), %err, "mount failed");
 
                 return Err(std::io::Error::from(err));
             }
@@ -950,7 +959,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", canonical_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
