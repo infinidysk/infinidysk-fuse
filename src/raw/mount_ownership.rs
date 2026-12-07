@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 #[cfg(test)]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 /// Canonicalizes `path` before mounting, while it is still an ordinary local directory.
 pub(crate) fn canonicalize_mount_path(path: &Path) -> io::Result<PathBuf> {
@@ -80,6 +82,16 @@ impl MountTarget {
             MountTarget::Mock(mock) => mock.try_unmount(),
         }
     }
+
+    /// Asynchronously waits up to `limit` for macOS mount identity capture to finish.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn wait_for_capture(&self, limit: Duration) {
+        match self {
+            MountTarget::Os(os) => os.wait_for_capture(limit).await,
+            #[cfg(test)]
+            MountTarget::Mock(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +151,11 @@ impl OsMount {
     #[cfg(not(target_os = "linux"))]
     fn try_unmount(&self) -> UnmountOutcome {
         self.inner.try_unmount()
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn wait_for_capture(&self, limit: Duration) {
+        self.inner.wait_for_capture(limit).await;
     }
 }
 
@@ -336,12 +353,16 @@ fn parse_fdinfo_fuse_connection(content: &str) -> Option<u32> {
 
 /// Classifies a non-zero `fusermount3 -u` exit (run with `LC_ALL=C`).
 ///
-/// Only an explicit busy error maps to `EBUSY`; all other failures preserve the exit status
-/// and stderr message.
+/// Only an explicit busy error in the C-locale error field (`: Device or resource busy`) maps to
+/// `EBUSY`, so a mount path containing that phrase does not mask another error such as permission
+/// denied. All other failures preserve the exit status and stderr message.
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 fn classify_fusermount3_failure(status: ExitStatus, stderr: &str) -> io::Error {
     let trimmed = stderr.trim();
-    if trimmed.contains("Device or resource busy") {
+    if trimmed.lines().any(|line| {
+        let line = line.trim();
+        line == "Device or resource busy" || line.ends_with(": Device or resource busy")
+    }) {
         return io::Error::from_raw_os_error(libc::EBUSY);
     }
     if trimmed.is_empty() {
@@ -755,6 +776,7 @@ mod freebsd {
 
     #[derive(Debug)]
     pub(super) struct FreeBsdMount {
+        path: PathBuf,
         fsid: Option<[i32; 2]>,
     }
 
@@ -793,7 +815,10 @@ mod freebsd {
                     None
                 }
             };
-            Self { fsid }
+            Self {
+                path: canonical_path,
+                fsid,
+            }
         }
 
         fn probe(&self) -> MountProbe {
@@ -802,7 +827,12 @@ mod freebsd {
             };
             match all_mounts() {
                 Ok(mounts) => {
-                    if mounts.iter().any(|entry| fsid_val(entry.f_fsid) == fsid) {
+                    if mounts.iter().any(|entry| {
+                        cstr_bytes(&entry.f_fstypename) == b"fusefs"
+                            && fsid_val(entry.f_fsid) == fsid
+                            && OsStr::from_bytes(cstr_bytes(&entry.f_mntonname))
+                                == self.path.as_os_str()
+                    }) {
                         MountProbe::StillOurs
                     } else {
                         MountProbe::ConfirmedExternalUnmount
@@ -931,8 +961,11 @@ mod macos {
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::pin::pin;
     use std::sync::{Arc, Mutex, PoisonError, Weak};
+    use std::time::Duration;
 
+    use futures_util::future::{self, Either};
     use nix::mount::{self, MntFlags};
     use tracing::warn;
 
@@ -1067,7 +1100,43 @@ mod macos {
             }
         }
 
-        fn resolve_identity(&self) -> MountProbe {
+        /// Asynchronously waits up to `limit` for the eager identity capture task to finish.
+        /// Never blocks the executor; if the deadline expires, `resolve_identity` sees `Pending`
+        /// and fails closed with `MountProbe::Unknown`.
+        pub(super) async fn wait_for_capture(&self, limit: Duration) {
+            if !matches!(
+                *self.identity.lock().unwrap_or_else(PoisonError::into_inner),
+                MacOsIdentity::Pending
+            ) {
+                return;
+            }
+            if let Some(resolved) = self.captured.try_take() {
+                *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
+                    MacOsIdentity::Resolved(resolved);
+                return;
+            }
+
+            let expired = Arc::new(async_notify::Notify::new());
+            let notify = expired.clone();
+            let Ok(_) = std::thread::Builder::new()
+                .name("fuse-capture-deadline".into())
+                .spawn(move || {
+                    std::thread::sleep(limit);
+                    notify.notify();
+                })
+            else {
+                return;
+            };
+
+            let take = pin!(self.captured.take());
+            let deadline = pin!(expired.notified());
+            if let Either::Left((resolved, _)) = future::select(take, deadline).await {
+                *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
+                    MacOsIdentity::Resolved(resolved);
+            }
+        }
+
+        pub(super) fn resolve_identity(&self) -> MountProbe {
             let mut guard = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
 
             if matches!(*guard, MacOsIdentity::Pending) {
@@ -1562,6 +1631,17 @@ mod tests {
         assert_eq!(perm.raw_os_error(), None);
         assert!(perm.to_string().contains("Operation not permitted"));
 
+        let path_with_busy = classify_fusermount3_failure(
+            status,
+            "fusermount3: failed to unmount /tmp/Device or resource busy/mnt: Operation not permitted\n",
+        );
+        assert_eq!(path_with_busy.raw_os_error(), None);
+        assert!(
+            path_with_busy
+                .to_string()
+                .contains("Operation not permitted")
+        );
+
         let missing = classify_fusermount3_failure(
             status,
             "fusermount3: entry for /tmp/mnt not found in /etc/mtab\n",
@@ -1593,6 +1673,42 @@ mod tests {
         ));
         assert!(matches!(
             confirm_no_new_fsid(&[[1, 2]], Err(io::Error::from_raw_os_error(libc::EIO))),
+            MountProbe::Unknown { .. }
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_wait_for_capture_resolves_delayed_identity_and_times_out_cleanly() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::macos::{MacOsCapturedIdentity, MacOsMount};
+        use crate::raw::connection::Slot;
+
+        // Delayed capture finishes before the deadline and resolves cleanly.
+        let slot = Arc::new(Slot::default());
+        let slot_writer = slot.clone();
+        let mount = MacOsMount::new(PathBuf::from("/tmp/nonexistent-fuse-test"), slot);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            slot_writer.put(MacOsCapturedIdentity::ConfirmedNotMounted);
+        });
+        crate::raw::session::block_on(mount.wait_for_capture(Duration::from_secs(2)));
+        handle.join().expect("writer thread");
+        assert_eq!(
+            mount.resolve_identity(),
+            MountProbe::ConfirmedExternalUnmount
+        );
+
+        // Unfilled capture times out at the bounded deadline and fails closed as Unknown.
+        let never_filled = Arc::new(Slot::default());
+        let mount_timeout =
+            MacOsMount::new(PathBuf::from("/tmp/nonexistent-fuse-test"), never_filled);
+        crate::raw::session::block_on(mount_timeout.wait_for_capture(Duration::from_millis(20)));
+        assert!(matches!(
+            mount_timeout.resolve_identity(),
             MountProbe::Unknown { .. }
         ));
     }

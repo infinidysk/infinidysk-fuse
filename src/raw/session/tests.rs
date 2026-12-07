@@ -1365,7 +1365,7 @@ fn mount_handle_with(
         inner: Some(MountHandleInner {
             task: session.start(),
             mount_target: MountTarget::Mock(mount),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             connection: Arc::downgrade(&connection),
             destroy_notify: Arc::new(async_notify::Notify::new()),
             reads,

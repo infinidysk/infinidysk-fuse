@@ -429,6 +429,9 @@ async fn grace_expired(grace: Duration) {
 struct SessionTask {
     /// `None` once the [`MountHandle`] future has returned the session result.
     handle: Option<JoinHandle<IoResult<()>>>,
+    /// `true` once [`MountHandle::poll`] returned a session error, so a later drop knows the
+    /// session ended in failure even after `handle` was consumed.
+    failed: bool,
     #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
     runtime: tokio::runtime::Handle,
 }
@@ -445,6 +448,10 @@ fn session_result(result: Result<IoResult<()>, task::JoinError>) -> IoResult<()>
 
 /// How long teardown waits, after the unmount, for blocking reads to return.
 const READER_EXIT: Duration = Duration::from_secs(10);
+
+/// How long macOS teardown waits for the eager mount-identity capture task to finish.
+#[cfg(target_os = "macos")]
+const MACOS_CAPTURE_WAIT: Duration = Duration::from_secs(5);
 
 /// Starts teardown on its own thread, so neither a cancelled waiter nor a stopping runtime can
 /// abandon it before the unmount releases the device read. Gives `inner` back if no thread starts.
@@ -479,7 +486,7 @@ fn spawn_teardown(
 }
 
 /// Drives `fut` on the calling thread, without a runtime.
-fn block_on<F: Future>(fut: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     struct Unpark(std::thread::Thread);
 
     impl std::task::Wake for Unpark {
@@ -517,12 +524,14 @@ async fn reader_deadline(limit: Duration) -> IoResult<()> {
 struct MountHandleInner {
     task: SessionTask,
     mount_target: MountTarget,
-    /// Weak handle to the Linux device connection. Holding `Weak` (not `Arc`) ensures that if the
-    /// session fails or panics while the caller retains [`MountHandle`], the last `/dev/fuse`
-    /// descriptor closes immediately and wakes pending kernel waiters with `ENOTCONN`. During
-    /// teardown of a still-live session, `inner_unmount` temporarily upgrades this across
-    /// `try_unmount` so the healthy `!POLLERR` probe path works even without `statmount`.
-    #[cfg(target_os = "linux")]
+    /// Weak handle to the Linux or macOS device connection. Holding `Weak` (not `Arc`) ensures
+    /// that if the session fails or panics while the caller retains [`MountHandle`], the last
+    /// device descriptor closes immediately and wakes pending kernel waiters. During teardown of a
+    /// still-live session, `inner_unmount` temporarily upgrades this: on Linux across `try_unmount`
+    /// so the healthy `!POLLERR` probe path works without `statmount`, and on macOS across
+    /// `wait_for_capture` so eager identity capture sees a live connection before teardown drops
+    /// it and runs `unmount(2)`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     connection: Weak<FuseConnection>,
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
@@ -532,11 +541,20 @@ impl MountHandleInner {
     /// Ends the session, verifies mount ownership before unmounting, and waits for blocking reads.
     /// A session error wins over an unmount error.
     async fn inner_unmount(mut self, on_drop: bool) -> IoResult<()> {
-        // If the session is still live, keep `/dev/fuse` open only across `try_unmount` so the
-        // healthy `!POLLERR` check succeeds without needing `statmount`; drop it right after.
+        // If the session is still live, temporarily keep the connection reachable:
+        // - Linux: across `try_unmount` so the healthy `!POLLERR` check succeeds without
+        //   `statmount`, then drop it right after.
+        // - macOS: across `wait_for_capture` so eager identity capture sees a live device, then
+        //   drop it before stopping the session and invoking `unmount(2)`.
         // If the session already failed or exited, `upgrade()` returns `None` immediately.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let live_connection = self.connection.upgrade();
+
+        #[cfg(target_os = "macos")]
+        {
+            self.mount_target.wait_for_capture(MACOS_CAPTURE_WAIT).await;
+            drop(live_connection);
+        }
 
         self.reads.close();
         self.destroy_notify.notify();
@@ -546,6 +564,7 @@ impl MountHandleInner {
             // The MountHandle future already returned the session result.
             None => Ok(()),
         };
+        let session_failed = self.task.failed || session.is_err();
 
         // Only the unmount releases a blocked read, so wait for reads after it, never before.
         #[cfg(target_os = "linux")]
@@ -567,7 +586,14 @@ impl MountHandleInner {
                 err,
                 legacy_pollerr,
             } if on_drop && legacy_pollerr => {
-                debug!(%err, "skipping unmount on drop after POLLERR without unique mount ID");
+                if session_failed {
+                    warn!(
+                        %err,
+                        "session failed; leaving mount attached on drop because ownership cannot be verified without unique mount ID"
+                    );
+                } else {
+                    debug!(%err, "skipping unmount on drop after POLLERR without unique mount ID");
+                }
                 Ok(())
             }
             UnmountOutcome::Refused(err) | UnmountOutcome::UnknownOwnership { err, .. } => Err(err),
@@ -616,6 +642,7 @@ impl Future for MountHandle {
 
         let result = session_result(ready!(Pin::new(handle).poll(cx)));
         task.handle = None;
+        task.failed = result.is_err();
 
         Poll::Ready(result)
     }
@@ -747,13 +774,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let captured = Arc::new(Slot::default());
         let captured_slot = captured.clone();
         let capture_path = canonical_path.clone();
+        let capture_connection = connection_weak.clone();
         spawn_task(async move {
             let helper_result = helper_done.take().await;
             let identity = capture_macos_after_helper(
                 &capture_path,
                 before_fsids,
                 helper_result,
-                &connection_weak,
+                &capture_connection,
             );
             captured_slot.put(identity);
         });
@@ -769,6 +797,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     canonical_path,
                     captured,
                 ))),
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
             }),
@@ -959,6 +988,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         SessionTask {
             handle: Some(handle),
+            failed: false,
             #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
             runtime,
         }

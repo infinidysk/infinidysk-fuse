@@ -90,6 +90,7 @@ async fn mount_failing(path: &Path) -> MountHandle {
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn unmount_after_a_session_error_unmounts() {
     let directory = tempfile::tempdir().unwrap();
+    let has_statmount = supports_unique_mount_id_and_statmount(directory.path());
     let handle = mount_failing(directory.path()).await;
 
     let err = timeout(WAIT, handle.unmount())
@@ -97,13 +98,24 @@ async fn unmount_after_a_session_error_unmounts() {
         .expect("unmount within the timeout")
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
-    assert!(!is_mounted(directory.path()));
+    if has_statmount {
+        assert!(!is_mounted(directory.path()));
+    } else {
+        // Linux < 6.8 fails closed after POLLERR without a unique mount ID.
+        assert!(is_mounted(directory.path()));
+        let path_for_unmount = directory.path().to_path_buf();
+        tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
+            .await
+            .unwrap();
+        assert!(!is_mounted(directory.path()));
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn dropping_the_handle_after_a_session_error_unmounts() {
     let directory = tempfile::tempdir().unwrap();
+    let has_statmount = supports_unique_mount_id_and_statmount(directory.path());
     let mut handle = mount_failing(directory.path()).await;
 
     let err = timeout(WAIT, &mut handle)
@@ -114,13 +126,29 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
     assert!(is_mounted(directory.path()));
 
     drop(handle);
-    timeout(WAIT, async {
-        while is_mounted(directory.path()) {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("dropping the handle unmounts within the timeout");
+    if has_statmount {
+        timeout(WAIT, async {
+            while is_mounted(directory.path()) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("dropping the handle unmounts within the timeout");
+    } else {
+        timeout(WAIT, async {
+            while has_teardown_thread() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("drop teardown completes within the timeout");
+        assert!(is_mounted(directory.path()));
+        let path_for_unmount = directory.path().to_path_buf();
+        tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
+            .await
+            .unwrap();
+        assert!(!is_mounted(directory.path()));
+    }
 }
 
 /// Filesystem whose `init` waits for `gate` (when set) and serves a regular file at `probe`
