@@ -353,16 +353,14 @@ fn parse_fdinfo_fuse_connection(content: &str) -> Option<u32> {
 
 /// Classifies a non-zero `fusermount3 -u` exit (run with `LC_ALL=C`).
 ///
-/// Only an explicit busy error in the C-locale error field (`: Device or resource busy`) maps to
-/// `EBUSY`, so a mount path containing that phrase does not mask another error such as permission
-/// denied. All other failures preserve the exit status and stderr message.
+/// Only an explicit busy error at the end of the C-locale diagnostic (`: Device or resource busy`)
+/// maps to `EBUSY`, so a mount path containing that phrase (even with embedded newlines) does not
+/// mask another error such as permission denied. All other failures preserve the exit status and
+/// stderr message.
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 fn classify_fusermount3_failure(status: ExitStatus, stderr: &str) -> io::Error {
     let trimmed = stderr.trim();
-    if trimmed.lines().any(|line| {
-        let line = line.trim();
-        line == "Device or resource busy" || line.ends_with(": Device or resource busy")
-    }) {
+    if trimmed == "Device or resource busy" || trimmed.ends_with(": Device or resource busy") {
         return io::Error::from_raw_os_error(libc::EBUSY);
     }
     if trimmed.is_empty() {
@@ -1638,6 +1636,17 @@ mod tests {
         assert_eq!(path_with_busy.raw_os_error(), None);
         assert!(
             path_with_busy
+                .to_string()
+                .contains("Operation not permitted")
+        );
+
+        let path_with_newline_busy = classify_fusermount3_failure(
+            status,
+            "fusermount3: failed to unmount /tmp/x: Device or resource busy\nmnt: Operation not permitted\n",
+        );
+        assert_eq!(path_with_newline_busy.raw_os_error(), None);
+        assert!(
+            path_with_newline_busy
                 .to_string()
                 .contains("Operation not permitted")
         );
