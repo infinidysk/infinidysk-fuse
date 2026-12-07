@@ -5,12 +5,15 @@
     not(feature = "async-io-runtime"),
     feature = "unprivileged"
 ))]
+use std::ffi::OsStr;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use infinidysk_fuse::raw::MountHandle;
-use infinidysk_fuse::{MountOptions, Result, raw::prelude::*};
+use infinidysk_fuse::{FileType, Inode, MountOptions, Result, Timestamp, raw::prelude::*};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
@@ -118,4 +121,181 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
     })
     .await
     .expect("dropping the handle unmounts within the timeout");
+}
+
+/// Filesystem whose `init` waits for `gate` (when set) and answers `lookup("probe")` with ENOENT
+/// while counting lookups.
+#[derive(Default)]
+struct ProbeFs {
+    init_gate: Option<Arc<Notify>>,
+    ready: Arc<Notify>,
+    lookups: Arc<AtomicUsize>,
+}
+
+impl Filesystem for ProbeFs {
+    async fn init(&self, _: Request) -> Result<ReplyInit> {
+        if let Some(gate) = &self.init_gate {
+            gate.notified().await;
+        }
+        Ok(ReplyInit::new(
+            NonZeroU32::new(16 * 1024).expect("16 KiB is non-zero"),
+        ))
+    }
+
+    async fn ready(&self, _: Notify) {
+        self.ready.notify_one();
+    }
+
+    async fn destroy(&self, _: Request) {}
+
+    async fn lookup(&self, _: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
+        if parent == 1 && name == "probe" {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let time = Timestamp::new(0, 0);
+            return Ok(ReplyEntry {
+                ttl: Duration::from_secs(0),
+                attr: FileAttr {
+                    ino: 2,
+                    size: 0,
+                    blocks: 0,
+                    atime: time,
+                    mtime: time,
+                    ctime: time,
+                    kind: FileType::RegularFile,
+                    perm: 0o644,
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    blksize: 4096,
+                },
+                generation: 0,
+            });
+        }
+        Err(libc::ENOENT.into())
+    }
+
+    #[cfg(feature = "file-lock")]
+    async fn getlk(
+        &self,
+        _: Request,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u32,
+    ) -> Result<ReplyLock> {
+        Err(libc::ENOSYS.into())
+    }
+
+    #[cfg(feature = "file-lock")]
+    async fn setlk(
+        &self,
+        _: Request,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u32,
+        _: bool,
+    ) -> Result<()> {
+        Err(libc::ENOSYS.into())
+    }
+}
+
+fn external_unmount(path: &Path) {
+    let status = std::process::Command::new("fusermount3")
+        .args([OsStr::new("-u"), OsStr::new("--"), path.as_os_str()])
+        .status()
+        .expect("run fusermount3 -u");
+    assert!(status.success(), "external fusermount3 -u failed: {status}");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn mount_identity_capture_does_not_block_before_init() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Notify::new());
+    let fs = ProbeFs {
+        init_gate: Some(gate.clone()),
+        ..Default::default()
+    };
+    let mut options = MountOptions::default();
+    options.fs_name("infinidysk-fuse-pre-init-capture");
+
+    // Mount (including identity capture) must return while `init` is still blocked on `gate`.
+    let handle = timeout(
+        WAIT,
+        Session::new(options).mount_with_unprivileged(fs, directory.path()),
+    )
+    .await
+    .expect("mount and identity capture must not deadlock before INIT")
+    .expect("explicitly requested kernel test requires working FUSE");
+
+    gate.notify_one();
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount within timeout")
+        .expect("unmount succeeds");
+    assert!(!is_mounted(directory.path()));
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_path_buf();
+
+    let fs_a = ProbeFs::default();
+    let ready_a = fs_a.ready.clone();
+    let mut opts_a = MountOptions::default();
+    opts_a.fs_name("infinidysk-fuse-mount-a");
+    let handle_a = Session::new(opts_a)
+        .mount_with_unprivileged(fs_a, &path)
+        .await
+        .expect("mount A");
+    timeout(WAIT, ready_a.notified()).await.expect("A ready");
+
+    // Externally unmount A, then mount B at the same path.
+    let path_for_unmount = path.clone();
+    tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
+        .await
+        .unwrap();
+    assert!(!is_mounted(&path));
+
+    let fs_b = ProbeFs::default();
+    let ready_b = fs_b.ready.clone();
+    let lookups_b = fs_b.lookups.clone();
+    let mut opts_b = MountOptions::default();
+    opts_b.fs_name("infinidysk-fuse-mount-b");
+    let handle_b = Session::new(opts_b)
+        .mount_with_unprivileged(fs_b, &path)
+        .await
+        .expect("mount B");
+    timeout(WAIT, ready_b.notified()).await.expect("B ready");
+
+    // Finishing cleanup for A must confirm external unmount and leave B untouched.
+    timeout(WAIT, handle_a.unmount())
+        .await
+        .expect("cleanup A within timeout")
+        .expect("cleanup A succeeds without detaching B");
+
+    assert!(is_mounted(&path), "replacement mount B was detached");
+    let probe_path = path.join("probe");
+    let meta = tokio::task::spawn_blocking(move || std::fs::metadata(probe_path))
+        .await
+        .unwrap()
+        .expect("B must still serve requests");
+    assert!(meta.is_file());
+    assert!(lookups_b.load(Ordering::SeqCst) >= 1);
+
+    timeout(WAIT, handle_b.unmount())
+        .await
+        .expect("unmount B within timeout")
+        .expect("unmount B succeeds");
+    assert!(!is_mounted(&path));
 }

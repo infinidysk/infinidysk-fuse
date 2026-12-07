@@ -63,6 +63,8 @@ use tracing::debug;
 use crate::MountOptions;
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
 use crate::find_fusermount3;
+#[cfg(target_os = "macos")]
+use crate::raw::connection::Slot;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
@@ -161,6 +163,33 @@ impl FuseConnection {
         self.reads.clone()
     }
 
+    /// Returns the underlying device descriptor, or `None` for the in-memory test connection.
+    pub(crate) fn as_fd_opt(&self) -> Option<BorrowedFd<'_>> {
+        match &self.mode {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ConnectionMode::Block(connection) => Some(connection.file.as_fd()),
+
+            #[cfg(any(
+                all(target_os = "linux", feature = "unprivileged"),
+                target_os = "freebsd",
+            ))]
+            ConnectionMode::NonBlock(connection) => Some(connection.fd.as_fd()),
+
+            #[cfg(test)]
+            ConnectionMode::Memory(_) => None,
+        }
+    }
+
+    /// Completion slot for the macOS `mount_macfuse` helper process.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_helper_done(&self) -> Arc<Slot<io::Result<()>>> {
+        match &self.mode {
+            ConnectionMode::Block(connection) => connection.helper_done.clone(),
+            #[cfg(test)]
+            ConnectionMode::Memory(_) => Arc::default(),
+        }
+    }
+
     pub async fn read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(
         &self,
         header_buf: Vec<u8>,
@@ -253,6 +282,9 @@ struct BlockFuseConnection {
     // Linux v6.12 fuse_dev_write handles concurrent whole-message writes independently.
     #[cfg(not(target_os = "linux"))]
     write: Mutex<()>,
+    /// Completion status of `mount_macfuse` (which exits once FUSE_INIT finishes).
+    #[cfg(target_os = "macos")]
+    helper_done: Arc<Slot<io::Result<()>>>,
     /// Each read worker waits on this twice before its syscall.
     #[cfg(test)]
     gate: Option<Arc<std::sync::Barrier>>,
@@ -276,6 +308,8 @@ impl BlockFuseConnection {
             read: Mutex::new(()),
             #[cfg(not(target_os = "linux"))]
             write: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            helper_done: Arc::default(),
             #[cfg(test)]
             gate: None,
         })
@@ -308,13 +342,19 @@ impl BlockFuseConnection {
         let mut child = handoff::spawn_helper(command, helper_end, |command| {
             Command::from(command).spawn()
         })?;
+        let helper_done = Arc::new(Slot::default());
+        let helper_slot = helper_done.clone();
         // mount_macfuse blocks until fuse init is done, so we can not join it in the current function
         async_global_executor::spawn(async move {
             debug!("mount_thread start");
-            if !child.status().await?.success() {
-                return Err(io::Error::other("fusermount run failed"));
-            }
-            Ok(())
+            let outcome = match child.status().await {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(io::Error::other(format!(
+                    "mount_macfuse exited with {status}"
+                ))),
+                Err(err) => Err(err),
+            };
+            helper_slot.put(outcome);
         })
         .detach();
 
@@ -324,7 +364,9 @@ impl BlockFuseConnection {
         })
         .await?;
 
-        Self::from_file(File::from(fd))
+        let mut connection = Self::from_file(File::from(fd))?;
+        connection.helper_done = helper_done;
+        Ok(connection)
     }
 
     async fn read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(

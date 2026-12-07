@@ -119,6 +119,14 @@ impl<T> Slot<T> {
         self.filled.notify();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_take(&self) -> Option<T> {
+        self.value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     pub(crate) async fn take(&self) -> T {
         loop {
             if let Some(value) = self
