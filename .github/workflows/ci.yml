@@ -77,11 +77,13 @@ jobs:
       # Fail if none of the mounted tests ran.
       - name: Mounted tests (tokio-runtime)
         run: |
+          set -o pipefail
           cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --features=tokio-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted.log
 
       - name: Mounted reader-progress baseline (async-io-runtime)
         run: |
+          set -o pipefail
           cargo test --locked -p infinidysk-fuse --test raw_reader_progress --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-asyncio.log
 
