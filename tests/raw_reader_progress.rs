@@ -132,7 +132,10 @@ impl Filesystem for SharedProbeFs {
 enum ProbeOutcome {
     Completed(Duration),
     SlowCompleted(Duration),
-    Inconclusive(&'static str),
+    Inconclusive {
+        reason: &'static str,
+        completed: bool,
+    },
     Stalled {
         cleared_by_poke: bool,
         recovery: &'static str,
@@ -156,7 +159,7 @@ fn format_outcome(outcome: &ProbeOutcome) -> String {
         ProbeOutcome::SlowCompleted(elapsed) => {
             format!("SLOW ({:.2} ms)", elapsed.as_secs_f64() * 1000.0)
         }
-        ProbeOutcome::Inconclusive(reason) => format!("INCONCLUSIVE ({reason})"),
+        ProbeOutcome::Inconclusive { reason, .. } => format!("INCONCLUSIVE ({reason})"),
         ProbeOutcome::Stalled {
             cleared_by_poke,
             recovery,
@@ -207,6 +210,24 @@ fn connection_waiting(mount_path: &Path) -> Option<u64> {
         .ok()
 }
 
+/// Confirms a FUSE request is actually pending for this mount/probe before counting a stall.
+/// Checks fusectl `waiting` first, then `/proc/self/task/<tid>/wchan`.
+fn probe_pending_in_fuse(mount_path: &Path, probe_tid: i32) -> bool {
+    if let Some(waiting) = connection_waiting(mount_path) {
+        return waiting > 0;
+    }
+    let Ok(wchan) = std::fs::read_to_string(format!("/proc/self/task/{probe_tid}/wchan")) else {
+        return false;
+    };
+    wchan.contains("request_wait_answer") || wchan.contains("fuse_")
+}
+
+fn current_tid() -> libc::pid_t {
+    // SAFETY: `SYS_gettid` takes no arguments, has no preconditions, and always returns the
+    // calling thread's kernel TID on Linux.
+    unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+}
+
 /// Aborts the FUSE connection while it is still listed in `/proc/self/mountinfo`, then lazily
 /// detaches the mount without requiring root.
 fn force_unmount(mount_path: &Path) {
@@ -239,24 +260,56 @@ impl Drop for CleanupGuard {
 }
 
 struct ProbeChannels {
-    started_rx: mpsc::Receiver<Instant>,
+    started_rx: mpsc::Receiver<(Instant, i32)>,
     done_rx: mpsc::Receiver<(Instant, std::io::Result<std::fs::Metadata>)>,
+}
+
+/// Bounds cleanup for an inconclusive probe: releases blockers, waits for completion, and
+/// falls back to `force_unmount` if needed. Returns `Unrecovered` if no completion arrives.
+fn finish_inconclusive(
+    mount_path: &Path,
+    probe: &ProbeChannels,
+    release_blockers: impl FnOnce(),
+    reason: &'static str,
+) -> ProbeOutcome {
+    release_blockers();
+    if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
+        return ProbeOutcome::Inconclusive {
+            reason,
+            completed: true,
+        };
+    }
+    force_unmount(mount_path);
+    if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
+        ProbeOutcome::Inconclusive {
+            reason,
+            completed: true,
+        }
+    } else {
+        ProbeOutcome::Unrecovered
+    }
 }
 
 /// Observes a single FUSE `metadata` round trip from outside the runtime under test.
 ///
 /// Startup is bounded separately from `PROBE_TIMEOUT`, the stall deadline uses the probe's
 /// recorded start time, and queued results are classified by when the call completed.
-/// Recovery order is: poke -> release blockers -> force unmount.
+/// A timeout counts as `Stalled` only when a pending FUSE request is confirmed via fusectl
+/// `waiting` or `/proc/self/task/<tid>/wchan`. Recovery order is: poke -> release blockers
+/// -> force unmount.
 fn observe_probe(
     mount_path: &Path,
     probe: &ProbeChannels,
     poke: impl FnOnce(),
     release_blockers: impl FnOnce(),
 ) -> ProbeOutcome {
-    let Ok(started_at) = probe.started_rx.recv_timeout(READY_TIMEOUT) else {
-        release_blockers();
-        return ProbeOutcome::Inconclusive("probe did not start within startup bound");
+    let Ok((started_at, probe_tid)) = probe.started_rx.recv_timeout(READY_TIMEOUT) else {
+        return finish_inconclusive(
+            mount_path,
+            probe,
+            release_blockers,
+            "probe did not start within startup bound",
+        );
     };
 
     let deadline = started_at + PROBE_TIMEOUT;
@@ -275,9 +328,13 @@ fn observe_probe(
             }
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if connection_waiting(mount_path) == Some(0) {
-                release_blockers();
-                return ProbeOutcome::Inconclusive("no FUSE request was pending at stall deadline");
+            if !probe_pending_in_fuse(mount_path, probe_tid) {
+                return finish_inconclusive(
+                    mount_path,
+                    probe,
+                    release_blockers,
+                    "could not confirm pending FUSE request at stall deadline",
+                );
             }
 
             poke();
@@ -322,7 +379,7 @@ fn spawn_external_probe(probe_path: PathBuf) -> (thread::JoinHandle<()>, ProbeCh
     let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let _ = started_tx.send(Instant::now());
+        let _ = started_tx.send((Instant::now(), current_tid()));
         let res = std::fs::metadata(&probe_path);
         let _ = done_tx.send((Instant::now(), res));
     });
@@ -335,8 +392,21 @@ fn spawn_external_probe(probe_path: PathBuf) -> (thread::JoinHandle<()>, ProbeCh
     )
 }
 
+fn probe_completed(outcome: &ProbeOutcome) -> bool {
+    matches!(
+        outcome,
+        ProbeOutcome::Completed(_)
+            | ProbeOutcome::SlowCompleted(_)
+            | ProbeOutcome::Inconclusive {
+                completed: true,
+                ..
+            }
+            | ProbeOutcome::Stalled { .. }
+    )
+}
+
 fn finish_probe(handle: thread::JoinHandle<()>, outcome: &ProbeOutcome) {
-    if !matches!(outcome, ProbeOutcome::Unrecovered) {
+    if probe_completed(outcome) {
         handle.join().unwrap();
     }
 }
@@ -465,7 +535,7 @@ mod tokio_matrix {
         // waking sibling parked workers.
         m.runtime.spawn(async move {
             tokio::time::sleep(IDLE_SETTLE).await;
-            let _ = started_tx.send(Instant::now());
+            let _ = started_tx.send((Instant::now(), current_tid()));
             let res = std::fs::metadata(&probe_path);
             let _ = done_tx.send((Instant::now(), res));
         });
@@ -866,7 +936,7 @@ mod async_io_matrix {
 
             async_global_executor::spawn(async move {
                 async_io::Timer::after(IDLE_SETTLE).await;
-                let _ = started_tx.send(Instant::now());
+                let _ = started_tx.send((Instant::now(), current_tid()));
                 let res = std::fs::metadata(&probe_path);
                 let _ = done_tx.send((Instant::now(), res));
             })
