@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Result as IoResult};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -41,6 +41,8 @@ struct TestFs {
     destroyed: AtomicBool,
     /// `init` fails with `EXDEV`.
     fail_init: AtomicBool,
+    max_background: Option<NonZeroU16>,
+    congestion_threshold: Option<NonZeroU16>,
     panic_in_ready: AtomicBool,
     copy_length: AtomicU64,
     notify: Mutex<Option<Notify>>,
@@ -82,9 +84,11 @@ impl Filesystem for TestFs {
             return Err(libc::EXDEV.into());
         }
 
-        Ok(ReplyInit::new(
-            NonZeroU32::new(MAX_WRITE).expect("MAX_WRITE is a nonzero constant"),
-        ))
+        let mut reply =
+            ReplyInit::new(NonZeroU32::new(MAX_WRITE).expect("MAX_WRITE is a nonzero constant"));
+        reply.max_background = self.max_background;
+        reply.congestion_threshold = self.congestion_threshold;
+        Ok(reply)
     }
 
     // Not `async fn`, so the panic happens before a future exists.
@@ -350,6 +354,14 @@ fn request_frame(opcode: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> 
     frame
 }
 
+fn u16_at(frame: &[u8], offset: usize) -> u16 {
+    u16::from_ne_bytes(
+        frame[offset..offset + 2]
+            .try_into()
+            .expect("slice is 2 bytes"),
+    )
+}
+
 fn u32_at(frame: &[u8], offset: usize) -> u32 {
     u32::from_ne_bytes(
         frame[offset..offset + 4]
@@ -401,10 +413,75 @@ async fn init_replies_with_negotiated_parameters() {
         "replied flags {flags:#x} were not offered"
     );
     assert_ne!(flags & FUSE_ASYNC_READ, 0);
+    assert_eq!(u16_at(init_out, 16), DEFAULT_MAX_BACKGROUND);
+    assert_eq!(u16_at(init_out, 18), 9);
     assert_eq!(u32_at(init_out, 20), MAX_WRITE);
 
     let fs = harness.finish().await;
     assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+async fn negotiated_background_limits(
+    max_background: Option<u16>,
+    congestion_threshold: Option<u16>,
+) -> (u16, u16) {
+    let fs = TestFs {
+        max_background: max_background.map(|v| NonZeroU16::new(v).expect("nonzero test value")),
+        congestion_threshold: congestion_threshold
+            .map(|v| NonZeroU16::new(v).expect("nonzero test value")),
+        ..TestFs::default()
+    };
+    let mut harness =
+        Harness::start_with_options(fs, super::CALLBACK_GRACE, MountOptions::default());
+    let reply = harness.init(0).await;
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE + FUSE_INIT_OUT_SIZE);
+    assert_eq!(out_header(&reply), (reply.len(), 0, 1));
+    harness.finish().await;
+
+    let init_out = &reply[FUSE_OUT_HEADER_SIZE..];
+    (u16_at(init_out, 16), u16_at(init_out, 18))
+}
+
+#[tokio::test]
+async fn init_negotiates_background_and_congestion_limits() {
+    let cases = [
+        ("default", None, None, (12, 9)),
+        ("custom max_background only", Some(64), None, (64, 48)),
+        ("explicit both", Some(64), Some(32), (64, 32)),
+        ("explicit threshold only", None, Some(6), (12, 6)),
+        (
+            "max_background = 1 floors threshold at 1",
+            Some(1),
+            None,
+            (1, 1),
+        ),
+        (
+            "u16::MAX avoids u16 overflow",
+            Some(u16::MAX),
+            None,
+            (u16::MAX, 49151),
+        ),
+        (
+            "threshold above custom max_background is clamped",
+            Some(16),
+            Some(17),
+            (16, 16),
+        ),
+        (
+            "threshold above default max_background is clamped",
+            None,
+            Some(20),
+            (12, 12),
+        ),
+    ];
+
+    for (label, max_bg, threshold, expected) in cases {
+        assert_eq!(
+            negotiated_background_limits(max_bg, threshold).await,
+            expected,
+            "{label}"
+        );
+    }
 }
 
 /// Flags the session must negotiate only when its `MountOptions` opt in.
