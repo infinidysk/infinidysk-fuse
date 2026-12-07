@@ -684,6 +684,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     #[test]
     fn nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke() {
+        use std::future::Future;
         use std::os::fd::OwnedFd;
 
         use super::NonBlockFuseConnection;
@@ -698,11 +699,12 @@ mod tests {
 
         let (ours, mut peer) = pair();
         let (read_done_tx, read_done_rx) = mpsc::channel();
+        let (reader_pending_tx, reader_pending_rx) = mpsc::channel();
         let (blocker_entered_tx, blocker_entered_rx) = mpsc::channel();
         let (blocker_release_tx, blocker_release_rx) = mpsc::channel::<()>();
 
-        let reader_started = Arc::new(tokio::sync::Notify::new());
-        let reader_started_wait = reader_started.clone();
+        let reader_pending = Arc::new(tokio::sync::Notify::new());
+        let reader_pending_wait = reader_pending.clone();
 
         let connection = {
             let _guard = runtime.enter();
@@ -710,19 +712,33 @@ mod tests {
         };
 
         runtime.spawn(async move {
-            reader_started.notify_one();
-            let (_, res) = connection.read_vectored(vec![0; 16], vec![0; 16]).await;
+            let mut read = pin!(connection.read_vectored(vec![0; 16], vec![0; 16]));
+            let mut pending_tx = Some(reader_pending_tx);
+            let (_, res) = std::future::poll_fn(|cx| {
+                let poll = read.as_mut().poll(cx);
+                if poll.is_pending()
+                    && let Some(tx) = pending_tx.take()
+                {
+                    let _ = tx.send(());
+                    reader_pending.notify_one();
+                }
+                poll
+            })
+            .await;
             let _ = read_done_tx.send(res);
         });
 
         runtime.spawn(async move {
-            reader_started_wait.notified().await;
+            reader_pending_wait.notified().await;
             // Let both workers park idle so this timer wakes only the driver-holding worker.
             tokio::time::sleep(Duration::from_millis(100)).await;
             let _ = blocker_entered_tx.send(());
             let _ = blocker_release_rx.recv();
         });
 
+        reader_pending_rx
+            .recv_timeout(LIMIT)
+            .expect("reader polled AsyncFd and registered as pending");
         blocker_entered_rx
             .recv_timeout(LIMIT)
             .expect("driver-holding worker entered the blocking task");

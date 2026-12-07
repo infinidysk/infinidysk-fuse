@@ -190,12 +190,16 @@ impl Filesystem for SharedBenchFs {
             return Ok(ReplyData { data: Bytes::new() });
         }
         let remaining = (FILE_SIZE - offset) as usize;
-        let len = (size as usize).min(remaining).min(self.0.chunk.len());
+        let len = (size as usize).min(remaining);
+        let data = if len <= self.0.chunk.len() {
+            self.0.chunk.slice(..len)
+        } else {
+            // Preserve the Filesystem::read contract on hosts whose page size allows reads > 1 MiB.
+            Bytes::from(vec![0x5Au8; len])
+        };
         self.0.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
         self.0.read_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(ReplyData {
-            data: self.0.chunk.slice(..len),
-        })
+        Ok(ReplyData { data })
     }
 }
 
@@ -240,7 +244,9 @@ fn linux_helper_mount_read_benchmark() {
     let (fs, ready_rx) = BenchFs::new();
 
     let mut options = MountOptions::default();
-    options.fs_name("infinidysk-read-bench");
+    options
+        .fs_name("infinidysk-read-bench")
+        .custom_options("max_read=1048576");
     let handle = runtime
         .block_on(Session::new(options).mount_with_unprivileged(SharedBenchFs(fs.clone()), &root))
         .expect("explicitly requested benchmark requires working Linux FUSE");

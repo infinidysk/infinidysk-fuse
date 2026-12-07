@@ -131,10 +131,13 @@ impl Filesystem for SharedProbeFs {
 #[derive(Debug)]
 enum ProbeOutcome {
     Completed(Duration),
+    SlowCompleted(Duration),
+    Inconclusive(&'static str),
     Stalled {
         cleared_by_poke: bool,
         recovery: &'static str,
     },
+    Unrecovered,
 }
 
 struct RowResult {
@@ -150,6 +153,10 @@ fn format_outcome(outcome: &ProbeOutcome) -> String {
         ProbeOutcome::Completed(elapsed) => {
             format!("completed ({:.2} ms)", elapsed.as_secs_f64() * 1000.0)
         }
+        ProbeOutcome::SlowCompleted(elapsed) => {
+            format!("SLOW ({:.2} ms)", elapsed.as_secs_f64() * 1000.0)
+        }
+        ProbeOutcome::Inconclusive(reason) => format!("INCONCLUSIVE ({reason})"),
         ProbeOutcome::Stalled {
             cleared_by_poke,
             recovery,
@@ -157,6 +164,9 @@ fn format_outcome(outcome: &ProbeOutcome) -> String {
             "STALLED (>{} ms; cleared_by_poke={cleared_by_poke}; recovery={recovery})",
             PROBE_TIMEOUT.as_millis()
         ),
+        ProbeOutcome::Unrecovered => {
+            "UNRECOVERED (probe did not return after force_unmount)".into()
+        }
     }
 }
 
@@ -176,8 +186,31 @@ fn print_table(rows: &[RowResult]) {
     eprintln!();
 }
 
-/// Unmounts a wedged helper mount without root, falling back to fusectl abort if needed.
+/// Returns the FUSE device minor number for `mount_path` from `/proc/self/mountinfo`.
+fn fuse_connection_minor(mount_path: &Path) -> Option<String> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let path = mount_path.to_str()?;
+    let device = mountinfo.lines().find_map(|line| {
+        let fields = line.split(' ').collect::<Vec<_>>();
+        (fields.get(4) == Some(&path)).then(|| fields[2].to_owned())
+    })?;
+    device.split(':').nth(1).map(str::to_owned)
+}
+
+/// Reads the kernel FUSE waiting-request count if fusectl is accessible to this user.
+fn connection_waiting(mount_path: &Path) -> Option<u64> {
+    let minor = fuse_connection_minor(mount_path)?;
+    std::fs::read_to_string(format!("/sys/fs/fuse/connections/{minor}/waiting"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Aborts the FUSE connection while it is still listed in `/proc/self/mountinfo`, then lazily
+/// detaches the mount without requiring root.
 fn force_unmount(mount_path: &Path) {
+    abort_connection(mount_path);
     let _ = Command::new("fusermount3")
         .args([
             OsStr::new("-u"),
@@ -186,23 +219,10 @@ fn force_unmount(mount_path: &Path) {
             mount_path.as_os_str(),
         ])
         .status();
-    abort_connection(mount_path);
 }
 
 fn abort_connection(mount_path: &Path) {
-    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return;
-    };
-    let Some(path) = mount_path.to_str() else {
-        return;
-    };
-    let Some(device) = mountinfo.lines().find_map(|line| {
-        let fields = line.split(' ').collect::<Vec<_>>();
-        (fields.get(4) == Some(&path)).then(|| fields[2].to_owned())
-    }) else {
-        return;
-    };
-    let Some(minor) = device.split(':').nth(1) else {
+    let Some(minor) = fuse_connection_minor(mount_path) else {
         return;
     };
     let _ = std::fs::write(format!("/sys/fs/fuse/connections/{minor}/abort"), "1");
@@ -218,24 +238,50 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Observes a single FUSE `metadata` round trip on `probe_rx` from outside the runtime under test,
-/// recovering in order: poke -> release blockers -> force unmount.
+struct ProbeChannels {
+    started_rx: mpsc::Receiver<Instant>,
+    done_rx: mpsc::Receiver<(Instant, std::io::Result<std::fs::Metadata>)>,
+}
+
+/// Observes a single FUSE `metadata` round trip from outside the runtime under test.
+///
+/// Startup is bounded separately from `PROBE_TIMEOUT`, the stall deadline uses the probe's
+/// recorded start time, and queued results are classified by when the call completed.
+/// Recovery order is: poke -> release blockers -> force unmount.
 fn observe_probe(
     mount_path: &Path,
-    probe_rx: &mpsc::Receiver<(Duration, std::io::Result<std::fs::Metadata>)>,
+    probe: &ProbeChannels,
     poke: impl FnOnce(),
     release_blockers: impl FnOnce(),
 ) -> ProbeOutcome {
-    match probe_rx.recv_timeout(PROBE_TIMEOUT) {
-        Ok((elapsed, res)) => {
+    let Ok(started_at) = probe.started_rx.recv_timeout(READY_TIMEOUT) else {
+        release_blockers();
+        return ProbeOutcome::Inconclusive("probe did not start within startup bound");
+    };
+
+    let deadline = started_at + PROBE_TIMEOUT;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+
+    match probe.done_rx.recv_timeout(remaining) {
+        Ok((completed_at, res)) => {
             let err = res.expect_err("probe name does not exist");
             assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
             release_blockers();
-            ProbeOutcome::Completed(elapsed)
+            let elapsed = completed_at.saturating_duration_since(started_at);
+            if elapsed < PROBE_TIMEOUT {
+                ProbeOutcome::Completed(elapsed)
+            } else {
+                ProbeOutcome::SlowCompleted(elapsed)
+            }
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            if connection_waiting(mount_path) == Some(0) {
+                release_blockers();
+                return ProbeOutcome::Inconclusive("no FUSE request was pending at stall deadline");
+            }
+
             poke();
-            if let Ok((_, res)) = probe_rx.recv_timeout(RECOVERY_TIMEOUT) {
+            if let Ok((_, res)) = probe.done_rx.recv_timeout(RECOVERY_TIMEOUT) {
                 let err = res.expect_err("probe name does not exist");
                 assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
                 release_blockers();
@@ -246,7 +292,7 @@ fn observe_probe(
             }
 
             release_blockers();
-            if let Ok((_, res)) = probe_rx.recv_timeout(RECOVERY_TIMEOUT) {
+            if let Ok((_, res)) = probe.done_rx.recv_timeout(RECOVERY_TIMEOUT) {
                 let err = res.expect_err("probe name does not exist");
                 assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
                 return ProbeOutcome::Stalled {
@@ -256,10 +302,13 @@ fn observe_probe(
             }
 
             force_unmount(mount_path);
-            let _ = probe_rx.recv_timeout(RECOVERY_TIMEOUT);
-            ProbeOutcome::Stalled {
-                cleared_by_poke: false,
-                recovery: "force_unmount",
+            if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
+                ProbeOutcome::Stalled {
+                    cleared_by_poke: false,
+                    recovery: "force_unmount",
+                }
+            } else {
+                ProbeOutcome::Unrecovered
             }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -269,19 +318,27 @@ fn observe_probe(
     }
 }
 
-fn spawn_external_probe(
-    probe_path: PathBuf,
-) -> (
-    thread::JoinHandle<()>,
-    mpsc::Receiver<(Duration, std::io::Result<std::fs::Metadata>)>,
-) {
-    let (tx, rx) = mpsc::channel();
+fn spawn_external_probe(probe_path: PathBuf) -> (thread::JoinHandle<()>, ProbeChannels) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let start = Instant::now();
+        let _ = started_tx.send(Instant::now());
         let res = std::fs::metadata(&probe_path);
-        let _ = tx.send((start.elapsed(), res));
+        let _ = done_tx.send((Instant::now(), res));
     });
-    (handle, rx)
+    (
+        handle,
+        ProbeChannels {
+            started_rx,
+            done_rx,
+        },
+    )
+}
+
+fn finish_probe(handle: thread::JoinHandle<()>, outcome: &ProbeOutcome) {
+    if !matches!(outcome, ProbeOutcome::Unrecovered) {
+        handle.join().unwrap();
+    }
 }
 
 #[cfg(all(feature = "tokio-runtime", not(feature = "async-io-runtime")))]
@@ -324,8 +381,9 @@ mod tokio_matrix {
 
             // Warm up with one external probe to confirm the mount serves before stalling.
             let warm_path = root.join("warmup-0");
-            let (warm_thread, warm_rx) = spawn_external_probe(warm_path);
-            let (_, warm_res) = warm_rx
+            let (warm_thread, warm_probe) = spawn_external_probe(warm_path);
+            let (_, warm_res) = warm_probe
+                .done_rx
                 .recv_timeout(READY_TIMEOUT)
                 .expect("warmup probe completes");
             warm_thread.join().unwrap();
@@ -360,27 +418,31 @@ mod tokio_matrix {
                 let _ = done_tx.send(res);
             });
             match done_rx.recv_timeout(READY_TIMEOUT) {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    join.join().unwrap();
+                    runtime.shutdown_timeout(READY_TIMEOUT);
+                }
                 Ok(Err(err)) => {
                     force_unmount(&root);
+                    join.join().unwrap();
+                    runtime.shutdown_timeout(READY_TIMEOUT);
                     panic!("unmount failed: {err}");
                 }
                 Err(_) => {
                     force_unmount(&root);
+                    runtime.shutdown_timeout(READY_TIMEOUT);
                     panic!("unmount timed out");
                 }
             }
-            join.join().unwrap();
-            drop(runtime);
         }
     }
 
     fn run_control(workers: usize) -> RowResult {
         let m = MountedTokio::new(workers, "control");
         let before = m.fs.lookup_count();
-        let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-control-1"));
-        let outcome = observe_probe(&m.root, &probe_rx, || {}, || {});
-        probe_thread.join().unwrap();
+        let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-control-1"));
+        let outcome = observe_probe(&m.root, &probe, || {}, || {});
+        finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
         m.unmount();
         RowResult {
@@ -396,27 +458,26 @@ mod tokio_matrix {
         let m = MountedTokio::new(workers, "self-mount");
         let before = m.fs.lookup_count();
         let probe_path = m.root.join("probe-self-mount-1");
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (probe_tx, probe_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
 
         // Single timer-woken task so the driver-holding worker runs it locally without
         // waking sibling parked workers.
         m.runtime.spawn(async move {
             tokio::time::sleep(IDLE_SETTLE).await;
-            let _ = entered_tx.send(());
-            let start = Instant::now();
+            let _ = started_tx.send(Instant::now());
             let res = std::fs::metadata(&probe_path);
-            let _ = probe_tx.send((start.elapsed(), res));
+            let _ = done_tx.send((Instant::now(), res));
         });
 
-        entered_rx
-            .recv_timeout(READY_TIMEOUT)
-            .expect("driver-holding worker entered self-mount stat");
-
+        let probe = ProbeChannels {
+            started_rx,
+            done_rx,
+        };
         let handle = m.runtime.handle().clone();
         let outcome = observe_probe(
             &m.root,
-            &probe_rx,
+            &probe,
             move || {
                 handle.spawn(async {});
             },
@@ -449,17 +510,17 @@ mod tokio_matrix {
             .recv_timeout(READY_TIMEOUT)
             .expect("driver-holding worker entered blocking recv");
 
-        let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-driver-ext-1"));
+        let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-driver-ext-1"));
         let handle = m.runtime.handle().clone();
         let outcome = observe_probe(
             &m.root,
-            &probe_rx,
+            &probe,
             move || {
                 handle.spawn(async {});
             },
             move || drop(release_tx),
         );
-        probe_thread.join().unwrap();
+        finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
         m.unmount();
         RowResult {
@@ -495,9 +556,9 @@ mod tokio_matrix {
             .expect("sibling worker ran");
         thread::sleep(Duration::from_millis(50));
 
-        let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-nondriver-1"));
-        let outcome = observe_probe(&m.root, &probe_rx, || {}, move || drop(release_tx));
-        probe_thread.join().unwrap();
+        let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-nondriver-1"));
+        let outcome = observe_probe(&m.root, &probe, || {}, move || drop(release_tx));
+        finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
         m.unmount();
         RowResult {
@@ -547,17 +608,17 @@ mod tokio_matrix {
             .recv_timeout(READY_TIMEOUT)
             .expect("driver-holding worker blocked last");
 
-        let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-nminus1-1"));
+        let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-nminus1-1"));
         let handle = m.runtime.handle().clone();
         let outcome = observe_probe(
             &m.root,
-            &probe_rx,
+            &probe,
             move || {
                 handle.spawn(async {});
             },
             move || drop(releases),
         );
-        probe_thread.join().unwrap();
+        finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
         m.unmount();
         RowResult {
@@ -590,17 +651,17 @@ mod tokio_matrix {
                 .expect("worker blocked");
         }
 
-        let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-all-1"));
+        let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-all-1"));
         let handle = m.runtime.handle().clone();
         let outcome = observe_probe(
             &m.root,
-            &probe_rx,
+            &probe,
             move || {
                 handle.spawn(async {});
             },
             move || drop(releases),
         );
-        probe_thread.join().unwrap();
+        finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
         m.unmount();
         RowResult {
@@ -655,7 +716,7 @@ mod tokio_matrix {
                             row.outcome,
                             ProbeOutcome::Stalled {
                                 cleared_by_poke: true,
-                                ..
+                                recovery: "poke",
                             }
                         ),
                         "expected AsyncFd driver stall cleared by poke for {} (M={}), got {:?}",
@@ -670,10 +731,10 @@ mod tokio_matrix {
                             row.outcome,
                             ProbeOutcome::Stalled {
                                 cleared_by_poke: false,
-                                ..
+                                recovery: "release_blockers",
                             }
                         ),
-                        "expected full stall when all workers are blocked (M={}), got {:?}",
+                        "expected full stall recovered by releasing blockers (M={}), got {:?}",
                         row.workers,
                         row.outcome
                     );
@@ -718,8 +779,9 @@ mod async_io_matrix {
                 .expect("filesystem ready within timeout");
 
             let warm_path = root.join("warmup-0");
-            let (warm_thread, warm_rx) = spawn_external_probe(warm_path);
-            let (_, warm_res) = warm_rx
+            let (warm_thread, warm_probe) = spawn_external_probe(warm_path);
+            let (_, warm_res) = warm_probe
+                .done_rx
                 .recv_timeout(READY_TIMEOUT)
                 .expect("warmup probe completes");
             warm_thread.join().unwrap();
@@ -751,9 +813,10 @@ mod async_io_matrix {
                 let _ = done_tx.send(res);
             });
             match done_rx.recv_timeout(READY_TIMEOUT) {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => join.join().unwrap(),
                 Ok(Err(err)) => {
                     force_unmount(&root);
+                    join.join().unwrap();
                     panic!("unmount failed: {err}");
                 }
                 Err(_) => {
@@ -761,7 +824,6 @@ mod async_io_matrix {
                     panic!("unmount timed out");
                 }
             }
-            join.join().unwrap();
         }
     }
 
@@ -780,9 +842,9 @@ mod async_io_matrix {
         {
             let m = MountedAsyncIo::new("control");
             let before = m.fs.lookup_count();
-            let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-aio-control-1"));
-            let outcome = observe_probe(&m.root, &probe_rx, || {}, || {});
-            probe_thread.join().unwrap();
+            let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-aio-control-1"));
+            let outcome = observe_probe(&m.root, &probe, || {}, || {});
+            finish_probe(probe_thread, &outcome);
             let delta = m.fs.lookup_count() - before;
             m.unmount();
             rows.push(RowResult {
@@ -799,24 +861,24 @@ mod async_io_matrix {
             let m = MountedAsyncIo::new("self-mount");
             let before = m.fs.lookup_count();
             let probe_path = m.root.join("probe-aio-self-1");
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (probe_tx, probe_rx) = mpsc::channel();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
 
             async_global_executor::spawn(async move {
                 async_io::Timer::after(IDLE_SETTLE).await;
-                let _ = entered_tx.send(());
-                let start = Instant::now();
+                let _ = started_tx.send(Instant::now());
                 let res = std::fs::metadata(&probe_path);
-                let _ = probe_tx.send((start.elapsed(), res));
+                let _ = done_tx.send((Instant::now(), res));
             })
             .detach();
 
-            entered_rx
-                .recv_timeout(READY_TIMEOUT)
-                .expect("worker entered self-mount stat");
+            let probe = ProbeChannels {
+                started_rx,
+                done_rx,
+            };
             let outcome = observe_probe(
                 &m.root,
-                &probe_rx,
+                &probe,
                 || {
                     async_global_executor::spawn(async {}).detach();
                 },
@@ -850,16 +912,16 @@ mod async_io_matrix {
             entered_rx
                 .recv_timeout(READY_TIMEOUT)
                 .expect("worker entered blocking recv");
-            let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-aio-ext-1"));
+            let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-aio-ext-1"));
             let outcome = observe_probe(
                 &m.root,
-                &probe_rx,
+                &probe,
                 || {
                     async_global_executor::spawn(async {}).detach();
                 },
                 move || drop(release_tx),
             );
-            probe_thread.join().unwrap();
+            finish_probe(probe_thread, &outcome);
             let delta = m.fs.lookup_count() - before;
             m.unmount();
             rows.push(RowResult {
@@ -894,16 +956,16 @@ mod async_io_matrix {
                     .expect("worker blocked");
             }
 
-            let (probe_thread, probe_rx) = spawn_external_probe(m.root.join("probe-aio-all-1"));
+            let (probe_thread, probe) = spawn_external_probe(m.root.join("probe-aio-all-1"));
             let outcome = observe_probe(
                 &m.root,
-                &probe_rx,
+                &probe,
                 || {
                     async_global_executor::spawn(async {}).detach();
                 },
                 move || drop(releases),
             );
-            probe_thread.join().unwrap();
+            finish_probe(probe_thread, &outcome);
             let delta = m.fs.lookup_count() - before;
             m.unmount();
             rows.push(RowResult {
@@ -932,7 +994,7 @@ mod async_io_matrix {
             rows[3].outcome,
             ProbeOutcome::Stalled {
                 cleared_by_poke: false,
-                ..
+                recovery: "release_blockers",
             }
         ));
     }
