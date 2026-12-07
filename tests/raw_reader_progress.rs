@@ -132,10 +132,7 @@ impl Filesystem for SharedProbeFs {
 enum ProbeOutcome {
     Completed(Duration),
     SlowCompleted(Duration),
-    Inconclusive {
-        reason: &'static str,
-        completed: bool,
-    },
+    Inconclusive(&'static str),
     Stalled {
         cleared_by_poke: bool,
         recovery: &'static str,
@@ -159,7 +156,7 @@ fn format_outcome(outcome: &ProbeOutcome) -> String {
         ProbeOutcome::SlowCompleted(elapsed) => {
             format!("SLOW ({:.2} ms)", elapsed.as_secs_f64() * 1000.0)
         }
-        ProbeOutcome::Inconclusive { reason, .. } => format!("INCONCLUSIVE ({reason})"),
+        ProbeOutcome::Inconclusive(reason) => format!("INCONCLUSIVE ({reason})"),
         ProbeOutcome::Stalled {
             cleared_by_poke,
             recovery,
@@ -189,13 +186,39 @@ fn print_table(rows: &[RowResult]) {
     eprintln!();
 }
 
+/// Decodes Linux `show_mountinfo` `\ooo` octal escapes (space `\040`, tab `\011`, etc.).
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Returns the FUSE device minor number for `mount_path` from `/proc/self/mountinfo`.
+/// Does not stat `mount_path`, so it stays non-blocking on a stalled mount.
 fn fuse_connection_minor(mount_path: &Path) -> Option<String> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let path = mount_path.to_str()?;
+    let target_str = mount_path.to_str()?;
     let device = mountinfo.lines().find_map(|line| {
         let fields = line.split(' ').collect::<Vec<_>>();
-        (fields.get(4) == Some(&path)).then(|| fields[2].to_owned())
+        let mounted = unescape_mountinfo_path(fields.get(4)?);
+        (mounted == target_str).then(|| fields[2].to_owned())
     })?;
     device.split(':').nth(1).map(str::to_owned)
 }
@@ -274,17 +297,11 @@ fn finish_inconclusive(
 ) -> ProbeOutcome {
     release_blockers();
     if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
-        return ProbeOutcome::Inconclusive {
-            reason,
-            completed: true,
-        };
+        return ProbeOutcome::Inconclusive(reason);
     }
     force_unmount(mount_path);
     if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
-        ProbeOutcome::Inconclusive {
-            reason,
-            completed: true,
-        }
+        ProbeOutcome::Inconclusive(reason)
     } else {
         ProbeOutcome::Unrecovered
     }
@@ -337,11 +354,17 @@ fn observe_probe(
                 );
             }
 
+            let poked_at = Instant::now();
             poke();
-            if let Ok((_, res)) = probe.done_rx.recv_timeout(RECOVERY_TIMEOUT) {
+            if let Ok((completed_at, res)) = probe.done_rx.recv_timeout(RECOVERY_TIMEOUT) {
                 let err = res.expect_err("probe name does not exist");
                 assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
                 release_blockers();
+                if completed_at < poked_at {
+                    return ProbeOutcome::SlowCompleted(
+                        completed_at.saturating_duration_since(started_at),
+                    );
+                }
                 return ProbeOutcome::Stalled {
                     cleared_by_poke: true,
                     recovery: "poke",
@@ -392,16 +415,21 @@ fn spawn_external_probe(probe_path: PathBuf) -> (thread::JoinHandle<()>, ProbeCh
     )
 }
 
+/// Every outcome except `Unrecovered` received a completion message from `done_rx`.
 fn probe_completed(outcome: &ProbeOutcome) -> bool {
+    !matches!(outcome, ProbeOutcome::Unrecovered)
+}
+
+/// Whether recovery may have already detached the mount via `force_unmount`.
+fn may_be_detached(outcome: &ProbeOutcome) -> bool {
     matches!(
         outcome,
-        ProbeOutcome::Completed(_)
-            | ProbeOutcome::SlowCompleted(_)
-            | ProbeOutcome::Inconclusive {
-                completed: true,
+        ProbeOutcome::Unrecovered
+            | ProbeOutcome::Inconclusive(_)
+            | ProbeOutcome::Stalled {
+                recovery: "force_unmount",
                 ..
             }
-            | ProbeOutcome::Stalled { .. }
     )
 }
 
@@ -417,8 +445,9 @@ mod tokio_matrix {
     use tokio::runtime::{Builder, Runtime};
 
     struct MountedTokio {
-        _dir: tempfile::TempDir,
+        // Drop `_cleanup` before `_dir` so a panic detaches the mount before deleting the directory.
         _cleanup: CleanupGuard,
+        _dir: tempfile::TempDir,
         root: PathBuf,
         fs: Arc<ProbeFs>,
         handle: infinidysk_fuse::raw::MountHandle,
@@ -433,7 +462,8 @@ mod tokio_matrix {
                 .build()
                 .expect("build tokio runtime");
             let dir = tempfile::tempdir().expect("tempdir");
-            let root = dir.path().to_owned();
+            // Canonicalize before mounting so `/proc/self/mountinfo` matches without stating a stalled mount.
+            let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
             let cleanup = CleanupGuard(root.clone());
             let (fs, ready_rx) = ProbeFs::new();
 
@@ -463,8 +493,8 @@ mod tokio_matrix {
             );
 
             Self {
-                _dir: dir,
                 _cleanup: cleanup,
+                _dir: dir,
                 root,
                 fs,
                 handle,
@@ -472,7 +502,8 @@ mod tokio_matrix {
             }
         }
 
-        fn unmount(self) {
+        fn unmount(self, outcome: &ProbeOutcome) {
+            // Bind `_dir` before `_cleanup` so local drop order still detaches before deleting.
             let Self {
                 _dir,
                 _cleanup,
@@ -481,6 +512,7 @@ mod tokio_matrix {
                 runtime,
                 ..
             } = self;
+            let detached = may_be_detached(outcome);
             let (done_tx, done_rx) = mpsc::channel();
             let rt_handle = runtime.handle().clone();
             let join = thread::spawn(move || {
@@ -496,12 +528,16 @@ mod tokio_matrix {
                     force_unmount(&root);
                     join.join().unwrap();
                     runtime.shutdown_timeout(READY_TIMEOUT);
-                    panic!("unmount failed: {err}");
+                    if !detached {
+                        panic!("unmount failed: {err}");
+                    }
                 }
                 Err(_) => {
                     force_unmount(&root);
                     runtime.shutdown_timeout(READY_TIMEOUT);
-                    panic!("unmount timed out");
+                    if !detached {
+                        panic!("unmount timed out");
+                    }
                 }
             }
         }
@@ -514,7 +550,7 @@ mod tokio_matrix {
         let outcome = observe_probe(&m.root, &probe, || {}, || {});
         finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
-        m.unmount();
+        m.unmount(&outcome);
         RowResult {
             runtime: "tokio",
             workers,
@@ -554,7 +590,7 @@ mod tokio_matrix {
             || {},
         );
         let delta = m.fs.lookup_count() - before;
-        m.unmount();
+        m.unmount(&outcome);
         RowResult {
             runtime: "tokio",
             workers,
@@ -592,7 +628,7 @@ mod tokio_matrix {
         );
         finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
-        m.unmount();
+        m.unmount(&outcome);
         RowResult {
             runtime: "tokio",
             workers,
@@ -630,7 +666,7 @@ mod tokio_matrix {
         let outcome = observe_probe(&m.root, &probe, || {}, move || drop(release_tx));
         finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
-        m.unmount();
+        m.unmount(&outcome);
         RowResult {
             runtime: "tokio",
             workers,
@@ -690,7 +726,7 @@ mod tokio_matrix {
         );
         finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
-        m.unmount();
+        m.unmount(&outcome);
         RowResult {
             runtime: "tokio",
             workers,
@@ -733,7 +769,7 @@ mod tokio_matrix {
         );
         finish_probe(probe_thread, &outcome);
         let delta = m.fs.lookup_count() - before;
-        m.unmount();
+        m.unmount(&outcome);
         RowResult {
             runtime: "tokio",
             workers,
@@ -762,12 +798,6 @@ mod tokio_matrix {
         print_table(&rows);
 
         for row in &rows {
-            assert!(
-                row.lookups_delta >= 1,
-                "row {:?} ({}) did not reach FUSE lookup",
-                row.shape,
-                row.workers
-            );
             match row.shape {
                 "0 / M (control)" | "1 / M non-driver worker + external stat" => {
                     assert!(
@@ -811,6 +841,12 @@ mod tokio_matrix {
                 }
                 other => panic!("unexpected row shape: {other}"),
             }
+            assert!(
+                row.lookups_delta >= 1,
+                "row {:?} ({}) did not reach FUSE lookup",
+                row.shape,
+                row.workers
+            );
         }
     }
 }
@@ -823,8 +859,9 @@ mod async_io_matrix {
     const WORKERS: usize = 2;
 
     struct MountedAsyncIo {
-        _dir: tempfile::TempDir,
+        // Drop `_cleanup` before `_dir` so a panic detaches the mount before deleting the directory.
         _cleanup: CleanupGuard,
+        _dir: tempfile::TempDir,
         root: PathBuf,
         fs: Arc<ProbeFs>,
         handle: infinidysk_fuse::raw::MountHandle,
@@ -833,7 +870,8 @@ mod async_io_matrix {
     impl MountedAsyncIo {
         fn new(name: &str) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
-            let root = dir.path().to_owned();
+            // Canonicalize before mounting so `/proc/self/mountinfo` matches without stating a stalled mount.
+            let root = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
             let cleanup = CleanupGuard(root.clone());
             let (fs, ready_rx) = ProbeFs::new();
 
@@ -861,15 +899,16 @@ mod async_io_matrix {
             );
 
             Self {
-                _dir: dir,
                 _cleanup: cleanup,
+                _dir: dir,
                 root,
                 fs,
                 handle,
             }
         }
 
-        fn unmount(self) {
+        fn unmount(self, outcome: &ProbeOutcome) {
+            // Bind `_dir` before `_cleanup` so local drop order still detaches before deleting.
             let Self {
                 _dir,
                 _cleanup,
@@ -877,6 +916,7 @@ mod async_io_matrix {
                 handle,
                 ..
             } = self;
+            let detached = may_be_detached(outcome);
             let (done_tx, done_rx) = mpsc::channel();
             let join = thread::spawn(move || {
                 let res = async_global_executor::block_on(handle.unmount());
@@ -887,11 +927,15 @@ mod async_io_matrix {
                 Ok(Err(err)) => {
                     force_unmount(&root);
                     join.join().unwrap();
-                    panic!("unmount failed: {err}");
+                    if !detached {
+                        panic!("unmount failed: {err}");
+                    }
                 }
                 Err(_) => {
                     force_unmount(&root);
-                    panic!("unmount timed out");
+                    if !detached {
+                        panic!("unmount timed out");
+                    }
                 }
             }
         }
@@ -916,7 +960,7 @@ mod async_io_matrix {
             let outcome = observe_probe(&m.root, &probe, || {}, || {});
             finish_probe(probe_thread, &outcome);
             let delta = m.fs.lookup_count() - before;
-            m.unmount();
+            m.unmount(&outcome);
             rows.push(RowResult {
                 runtime: "async-io",
                 workers: WORKERS,
@@ -955,7 +999,7 @@ mod async_io_matrix {
                 || {},
             );
             let delta = m.fs.lookup_count() - before;
-            m.unmount();
+            m.unmount(&outcome);
             rows.push(RowResult {
                 runtime: "async-io",
                 workers: WORKERS,
@@ -993,7 +1037,7 @@ mod async_io_matrix {
             );
             finish_probe(probe_thread, &outcome);
             let delta = m.fs.lookup_count() - before;
-            m.unmount();
+            m.unmount(&outcome);
             rows.push(RowResult {
                 runtime: "async-io",
                 workers: WORKERS,
@@ -1037,7 +1081,7 @@ mod async_io_matrix {
             );
             finish_probe(probe_thread, &outcome);
             let delta = m.fs.lookup_count() - before;
-            m.unmount();
+            m.unmount(&outcome);
             rows.push(RowResult {
                 runtime: "async-io",
                 workers: WORKERS,
@@ -1049,6 +1093,32 @@ mod async_io_matrix {
 
         print_table(&rows);
 
+        assert!(
+            matches!(rows[0].outcome, ProbeOutcome::Completed(_)),
+            "expected control row to complete, got {:?}",
+            rows[0].outcome
+        );
+        assert!(
+            matches!(rows[1].outcome, ProbeOutcome::Completed(_)),
+            "expected self-mount row to complete, got {:?}",
+            rows[1].outcome
+        );
+        assert!(
+            matches!(rows[2].outcome, ProbeOutcome::Completed(_)),
+            "expected non-FUSE row to complete, got {:?}",
+            rows[2].outcome
+        );
+        assert!(
+            matches!(
+                rows[3].outcome,
+                ProbeOutcome::Stalled {
+                    cleared_by_poke: false,
+                    recovery: "release_blockers",
+                }
+            ),
+            "expected all-blocked row to recover by releasing blockers, got {:?}",
+            rows[3].outcome
+        );
         for row in &rows {
             assert!(
                 row.lookups_delta >= 1,
@@ -1057,15 +1127,5 @@ mod async_io_matrix {
                 row.workers
             );
         }
-        assert!(matches!(rows[0].outcome, ProbeOutcome::Completed(_)));
-        assert!(matches!(rows[1].outcome, ProbeOutcome::Completed(_)));
-        assert!(matches!(rows[2].outcome, ProbeOutcome::Completed(_)));
-        assert!(matches!(
-            rows[3].outcome,
-            ProbeOutcome::Stalled {
-                cleared_by_poke: false,
-                recovery: "release_blockers",
-            }
-        ));
     }
 }

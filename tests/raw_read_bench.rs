@@ -256,7 +256,7 @@ fn linux_helper_mount_read_benchmark() {
 
     let bench_root = root.clone();
     let bench_fs = fs.clone();
-    thread::spawn(move || {
+    let bench_result = thread::spawn(move || {
         eprintln!("\n=== infinidysk-fuse Linux helper-mount read benchmark ===");
         let mut next_stream_id = 0u64;
 
@@ -353,8 +353,12 @@ fn linux_helper_mount_read_benchmark() {
             percentile(&stat_latencies, 0.99).as_secs_f64() * 1e6,
         );
     })
-    .join()
-    .unwrap();
+    .join();
 
-    runtime.block_on(handle.unmount()).expect("unmount");
+    // Always unmount before `dir` drops so a benchmark panic does not delete a live mount.
+    let unmount_result = runtime.block_on(handle.unmount());
+    if let Err(payload) = bench_result {
+        std::panic::resume_unwind(payload);
+    }
+    unmount_result.expect("unmount");
 }
