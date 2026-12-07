@@ -1,6 +1,6 @@
 //! reply structures.
 use std::ffi::OsString;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -92,22 +92,35 @@ pub struct ReplyInit {
 
     /// Optional maximum number of pending background FUSE requests.
     ///
-    /// The kernel queues background requests (readahead, async reads) up to this
-    /// limit. If `None`, defaults to `DEFAULT_MAX_BACKGROUND` (12).
-    pub max_background: Option<u16>,
+    /// The kernel queues background requests (readahead, async direct I/O) up to this
+    /// limit. If `None`, defaults to `12` (the Linux kernel default).
+    ///
+    /// On Linux, mounts without `CAP_SYS_ADMIN` are capped at the `fuse.max_user_bgreq`
+    /// module parameter, so the active kernel limit may be lower than requested.
+    /// FreeBSD ignores this field. macFUSE kernel behavior is unknown.
+    pub max_background: Option<NonZeroU16>,
 
     /// Optional congestion threshold for background FUSE requests.
     ///
-    /// When the number of pending background requests exceeds this threshold,
-    /// the kernel starts throttling. If `None`, defaults to
-    /// `DEFAULT_CONGESTION_THRESHOLD` (75% of `max_background`).
-    pub congestion_threshold: Option<u16>,
+    /// On Linux, when the number of pending background requests reaches or exceeds this
+    /// threshold, the kernel throttles background I/O (such as async readahead and
+    /// non-blocking writeback). If `None`, defaults to 75% of the effective
+    /// `max_background` (integer floor, minimum `1`; for example `9` for `12`, `48` for
+    /// `64`, and `1` for `1`).
+    ///
+    /// Values above the effective `max_background` are clamped to `max_background`.
+    /// On Linux, mounts without `CAP_SYS_ADMIN` are capped at the
+    /// `fuse.max_user_congthresh` module parameter, so the active kernel threshold may
+    /// be lower than requested. FreeBSD ignores this field. macFUSE kernel behavior is
+    /// unknown.
+    pub congestion_threshold: Option<NonZeroU16>,
 }
 
 impl ReplyInit {
     /// Create a new `ReplyInit` with the given max write size.
     ///
-    /// All optional fields default to `None`, which uses kernel defaults.
+    /// Optional fields default to `None` (`max_background = 12`,
+    /// `congestion_threshold = 75%` of the effective `max_background`, minimum `1`).
     pub fn new(max_write: NonZeroU32) -> Self {
         Self {
             max_write,
