@@ -428,7 +428,7 @@ impl NonBlockFuseConnection {
                 Err(e)
             }
             Ok(file) => Ok(Self {
-                fd: AsyncFd::new(file.into())?,
+                fd: Self::register(file.into())?,
                 read: Mutex::new(()),
                 write: Mutex::new(()),
             }),
@@ -473,9 +473,16 @@ impl NonBlockFuseConnection {
         Self::set_fd_non_blocking(fd.as_fd())?;
 
         Ok(Self {
-            fd: AsyncFd::new(fd)?,
+            fd: Self::register(fd)?,
             read: Mutex::new(()),
         })
+    }
+
+    fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+        // SAFETY: `AsyncFd` takes ownership of `fd`, so the descriptor stays open and refers to
+        // the same file description until the `AsyncFd` drops it. `OwnedFd::as_raw_fd` always
+        // returns that same descriptor.
+        Ok(unsafe { AsyncFd::register(fd) }?)
     }
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]

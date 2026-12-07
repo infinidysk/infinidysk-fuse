@@ -39,13 +39,16 @@ nix = { version = "0.32.0", default-features = false, features = ["fs", "mount",
 slab = "0.4.12"
 tracing = "0.1.44"
 trait-make = "0.1"
-which = { version = "8.0.2", optional = true }
 zerocopy = { version = "0.8.42", features = ["derive", "std"] }
 
 [dependencies.tokio]
-version = "1.50"
+version = "1.54"
 features = ["fs", "rt", "sync", "net", "macros", "process", "time"]
 optional = true
+
+# Only the Linux unprivileged mount runs fusermount3.
+[target.'cfg(target_os = "linux")'.dependencies]
+which = { version = "8.0.2", optional = true }
 
 # The macOS mount always receives the device descriptor over a socket.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -64,4 +67,4 @@ targets = [
 
 [dev-dependencies]
 tempfile = "3.27"
-tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
