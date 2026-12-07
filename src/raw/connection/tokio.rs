@@ -686,14 +686,59 @@ mod tests {
     fn nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke() {
         use std::future::Future;
         use std::os::fd::OwnedFd;
+        use std::sync::Mutex as StdMutex;
 
         use super::NonBlockFuseConnection;
 
         const STALL_WINDOW: Duration = Duration::from_millis(300);
 
+        #[derive(Default)]
+        struct ParkState {
+            parked: usize,
+            armed: bool,
+            saw_all_parked: bool,
+        }
+
+        #[derive(Default)]
+        struct ParkTracker {
+            state: StdMutex<ParkState>,
+        }
+
+        impl ParkTracker {
+            fn arm(&self) {
+                let mut state = self.state.lock().expect("park lock");
+                state.armed = true;
+                state.saw_all_parked = state.parked == 2;
+            }
+
+            fn on_park(&self) {
+                let mut state = self.state.lock().expect("park lock");
+                state.parked += 1;
+                if state.armed && state.parked == 2 {
+                    state.saw_all_parked = true;
+                }
+            }
+
+            fn on_unpark(&self) {
+                let mut state = self.state.lock().expect("park lock");
+                state.parked -= 1;
+            }
+
+            fn snapshot(&self) -> (usize, bool) {
+                let state = self.state.lock().expect("park lock");
+                (state.parked, state.saw_all_parked)
+            }
+        }
+
+        let tracker = Arc::new(ParkTracker::default());
+        let park_tracker = tracker.clone();
+        let unpark_tracker = tracker.clone();
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
+            .on_thread_park(move || park_tracker.on_park())
+            .on_thread_unpark(move || unpark_tracker.on_unpark())
             .build()
             .expect("build runtime");
 
@@ -705,6 +750,7 @@ mod tests {
 
         let reader_pending = Arc::new(tokio::sync::Notify::new());
         let reader_pending_wait = reader_pending.clone();
+        let arm_tracker = tracker.clone();
 
         let connection = {
             let _guard = runtime.enter();
@@ -730,8 +776,10 @@ mod tests {
 
         runtime.spawn(async move {
             reader_pending_wait.notified().await;
-            // Let both workers park idle so this timer wakes only the driver-holding worker.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Latch `saw_all_parked` once both workers park idle while the timer is pending,
+            // proving this timer wakes the driver-holding worker while the sibling stays parked.
+            arm_tracker.arm();
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let _ = blocker_entered_tx.send(());
             let _ = blocker_release_rx.recv();
         });
@@ -742,6 +790,16 @@ mod tests {
         blocker_entered_rx
             .recv_timeout(LIMIT)
             .expect("driver-holding worker entered the blocking task");
+
+        let (parked, saw_all_parked) = tracker.snapshot();
+        assert!(
+            saw_all_parked,
+            "both workers must park idle before the timer wakes the driver holder"
+        );
+        assert_eq!(
+            parked, 1,
+            "the second worker must stay parked while the driver holder blocks"
+        );
 
         peer.write_all(b"request").expect("write request");
 
