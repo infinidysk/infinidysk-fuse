@@ -478,6 +478,16 @@ impl NonBlockFuseConnection {
         })
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        Self::set_fd_non_blocking(fd.as_fd())?;
+
+        Ok(Self {
+            fd: Self::register(fd)?,
+            read: Mutex::new(()),
+        })
+    }
+
     fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
         // SAFETY: `AsyncFd` takes ownership of `fd`, so the descriptor stays open and refers to
         // the same file description until the `AsyncFd` drops it. `OwnedFd::as_raw_fd` always
@@ -669,5 +679,72 @@ mod tests {
             drop(peer);
             assert!(within(LIMIT, reads.exited()).await.is_some());
         });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[test]
+    fn nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke() {
+        use std::os::fd::OwnedFd;
+
+        use super::NonBlockFuseConnection;
+
+        const STALL_WINDOW: Duration = Duration::from_millis(300);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        let (ours, mut peer) = pair();
+        let (read_done_tx, read_done_rx) = mpsc::channel();
+        let (blocker_entered_tx, blocker_entered_rx) = mpsc::channel();
+        let (blocker_release_tx, blocker_release_rx) = mpsc::channel::<()>();
+
+        let reader_started = Arc::new(tokio::sync::Notify::new());
+        let reader_started_wait = reader_started.clone();
+
+        let connection = {
+            let _guard = runtime.enter();
+            NonBlockFuseConnection::from_fd(OwnedFd::from(ours)).expect("register socket")
+        };
+
+        runtime.spawn(async move {
+            reader_started.notify_one();
+            let (_, res) = connection.read_vectored(vec![0; 16], vec![0; 16]).await;
+            let _ = read_done_tx.send(res);
+        });
+
+        runtime.spawn(async move {
+            reader_started_wait.notified().await;
+            // Let both workers park idle so this timer wakes only the driver-holding worker.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = blocker_entered_tx.send(());
+            let _ = blocker_release_rx.recv();
+        });
+
+        blocker_entered_rx
+            .recv_timeout(LIMIT)
+            .expect("driver-holding worker entered the blocking task");
+
+        peer.write_all(b"request").expect("write request");
+
+        // With the driver holder blocked and no remote wake, the second worker stays parked.
+        assert_eq!(
+            read_done_rx.recv_timeout(STALL_WINDOW).unwrap_err(),
+            mpsc::RecvTimeoutError::Timeout,
+            "AsyncFd read unexpectedly completed while the driver holder was blocked"
+        );
+
+        // An external spawn wakes the idle second worker, which picks up the I/O driver.
+        runtime.spawn(async {});
+
+        let bytes = read_done_rx
+            .recv_timeout(LIMIT)
+            .expect("poke wakes the idle worker and completes the read")
+            .expect("read succeeds");
+        assert_eq!(bytes, b"request".len());
+
+        drop(blocker_release_tx);
     }
 }
