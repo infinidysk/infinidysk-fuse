@@ -43,7 +43,7 @@ which = { version = "8.0.2", optional = true }
 zerocopy = { version = "0.8.42", features = ["derive", "std"] }
 
 [dependencies.tokio]
-version = "1.50"
+version = "1.54"
 features = ["fs", "rt", "sync", "net", "macros", "process", "time"]
 optional = true
 
@@ -64,4 +64,4 @@ targets = [
 
 [dev-dependencies]
 tempfile = "3.27"
-tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
