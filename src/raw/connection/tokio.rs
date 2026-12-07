@@ -478,6 +478,16 @@ impl NonBlockFuseConnection {
         })
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        Self::set_fd_non_blocking(fd.as_fd())?;
+
+        Ok(Self {
+            fd: Self::register(fd)?,
+            read: Mutex::new(()),
+        })
+    }
+
     fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
         // SAFETY: `AsyncFd` takes ownership of `fd`, so the descriptor stays open and refers to
         // the same file description until the `AsyncFd` drops it. `OwnedFd::as_raw_fd` always
@@ -669,5 +679,147 @@ mod tests {
             drop(peer);
             assert!(within(LIMIT, reads.exited()).await.is_some());
         });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[test]
+    #[ignore = "reproduces Tokio AsyncFd driver starvation (#66); flip and un-ignore when the transport fix lands"]
+    fn nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke() {
+        use std::future::Future;
+        use std::os::fd::OwnedFd;
+        use std::sync::Mutex as StdMutex;
+
+        use super::NonBlockFuseConnection;
+
+        const STALL_WINDOW: Duration = Duration::from_millis(300);
+
+        #[derive(Default)]
+        struct ParkState {
+            parked: usize,
+            armed: bool,
+            saw_all_parked: bool,
+        }
+
+        #[derive(Default)]
+        struct ParkTracker {
+            state: StdMutex<ParkState>,
+        }
+
+        impl ParkTracker {
+            fn arm(&self) {
+                let mut state = self.state.lock().expect("park lock");
+                state.armed = true;
+                state.saw_all_parked = state.parked == 2;
+            }
+
+            fn on_park(&self) {
+                let mut state = self.state.lock().expect("park lock");
+                state.parked += 1;
+                if state.armed && state.parked == 2 {
+                    state.saw_all_parked = true;
+                }
+            }
+
+            fn on_unpark(&self) {
+                let mut state = self.state.lock().expect("park lock");
+                state.parked -= 1;
+            }
+
+            fn snapshot(&self) -> (usize, bool) {
+                let state = self.state.lock().expect("park lock");
+                (state.parked, state.saw_all_parked)
+            }
+        }
+
+        let tracker = Arc::new(ParkTracker::default());
+        let park_tracker = tracker.clone();
+        let unpark_tracker = tracker.clone();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_park(move || park_tracker.on_park())
+            .on_thread_unpark(move || unpark_tracker.on_unpark())
+            .build()
+            .expect("build runtime");
+
+        let (ours, mut peer) = pair();
+        let (read_done_tx, read_done_rx) = mpsc::channel();
+        let (reader_pending_tx, reader_pending_rx) = mpsc::channel();
+        let (blocker_entered_tx, blocker_entered_rx) = mpsc::channel();
+        let (blocker_release_tx, blocker_release_rx) = mpsc::channel::<()>();
+
+        let reader_pending = Arc::new(tokio::sync::Notify::new());
+        let reader_pending_wait = reader_pending.clone();
+        let arm_tracker = tracker.clone();
+
+        let connection = {
+            let _guard = runtime.enter();
+            NonBlockFuseConnection::from_fd(OwnedFd::from(ours)).expect("register socket")
+        };
+
+        runtime.spawn(async move {
+            let mut read = pin!(connection.read_vectored(vec![0; 16], vec![0; 16]));
+            let mut pending_tx = Some(reader_pending_tx);
+            let (_, res) = std::future::poll_fn(|cx| {
+                let poll = read.as_mut().poll(cx);
+                if poll.is_pending()
+                    && let Some(tx) = pending_tx.take()
+                {
+                    let _ = tx.send(());
+                    reader_pending.notify_one();
+                }
+                poll
+            })
+            .await;
+            let _ = read_done_tx.send(res);
+        });
+
+        runtime.spawn(async move {
+            reader_pending_wait.notified().await;
+            // Latch `saw_all_parked` once both workers park idle while the timer is pending,
+            // proving this timer wakes the driver-holding worker while the sibling stays parked.
+            arm_tracker.arm();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = blocker_entered_tx.send(());
+            let _ = blocker_release_rx.recv();
+        });
+
+        reader_pending_rx
+            .recv_timeout(LIMIT)
+            .expect("reader polled AsyncFd and registered as pending");
+        blocker_entered_rx
+            .recv_timeout(LIMIT)
+            .expect("driver-holding worker entered the blocking task");
+
+        let (parked, saw_all_parked) = tracker.snapshot();
+        assert!(
+            saw_all_parked,
+            "both workers must park idle before the timer wakes the driver holder"
+        );
+        assert_eq!(
+            parked, 1,
+            "the second worker must stay parked while the driver holder blocks"
+        );
+
+        peer.write_all(b"request").expect("write request");
+
+        // With the driver holder blocked and no remote wake, the second worker stays parked.
+        assert_eq!(
+            read_done_rx.recv_timeout(STALL_WINDOW).unwrap_err(),
+            mpsc::RecvTimeoutError::Timeout,
+            "AsyncFd read unexpectedly completed while the driver holder was blocked"
+        );
+
+        // An external spawn wakes the idle second worker, which picks up the I/O driver.
+        runtime.spawn(async {});
+
+        let bytes = read_done_rx
+            .recv_timeout(LIMIT)
+            .expect("poke wakes the idle worker and completes the read")
+            .expect("read succeeds");
+        assert_eq!(bytes, b"request".len());
+
+        drop(blocker_release_tx);
     }
 }
