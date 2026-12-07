@@ -1366,7 +1366,7 @@ fn mount_handle_with(
             task: session.start(),
             mount_target: MountTarget::Mock(mount),
             #[cfg(target_os = "linux")]
-            connection,
+            connection: Arc::downgrade(&connection),
             destroy_notify: Arc::new(async_notify::Notify::new()),
             reads,
         }),
@@ -1498,6 +1498,38 @@ async fn busy_unmount_preserves_ebusy() {
         .expect_err("busy mount returns EBUSY");
     assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
     assert_eq!(mount.calls(), 1);
+}
+
+#[derive(Debug)]
+struct SignalingMount {
+    unmount_done: Arc<Signal>,
+    calls: AtomicUsize,
+}
+
+impl MockMountOps for SignalingMount {
+    fn try_unmount(&self) -> UnmountOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.unmount_done.notify_one();
+        UnmountOutcome::ConfirmedExternalUnmount
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_handle_runs_mount_cleanup() {
+    let unmount_done = Arc::new(Signal::new());
+    let mount = Arc::new(SignalingMount {
+        unmount_done: unmount_done.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    drop(kernel.requests);
+
+    drop(handle);
+    timeout(WAIT, unmount_done.notified())
+        .await
+        .expect("drop runs mount cleanup within the timeout");
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
 }
 
 mod request_spans {

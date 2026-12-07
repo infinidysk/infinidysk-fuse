@@ -16,6 +16,8 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SendError;
 use std::task::Context;
@@ -49,9 +51,11 @@ use crate::raw::connection::{BlockingReads, Slot};
 use crate::raw::filesystem::Filesystem;
 #[cfg(target_os = "freebsd")]
 use crate::raw::mount_ownership::snapshot_freebsd_fsids;
-#[cfg(target_os = "macos")]
-use crate::raw::mount_ownership::snapshot_macos_fsids;
+#[cfg(target_os = "linux")]
+use crate::raw::mount_ownership::snapshot_linux_pre_mount_dev;
 use crate::raw::mount_ownership::{MountTarget, OsMount, UnmountOutcome, canonicalize_mount_path};
+#[cfg(target_os = "macos")]
+use crate::raw::mount_ownership::{capture_macos_after_helper, snapshot_macos_fsids};
 use crate::raw::reply::ReplyXAttr;
 use crate::raw::request::Request;
 use crate::{Errno, Inode, SetAttr};
@@ -450,7 +454,7 @@ fn spawn_teardown(
 ) -> Result<Arc<Slot<IoResult<()>>>, MountHandleInner> {
     let slot = Arc::new(Slot::default());
     let result = slot.clone();
-    let (handoff, received) = std::sync::mpsc::sync_channel::<MountHandleInner>(1);
+    let (handoff, received) = std::sync::mpsc::sync_channel::<MountHandleInner>(0);
     let spawned = std::thread::Builder::new()
         .name("fuse-teardown".into())
         .spawn(move || {
@@ -513,11 +517,13 @@ async fn reader_deadline(limit: Duration) -> IoResult<()> {
 struct MountHandleInner {
     task: SessionTask,
     mount_target: MountTarget,
-    /// Keeps the device descriptor open until teardown finishes on Linux, so ownership checks
-    /// can poll it for `POLLERR`. Not kept on FreeBSD/macOS so the device closes as soon as
-    /// dispatch ends and `unmount(2)` does not wait for a `FUSE_DESTROY` reply.
+    /// Weak handle to the Linux device connection. Holding `Weak` (not `Arc`) ensures that if the
+    /// session fails or panics while the caller retains [`MountHandle`], the last `/dev/fuse`
+    /// descriptor closes immediately and wakes pending kernel waiters with `ENOTCONN`. During
+    /// teardown of a still-live session, `inner_unmount` temporarily upgrades this across
+    /// `try_unmount` so the healthy `!POLLERR` probe path works even without `statmount`.
     #[cfg(target_os = "linux")]
-    connection: Arc<FuseConnection>,
+    connection: Weak<FuseConnection>,
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
 }
@@ -526,6 +532,12 @@ impl MountHandleInner {
     /// Ends the session, verifies mount ownership before unmounting, and waits for blocking reads.
     /// A session error wins over an unmount error.
     async fn inner_unmount(mut self, on_drop: bool) -> IoResult<()> {
+        // If the session is still live, keep `/dev/fuse` open only across `try_unmount` so the
+        // healthy `!POLLERR` check succeeds without needing `statmount`; drop it right after.
+        // If the session already failed or exited, `upgrade()` returns `None` immediately.
+        #[cfg(target_os = "linux")]
+        let live_connection = self.connection.upgrade();
+
         self.reads.close();
         self.destroy_notify.notify();
 
@@ -537,7 +549,13 @@ impl MountHandleInner {
 
         // Only the unmount releases a blocked read, so wait for reads after it, never before.
         #[cfg(target_os = "linux")]
-        let outcome = self.mount_target.try_unmount(self.connection.as_fd_opt());
+        let outcome = self.mount_target.try_unmount(
+            live_connection
+                .as_deref()
+                .and_then(FuseConnection::as_fd_opt),
+        );
+        #[cfg(target_os = "linux")]
+        drop(live_connection);
         #[cfg(not(target_os = "linux"))]
         let outcome = self.mount_target.try_unmount();
 
@@ -720,7 +738,25 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let reads = fuse_connection.blocking_reads();
         let helper_done = fuse_connection.macos_helper_done();
-        self.fuse_connection.replace(Arc::new(fuse_connection));
+        let connection = Arc::new(fuse_connection);
+        let connection_weak: Weak<FuseConnection> = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
+
+        // Capture FSID eagerly when `mount_macfuse` exits instead of deferring the pathname diff
+        // to teardown, when a replacement mount could already occupy the path.
+        let captured = Arc::new(Slot::default());
+        let captured_slot = captured.clone();
+        let capture_path = canonical_path.clone();
+        spawn_task(async move {
+            let helper_result = helper_done.take().await;
+            let identity = capture_macos_after_helper(
+                &capture_path,
+                before_fsids,
+                helper_result,
+                &connection_weak,
+            );
+            captured_slot.put(identity);
+        });
 
         self.filesystem.replace(Arc::new(fs));
 
@@ -731,8 +767,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 task: self.start(),
                 mount_target: MountTarget::Os(Box::new(OsMount::new_macos(
                     canonical_path,
-                    before_fsids,
-                    helper_done,
+                    captured,
                 ))),
                 destroy_notify: notify,
                 reads,
@@ -751,6 +786,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
+        let pre_mount_dev = snapshot_linux_pre_mount_dev(&canonical_path);
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new_with_unprivileged(
@@ -762,11 +798,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),
+            pre_mount_dev,
+            fuse_connection.as_fd(),
             true,
         )));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
-        self.fuse_connection.replace(connection.clone());
+        let connection_weak = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
 
         self.filesystem.replace(Arc::new(fs));
 
@@ -776,7 +815,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             inner: Some(MountHandleInner {
                 task: self.start(),
                 mount_target,
-                connection,
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
             }),
@@ -790,6 +829,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
+        let pre_mount_dev = snapshot_linux_pre_mount_dev(&canonical_path);
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new(notify.clone())?;
@@ -820,11 +860,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),
+            pre_mount_dev,
+            fuse_connection.as_fd(),
             false,
         )));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
-        self.fuse_connection.replace(connection.clone());
+        let connection_weak = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
 
         self.filesystem.replace(Arc::new(fs));
 
@@ -834,7 +877,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             inner: Some(MountHandleInner {
                 task: self.start(),
                 mount_target,
-                connection,
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
             }),
