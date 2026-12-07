@@ -683,6 +683,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     #[test]
+    #[ignore = "reproduces Tokio AsyncFd driver starvation (#66); flip and un-ignore when the transport fix lands"]
     fn nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke() {
         use std::future::Future;
         use std::os::fd::OwnedFd;

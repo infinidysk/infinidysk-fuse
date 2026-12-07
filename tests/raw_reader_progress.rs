@@ -132,7 +132,10 @@ impl Filesystem for SharedProbeFs {
 enum ProbeOutcome {
     Completed(Duration),
     SlowCompleted(Duration),
-    Inconclusive(&'static str),
+    Inconclusive {
+        reason: &'static str,
+        forced_unmount: bool,
+    },
     Stalled {
         cleared_by_poke: bool,
         recovery: &'static str,
@@ -156,7 +159,7 @@ fn format_outcome(outcome: &ProbeOutcome) -> String {
         ProbeOutcome::SlowCompleted(elapsed) => {
             format!("SLOW ({:.2} ms)", elapsed.as_secs_f64() * 1000.0)
         }
-        ProbeOutcome::Inconclusive(reason) => format!("INCONCLUSIVE ({reason})"),
+        ProbeOutcome::Inconclusive { reason, .. } => format!("INCONCLUSIVE ({reason})"),
         ProbeOutcome::Stalled {
             cleared_by_poke,
             recovery,
@@ -297,13 +300,36 @@ fn finish_inconclusive(
 ) -> ProbeOutcome {
     release_blockers();
     if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
-        return ProbeOutcome::Inconclusive(reason);
+        return ProbeOutcome::Inconclusive {
+            reason,
+            forced_unmount: false,
+        };
     }
     force_unmount(mount_path);
     if probe.done_rx.recv_timeout(RECOVERY_TIMEOUT).is_ok() {
-        ProbeOutcome::Inconclusive(reason)
+        ProbeOutcome::Inconclusive {
+            reason,
+            forced_unmount: true,
+        }
     } else {
         ProbeOutcome::Unrecovered
+    }
+}
+
+fn classify_reply(
+    started_at: Instant,
+    completed_at: Instant,
+    res: std::io::Result<std::fs::Metadata>,
+    release_blockers: impl FnOnce(),
+) -> ProbeOutcome {
+    let err = res.expect_err("probe name does not exist");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
+    release_blockers();
+    let elapsed = completed_at.saturating_duration_since(started_at);
+    if elapsed < PROBE_TIMEOUT {
+        ProbeOutcome::Completed(elapsed)
+    } else {
+        ProbeOutcome::SlowCompleted(elapsed)
     }
 }
 
@@ -333,19 +359,16 @@ fn observe_probe(
     let remaining = deadline.saturating_duration_since(Instant::now());
 
     match probe.done_rx.recv_timeout(remaining) {
-        Ok((completed_at, res)) => {
-            let err = res.expect_err("probe name does not exist");
-            assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
-            release_blockers();
-            let elapsed = completed_at.saturating_duration_since(started_at);
-            if elapsed < PROBE_TIMEOUT {
-                ProbeOutcome::Completed(elapsed)
-            } else {
-                ProbeOutcome::SlowCompleted(elapsed)
-            }
-        }
+        Ok((completed_at, res)) => classify_reply(started_at, completed_at, res, release_blockers),
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            if let Ok((completed_at, res)) = probe.done_rx.try_recv() {
+                return classify_reply(started_at, completed_at, res, release_blockers);
+            }
+
             if !probe_pending_in_fuse(mount_path, probe_tid) {
+                if let Ok((completed_at, res)) = probe.done_rx.try_recv() {
+                    return classify_reply(started_at, completed_at, res, release_blockers);
+                }
                 return finish_inconclusive(
                     mount_path,
                     probe,
@@ -425,7 +448,10 @@ fn may_be_detached(outcome: &ProbeOutcome) -> bool {
     matches!(
         outcome,
         ProbeOutcome::Unrecovered
-            | ProbeOutcome::Inconclusive(_)
+            | ProbeOutcome::Inconclusive {
+                forced_unmount: true,
+                ..
+            }
             | ProbeOutcome::Stalled {
                 recovery: "force_unmount",
                 ..

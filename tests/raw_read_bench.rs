@@ -250,9 +250,20 @@ fn linux_helper_mount_read_benchmark() {
     let handle = runtime
         .block_on(Session::new(options).mount_with_unprivileged(SharedBenchFs(fs.clone()), &root))
         .expect("explicitly requested benchmark requires working Linux FUSE");
-    ready_rx
-        .recv_timeout(READY_TIMEOUT)
-        .expect("filesystem ready");
+    if let Err(err) = ready_rx.recv_timeout(READY_TIMEOUT) {
+        let unmounted = runtime.block_on(tokio::time::timeout(READY_TIMEOUT, handle.unmount()));
+        if !matches!(unmounted, Ok(Ok(()))) {
+            let _ = std::process::Command::new("fusermount3")
+                .args([
+                    OsStr::new("-u"),
+                    OsStr::new("-z"),
+                    OsStr::new("--"),
+                    root.as_os_str(),
+                ])
+                .status();
+        }
+        panic!("filesystem ready timed out: {err}");
+    }
 
     let bench_root = root.clone();
     let bench_fs = fs.clone();
