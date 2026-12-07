@@ -123,13 +123,51 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
     .expect("dropping the handle unmounts within the timeout");
 }
 
-/// Filesystem whose `init` waits for `gate` (when set) and answers `lookup("probe")` with ENOENT
+/// Filesystem whose `init` waits for `gate` (when set) and serves a regular file at `probe`
 /// while counting lookups.
 #[derive(Default)]
 struct ProbeFs {
     init_gate: Option<Arc<Notify>>,
     ready: Arc<Notify>,
     lookups: Arc<AtomicUsize>,
+}
+
+fn probe_file_attr() -> FileAttr {
+    let time = Timestamp::new(0, 0);
+    FileAttr {
+        ino: 2,
+        size: 0,
+        blocks: 0,
+        atime: time,
+        mtime: time,
+        ctime: time,
+        kind: FileType::RegularFile,
+        perm: 0o644,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+    }
+}
+
+fn root_dir_attr() -> FileAttr {
+    let time = Timestamp::new(0, 0);
+    FileAttr {
+        ino: 1,
+        size: 0,
+        blocks: 0,
+        atime: time,
+        mtime: time,
+        ctime: time,
+        kind: FileType::Directory,
+        perm: 0o755,
+        nlink: 2,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+    }
 }
 
 impl Filesystem for ProbeFs {
@@ -142,33 +180,30 @@ impl Filesystem for ProbeFs {
         ))
     }
 
-    async fn ready(&self, _: Notify) {
+    async fn ready(&self, _: infinidysk_fuse::notify::Notify) {
         self.ready.notify_one();
     }
 
     async fn destroy(&self, _: Request) {}
 
+    async fn getattr(&self, _: Request, inode: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
+        let attr = match inode {
+            1 => root_dir_attr(),
+            2 => probe_file_attr(),
+            _ => return Err(libc::ENOENT.into()),
+        };
+        Ok(ReplyAttr {
+            ttl: Duration::from_secs(1),
+            attr,
+        })
+    }
+
     async fn lookup(&self, _: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
         if parent == 1 && name == "probe" {
             self.lookups.fetch_add(1, Ordering::SeqCst);
-            let time = Timestamp::new(0, 0);
             return Ok(ReplyEntry {
-                ttl: Duration::from_secs(0),
-                attr: FileAttr {
-                    ino: 2,
-                    size: 0,
-                    blocks: 0,
-                    atime: time,
-                    mtime: time,
-                    ctime: time,
-                    kind: FileType::RegularFile,
-                    perm: 0o644,
-                    nlink: 1,
-                    uid: 0,
-                    gid: 0,
-                    rdev: 0,
-                    blksize: 4096,
-                },
+                ttl: Duration::from_secs(1),
+                attr: probe_file_attr(),
                 generation: 0,
             });
         }
@@ -290,6 +325,60 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
         .await
         .unwrap()
         .expect("B must still serve requests");
+    assert!(meta.is_file());
+    assert!(lookups_b.load(Ordering::SeqCst) >= 1);
+
+    timeout(WAIT, handle_b.unmount())
+        .await
+        .expect("unmount B within timeout")
+        .expect("unmount B succeeds");
+    assert!(!is_mounted(&path));
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_path_buf();
+
+    let mut handle_a = mount_failing(&path).await;
+    let err = timeout(WAIT, &mut handle_a)
+        .await
+        .expect("session A ends within timeout")
+        .expect_err("init failed");
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
+
+    // Externally unmount failed A, then mount working B at the same path.
+    let path_for_unmount = path.clone();
+    tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
+        .await
+        .unwrap();
+    assert!(!is_mounted(&path));
+
+    let fs_b = ProbeFs::default();
+    let ready_b = fs_b.ready.clone();
+    let lookups_b = fs_b.lookups.clone();
+    let mut opts_b = MountOptions::default();
+    opts_b.fs_name("infinidysk-fuse-mount-b-drop");
+    let handle_b = Session::new(opts_b)
+        .mount_with_unprivileged(fs_b, &path)
+        .await
+        .expect("mount B");
+    timeout(WAIT, ready_b.notified()).await.expect("B ready");
+
+    // Dropping failed A must confirm external unmount and leave replacement B intact.
+    drop(handle_a);
+    sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        is_mounted(&path),
+        "replacement mount B was detached on drop"
+    );
+    let probe_path = path.join("probe");
+    let meta = tokio::task::spawn_blocking(move || std::fs::metadata(probe_path))
+        .await
+        .unwrap()
+        .expect("B must still serve requests after A dropped");
     assert!(meta.is_file());
     assert!(lookups_b.load(Ordering::SeqCst) >= 1);
 

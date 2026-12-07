@@ -73,7 +73,7 @@ impl MountHandle {
         match spawn_teardown(inner, false) {
             Ok(teardown) => teardown.take().await,
             // ponytail: with no thread to spare, a cancelled waiter abandons teardown; retry the spawn if this shows up.
-            Err(inner) => inner.inner_unmount().await,
+            Err(inner) => inner.inner_unmount(false).await,
         }
     }
 }
@@ -91,7 +91,7 @@ impl Drop for MountHandle {
         let runtime = inner.task.runtime.clone();
 
         let cleanup = async move {
-            if let Err(err) = inner.inner_unmount().await {
+            if let Err(err) = inner.inner_unmount(true).await {
                 warn!(%err, "unmount on drop failed");
             }
         };
@@ -457,9 +457,10 @@ fn spawn_teardown(
             let Ok(inner) = received.recv() else {
                 return;
             };
-            let outcome =
-                std::panic::catch_unwind(AssertUnwindSafe(|| block_on(inner.inner_unmount())))
-                    .unwrap_or_else(|_| Err(IoError::other("fuse teardown panicked")));
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                block_on(inner.inner_unmount(on_drop))
+            }))
+            .unwrap_or_else(|_| Err(IoError::other("fuse teardown panicked")));
             if on_drop && let Err(err) = &outcome {
                 warn!(%err, "unmount on drop failed");
             }
@@ -512,7 +513,10 @@ async fn reader_deadline(limit: Duration) -> IoResult<()> {
 struct MountHandleInner {
     task: SessionTask,
     mount_target: MountTarget,
-    /// Keeps the device descriptor open until teardown finishes, so ownership checks can poll it.
+    /// Keeps the device descriptor open until teardown finishes on Linux, so ownership checks
+    /// can poll it for `POLLERR`. Not kept on FreeBSD/macOS so the device closes as soon as
+    /// dispatch ends and `unmount(2)` does not wait for a `FUSE_DESTROY` reply.
+    #[cfg(target_os = "linux")]
     connection: Arc<FuseConnection>,
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
@@ -521,7 +525,7 @@ struct MountHandleInner {
 impl MountHandleInner {
     /// Ends the session, verifies mount ownership before unmounting, and waits for blocking reads.
     /// A session error wins over an unmount error.
-    async fn inner_unmount(mut self) -> IoResult<()> {
+    async fn inner_unmount(mut self, on_drop: bool) -> IoResult<()> {
         self.reads.close();
         self.destroy_notify.notify();
 
@@ -532,11 +536,23 @@ impl MountHandleInner {
         };
 
         // Only the unmount releases a blocked read, so wait for reads after it, never before.
-        let unmounted = match self.mount_target.try_unmount(self.connection.as_fd_opt()) {
+        #[cfg(target_os = "linux")]
+        let outcome = self.mount_target.try_unmount(self.connection.as_fd_opt());
+        #[cfg(not(target_os = "linux"))]
+        let outcome = self.mount_target.try_unmount();
+
+        let unmounted = match outcome {
             UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount => {
                 self.reads_exited().await
             }
-            UnmountOutcome::Refused(err) | UnmountOutcome::UnknownOwnership(err) => Err(err),
+            UnmountOutcome::UnknownOwnership {
+                err,
+                legacy_pollerr,
+            } if on_drop && legacy_pollerr => {
+                debug!(%err, "skipping unmount on drop after POLLERR without unique mount ID");
+                Ok(())
+            }
+            UnmountOutcome::Refused(err) | UnmountOutcome::UnknownOwnership { err, .. } => Err(err),
         };
         match session {
             Err(err) => {
@@ -704,8 +720,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let reads = fuse_connection.blocking_reads();
         let helper_done = fuse_connection.macos_helper_done();
-        let connection = Arc::new(fuse_connection);
-        self.fuse_connection.replace(connection.clone());
+        self.fuse_connection.replace(Arc::new(fuse_connection));
 
         self.filesystem.replace(Arc::new(fs));
 
@@ -719,7 +734,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     before_fsids,
                     helper_done,
                 ))),
-                connection,
                 destroy_notify: notify,
                 reads,
             }),
@@ -860,8 +874,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             before_fsids,
         )));
         let reads = fuse_connection.blocking_reads();
-        let connection = Arc::new(fuse_connection);
-        self.fuse_connection.replace(connection.clone());
+        self.fuse_connection.replace(Arc::new(fuse_connection));
 
         self.filesystem.replace(Arc::new(fs));
 
@@ -871,7 +884,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             inner: Some(MountHandleInner {
                 task: self.start(),
                 mount_target,
-                connection,
                 destroy_notify: notify,
                 reads,
             }),

@@ -8,7 +8,7 @@
 //!   a cleanup error without detaching anything.
 
 use std::io;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
@@ -29,7 +29,13 @@ pub(crate) enum MountProbe {
     /// Our mount instance is still attached and safe to target.
     StillOurs,
     /// Ownership cannot be established; do not detach anything.
-    Unknown(String),
+    Unknown {
+        reason: String,
+        /// Set on Linux < 6.8 when `POLLERR` is active without a 64-bit unique mount ID.
+        /// Explicit `unmount()` still returns an error; `Drop` logs this at debug level so
+        /// external unmounts on older kernels do not spam warnings.
+        legacy_pollerr: bool,
+    },
 }
 
 /// Outcome of one OS unmount attempt.
@@ -42,7 +48,10 @@ pub(crate) enum UnmountOutcome {
     /// Our OS unmount call failed (for example `EBUSY` or a preserved helper failure).
     Refused(io::Error),
     /// Ownership could not be verified; nothing was detached.
-    UnknownOwnership(io::Error),
+    UnknownOwnership {
+        err: io::Error,
+        legacy_pollerr: bool,
+    },
 }
 
 /// Target for OS unmount and ownership verification.
@@ -54,9 +63,19 @@ pub(crate) enum MountTarget {
 }
 
 impl MountTarget {
+    #[cfg(target_os = "linux")]
     pub(crate) fn try_unmount(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
         match self {
             MountTarget::Os(os) => os.try_unmount(fuse_fd),
+            #[cfg(test)]
+            MountTarget::Mock(mock) => mock.try_unmount(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn try_unmount(&self) -> UnmountOutcome {
+        match self {
+            MountTarget::Os(os) => os.try_unmount(),
             #[cfg(test)]
             MountTarget::Mock(mock) => mock.try_unmount(),
         }
@@ -105,21 +124,14 @@ impl OsMount {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn try_unmount(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.try_unmount(fuse_fd)
-        }
-        #[cfg(target_os = "freebsd")]
-        {
-            let _ = fuse_fd;
-            self.inner.try_unmount()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = fuse_fd;
-            self.inner.try_unmount()
-        }
+        self.inner.try_unmount(fuse_fd)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_unmount(&self) -> UnmountOutcome {
+        self.inner.try_unmount()
     }
 }
 
@@ -136,6 +148,15 @@ pub(crate) fn snapshot_macos_fsids(canonical_path: &Path) -> Vec<[i32; 2]> {
 // ---------------------------------------------------------------------------
 // Portable decision helpers (unit-tested on all platforms)
 // ---------------------------------------------------------------------------
+
+impl MountProbe {
+    fn unknown(reason: impl Into<String>) -> Self {
+        Self::Unknown {
+            reason: reason.into(),
+            legacy_pollerr: false,
+        }
+    }
+}
 
 /// Recorded identity for a Linux FUSE mount.
 #[cfg(any(target_os = "linux", test))]
@@ -167,7 +188,7 @@ fn probe_linux_with(
     statmount: impl FnOnce(u64) -> io::Result<()>,
 ) -> MountProbe {
     let Some(identity) = identity else {
-        return MountProbe::Unknown("mount identity was not captured at mount time".into());
+        return MountProbe::unknown("mount identity was not captured at mount time");
     };
 
     // Check path st_dev/mnt_id FIRST, then poll `/dev/fuse` for POLLERR.
@@ -175,7 +196,7 @@ fn probe_linux_with(
     let has_pollerr = match poll_err() {
         Ok(err) => err,
         Err(err) => {
-            return MountProbe::Unknown(format!(
+            return MountProbe::unknown(format!(
                 "cannot poll fuse device to verify mount ownership: {err}"
             ));
         }
@@ -189,17 +210,15 @@ fn probe_linux_with(
                 if let Some(expected_uid) = identity.unique_mount_id
                     && ps.unique_mount_id != Some(expected_uid)
                 {
-                    return MountProbe::Unknown(
-                        "topmost mount at path does not match our unique mount ID".into(),
+                    return MountProbe::unknown(
+                        "topmost mount at path does not match our unique mount ID",
                     );
                 }
                 MountProbe::StillOurs
             }
-            Ok(_) => {
-                MountProbe::Unknown("topmost mount at path does not match our mount device".into())
-            }
+            Ok(_) => MountProbe::unknown("topmost mount at path does not match our mount device"),
             Err(err) => {
-                MountProbe::Unknown(format!("cannot stat mount path to verify ownership: {err}"))
+                MountProbe::unknown(format!("cannot stat mount path to verify ownership: {err}"))
             }
         };
     }
@@ -208,10 +227,12 @@ fn probe_linux_with(
     // (Linux >= 6.8) can distinguish confirmed external unmount from an aborted-still-mounted
     // session without being fooled by recycled 32-bit mount IDs or anonymous `st_dev`.
     let Some(uid) = identity.unique_mount_id else {
-        return MountProbe::Unknown(
-            "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)"
-                .into(),
-        );
+        return MountProbe::Unknown {
+            reason:
+                "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)"
+                    .into(),
+            legacy_pollerr: true,
+        };
     };
 
     match statmount(uid) {
@@ -220,15 +241,15 @@ fn probe_linux_with(
         }
         Ok(()) => match path_stat {
             Ok(ps) if ps.unique_mount_id == Some(uid) => MountProbe::StillOurs,
-            Ok(_) => MountProbe::Unknown(
-                "our aborted mount is no longer the topmost mount at path".into(),
-            ),
-            Err(err) => MountProbe::Unknown(format!(
+            Ok(_) => {
+                MountProbe::unknown("our aborted mount is no longer the topmost mount at path")
+            }
+            Err(err) => MountProbe::unknown(format!(
                 "our aborted mount still exists, but path cannot be verified: {err}"
             )),
         },
         Err(err) => {
-            MountProbe::Unknown(format!("cannot query unique mount ID via statmount: {err}"))
+            MountProbe::unknown(format!("cannot query unique mount ID via statmount: {err}"))
         }
     }
 }
@@ -262,6 +283,23 @@ fn diff_unique_fsid(before: &[[i32; 2]], after: &[[i32; 2]]) -> Option<[i32; 2]>
     Some(first)
 }
 
+/// When `mount_macfuse` exits with an error, confirms whether zero new mounts appeared at the path.
+/// Only zero new mounts confirms nothing was attached; any new mount or query error fails closed.
+#[cfg(any(target_os = "macos", test))]
+fn confirm_no_new_fsid(before: &[[i32; 2]], after: io::Result<Vec<[i32; 2]>>) -> MountProbe {
+    match after {
+        Ok(after) if !after.iter().any(|id| !before.contains(id)) => {
+            MountProbe::ConfirmedExternalUnmount
+        }
+        Ok(_) => {
+            MountProbe::unknown("mount_macfuse failed, but a new FUSE mount appeared at the path")
+        }
+        Err(err) => MountProbe::unknown(format!(
+            "mount_macfuse failed and getfsstat could not verify the path: {err}"
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Linux implementation
 // ---------------------------------------------------------------------------
@@ -276,6 +314,8 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
+    use tracing::warn;
+
     #[cfg(feature = "unprivileged")]
     use super::classify_fusermount3_failure;
     use super::{LinuxIdentity, LinuxPathStat, MountProbe, UnmountOutcome, probe_linux_with};
@@ -286,16 +326,38 @@ mod linux {
     const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x0000_4000;
 
     // Linux v6.8 `include/uapi/asm-generic/unistd.h` & `arch/x86/entry/syscalls/syscall_{32,64}.tbl`:
-    // `statmount` is syscall 457 on all Linux architectures supported here (x86_64, i686, aarch64).
-    #[cfg(not(target_arch = "alpha"))]
+    // `statmount` is syscall 457 on these architectures; other architectures return `ENOSYS`
+    // and fail closed to `MountProbe::Unknown`.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    ))]
     const SYS_STATMOUNT: libc::c_long = 457;
-    #[cfg(target_arch = "alpha")]
-    const SYS_STATMOUNT: libc::c_long = 567;
 
     // Linux v6.8 `include/uapi/linux/mount.h`: `MNT_ID_REQ_SIZE_VER0 = 24`.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    ))]
     const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
     /// Linux v6.8 `include/uapi/linux/mount.h`: `struct mnt_id_req`.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    ))]
     #[repr(C)]
     struct MntIdReq {
         size: u32,
@@ -304,6 +366,14 @@ mod linux {
         param: u64,
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    ))]
     const _: () = assert!(size_of::<MntIdReq>() == MNT_ID_REQ_SIZE_VER0 as usize);
 
     #[derive(Debug)]
@@ -316,12 +386,20 @@ mod linux {
 
     impl LinuxMount {
         pub(super) fn capture(canonical_path: PathBuf, unprivileged: bool) -> Self {
-            let identity = stat_mount_path(&canonical_path)
-                .ok()
-                .map(|ps| LinuxIdentity {
+            let identity = match stat_mount_path(&canonical_path) {
+                Ok(ps) => Some(LinuxIdentity {
                     dev: ps.dev,
                     unique_mount_id: ps.unique_mount_id,
-                });
+                }),
+                Err(err) => {
+                    warn!(
+                        path = %canonical_path.display(),
+                        %err,
+                        "failed to capture mount identity; teardown will refuse to unmount"
+                    );
+                    None
+                }
+            };
             #[cfg(not(feature = "unprivileged"))]
             let _ = unprivileged;
 
@@ -350,8 +428,14 @@ mod linux {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
-                MountProbe::Unknown(reason) => {
-                    return UnmountOutcome::UnknownOwnership(io::Error::other(reason));
+                MountProbe::Unknown {
+                    reason,
+                    legacy_pollerr,
+                } => {
+                    return UnmountOutcome::UnknownOwnership {
+                        err: io::Error::other(reason),
+                        legacy_pollerr,
+                    };
                 }
                 MountProbe::StillOurs => {}
             }
@@ -447,14 +531,7 @@ mod linux {
         let opath_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
         let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
-        let stx = match do_statx(opath_fd.as_raw_fd(), flags, STATX_MNT_ID_UNIQUE) {
-            Ok(stx) => stx,
-            // Defensive fallback if an old kernel rejects the unknown mask bit with EINVAL.
-            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                do_statx(opath_fd.as_raw_fd(), flags, 0)?
-            }
-            Err(err) => return Err(err),
-        };
+        let stx = do_statx(opath_fd.as_raw_fd(), flags, STATX_MNT_ID_UNIQUE)?;
         drop(opath_fd);
 
         let unique_mount_id = if (stx.stx_mask & STATX_MNT_ID_UNIQUE) != 0 {
@@ -474,6 +551,7 @@ mod linux {
         flags: libc::c_int,
         mask: libc::c_uint,
     ) -> io::Result<libc::statx> {
+        // SAFETY: `libc::statx` is a C POD struct where an all-zero bit pattern is valid.
         let mut stx: libc::statx = unsafe { std::mem::zeroed() };
         // SAFETY: `fd` is a valid open descriptor, `c""` is a valid NUL-terminated empty path
         // for `AT_EMPTY_PATH`, and `stx` is a valid writable `libc::statx` buffer.
@@ -501,6 +579,14 @@ mod linux {
     /// Queries `statmount(2)` for `unique_mount_id`.
     /// Returns `Ok(())` if the mount still exists, `Err(ENOENT)` if it was unmounted, or another
     /// OS error (for example `ENOSYS` on Linux < 6.8 or `EPERM` under seccomp).
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    ))]
     fn statmount_exists(unique_mount_id: u64) -> io::Result<()> {
         let req = MntIdReq {
             size: MNT_ID_REQ_SIZE_VER0,
@@ -526,6 +612,18 @@ mod linux {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "riscv32"
+    )))]
+    fn statmount_exists(_unique_mount_id: u64) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 }
 
@@ -559,7 +657,7 @@ mod freebsd {
 
         fn probe(&self) -> MountProbe {
             let Some(fsid) = self.fsid else {
-                return MountProbe::Unknown("FreeBSD mount fsid was not captured".into());
+                return MountProbe::unknown("FreeBSD mount fsid was not captured");
             };
             match all_mounts() {
                 Ok(mounts) => {
@@ -569,7 +667,7 @@ mod freebsd {
                         MountProbe::ConfirmedExternalUnmount
                     }
                 }
-                Err(err) => MountProbe::Unknown(format!("getfsstat failed: {err}")),
+                Err(err) => MountProbe::unknown(format!("getfsstat failed: {err}")),
             }
         }
 
@@ -578,16 +676,23 @@ mod freebsd {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
-                MountProbe::Unknown(reason) => {
-                    return UnmountOutcome::UnknownOwnership(io::Error::other(reason));
+                MountProbe::Unknown {
+                    reason,
+                    legacy_pollerr,
+                } => {
+                    return UnmountOutcome::UnknownOwnership {
+                        err: io::Error::other(reason),
+                        legacy_pollerr,
+                    };
                 }
                 MountProbe::StillOurs => {}
             }
 
             let Some(fsid) = self.fsid else {
-                return UnmountOutcome::UnknownOwnership(io::Error::other(
-                    "FreeBSD mount fsid was not captured",
-                ));
+                return UnmountOutcome::UnknownOwnership {
+                    err: io::Error::other("FreeBSD mount fsid was not captured"),
+                    legacy_pollerr: false,
+                };
             };
             let target = format!("FSID:{}:{}", fsid[0], fsid[1]);
             let c_target = match CString::new(target) {
@@ -636,6 +741,7 @@ mod freebsd {
             return Err(io::Error::last_os_error());
         }
         let capacity = usize::try_from(count).unwrap_or(0).saturating_add(8);
+        // SAFETY: `libc::statfs` is a C POD struct where an all-zero bit pattern is valid.
         let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
         let byte_len = entries
             .len()
@@ -682,7 +788,7 @@ mod macos {
 
     use nix::mount::{self, MntFlags};
 
-    use super::{MountProbe, UnmountOutcome, diff_unique_fsid};
+    use super::{MountProbe, UnmountOutcome, confirm_no_new_fsid, diff_unique_fsid};
     use crate::raw::connection::Slot;
 
     const _: () = assert!(size_of::<libc::fsid_t>() == size_of::<[i32; 2]>());
@@ -691,7 +797,7 @@ mod macos {
     enum MacOsIdentity {
         Pending,
         Established([i32; 2]),
-        HelperFailed,
+        ConfirmedNotMounted,
         Unknown(String),
     }
 
@@ -736,11 +842,25 @@ mod macos {
                         }
                     },
                     Some(Err(_)) => {
-                        *guard = MacOsIdentity::HelperFailed;
+                        // A failing helper does not prove no mount was created; diff getfsstat
+                        // before treating the path as unmounted.
+                        match confirm_no_new_fsid(&self.before_fsids, snapshot_fsids(&self.path)) {
+                            MountProbe::ConfirmedExternalUnmount => {
+                                *guard = MacOsIdentity::ConfirmedNotMounted;
+                            }
+                            MountProbe::Unknown { reason, .. } => {
+                                *guard = MacOsIdentity::Unknown(reason);
+                            }
+                            MountProbe::StillOurs => {
+                                *guard = MacOsIdentity::Unknown(
+                                    "unexpected mount state after mount_macfuse failure".into(),
+                                );
+                            }
+                        }
                     }
                     None => {
-                        return MountProbe::Unknown(
-                            "mount_macfuse helper has not finished mounting".into(),
+                        return MountProbe::unknown(
+                            "mount_macfuse helper has not finished mounting",
                         );
                     }
                 }
@@ -748,10 +868,10 @@ mod macos {
 
             let fsid = match &*guard {
                 MacOsIdentity::Established(fsid) => *fsid,
-                MacOsIdentity::HelperFailed => return MountProbe::ConfirmedExternalUnmount,
-                MacOsIdentity::Unknown(reason) => return MountProbe::Unknown(reason.clone()),
+                MacOsIdentity::ConfirmedNotMounted => return MountProbe::ConfirmedExternalUnmount,
+                MacOsIdentity::Unknown(reason) => return MountProbe::unknown(reason.clone()),
                 MacOsIdentity::Pending => {
-                    return MountProbe::Unknown("macFUSE identity is still pending".into());
+                    return MountProbe::unknown("macFUSE identity is still pending");
                 }
             };
             drop(guard);
@@ -762,7 +882,7 @@ mod macos {
         fn probe_fsid(&self, fsid: [i32; 2]) -> MountProbe {
             let mounts = match all_mounts() {
                 Ok(m) => m,
-                Err(err) => return MountProbe::Unknown(format!("getfsstat failed: {err}")),
+                Err(err) => return MountProbe::unknown(format!("getfsstat failed: {err}")),
             };
 
             let present = mounts.iter().any(|entry| fsid_val(entry.f_fsid) == fsid);
@@ -781,7 +901,7 @@ mod macos {
             if topmost_at_path == Some(fsid) {
                 MountProbe::StillOurs
             } else {
-                MountProbe::Unknown("macFUSE mount is no longer the topmost mount at path".into())
+                MountProbe::unknown("macFUSE mount is no longer the topmost mount at path")
             }
         }
 
@@ -790,8 +910,14 @@ mod macos {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
-                MountProbe::Unknown(reason) => {
-                    return UnmountOutcome::UnknownOwnership(io::Error::other(reason));
+                MountProbe::Unknown {
+                    reason,
+                    legacy_pollerr,
+                } => {
+                    return UnmountOutcome::UnknownOwnership {
+                        err: io::Error::other(reason),
+                        legacy_pollerr,
+                    };
                 }
                 MountProbe::StillOurs => {}
             }
@@ -836,6 +962,7 @@ mod macos {
             return Err(io::Error::last_os_error());
         }
         let capacity = usize::try_from(count).unwrap_or(0).saturating_add(8);
+        // SAFETY: `libc::statfs` is a C POD struct where an all-zero bit pattern is valid.
         let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
         let byte_len = entries
             .len()
@@ -875,9 +1002,35 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::{
-        LinuxIdentity, LinuxPathStat, MountProbe, classify_fusermount3_failure, diff_unique_fsid,
-        probe_linux_with,
+        LinuxIdentity, LinuxPathStat, MountProbe, classify_fusermount3_failure,
+        confirm_no_new_fsid, diff_unique_fsid, probe_linux_with,
     };
+
+    #[test]
+    fn linux_probe_stats_path_before_polling_fuse_fd() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let id = Some(LinuxIdentity {
+            dev: (0, 42),
+            unique_mount_id: None,
+        });
+        let probe = probe_linux_with(
+            id,
+            || {
+                order.borrow_mut().push("stat_path");
+                Ok(LinuxPathStat {
+                    dev: (0, 42),
+                    unique_mount_id: None,
+                })
+            },
+            || {
+                order.borrow_mut().push("poll_err");
+                Ok(false)
+            },
+            |_| unreachable!("statmount is not needed when POLLERR is unset"),
+        );
+        assert_eq!(probe, MountProbe::StillOurs);
+        assert_eq!(*order.borrow(), ["stat_path", "poll_err"]);
+    }
 
     #[test]
     fn linux_probe_healthy_mount_matches_st_dev_without_unique_id() {
@@ -916,7 +1069,13 @@ mod tests {
             || Ok(false),
             |_| unreachable!("statmount is not needed when POLLERR is unset"),
         );
-        assert!(matches!(probe, MountProbe::Unknown(_)));
+        assert!(matches!(
+            probe,
+            MountProbe::Unknown {
+                legacy_pollerr: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -936,7 +1095,13 @@ mod tests {
             || Ok(true),
             |_| unreachable!("no unique mount ID"),
         );
-        assert!(matches!(probe, MountProbe::Unknown(_)));
+        assert!(matches!(
+            probe,
+            MountProbe::Unknown {
+                legacy_pollerr: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -996,7 +1161,7 @@ mod tests {
             || Ok(true),
             |_| Ok(()),
         );
-        assert!(matches!(probe, MountProbe::Unknown(_)));
+        assert!(matches!(probe, MountProbe::Unknown { .. }));
     }
 
     #[test]
@@ -1018,7 +1183,7 @@ mod tests {
                 |_| Err(io::Error::from_raw_os_error(errno)),
             );
             assert!(
-                matches!(probe, MountProbe::Unknown(_)),
+                matches!(probe, MountProbe::Unknown { .. }),
                 "errno {errno} must fail closed"
             );
         }
@@ -1032,7 +1197,7 @@ mod tests {
             || unreachable!("should fail before poll"),
             |_| unreachable!("should fail before statmount"),
         );
-        assert!(matches!(probe, MountProbe::Unknown(_)));
+        assert!(matches!(probe, MountProbe::Unknown { .. }));
     }
 
     #[test]
@@ -1069,5 +1234,21 @@ mod tests {
         assert_eq!(diff_unique_fsid(&[[1, 2]], &[[1, 2], [3, 4]]), Some([3, 4]));
         assert_eq!(diff_unique_fsid(&[[1, 2]], &[[1, 2]]), None);
         assert_eq!(diff_unique_fsid(&[[1, 2]], &[[1, 2], [3, 4], [5, 6]]), None);
+    }
+
+    #[test]
+    fn macos_helper_failure_requires_no_new_fsid_to_confirm_unmounted() {
+        assert_eq!(
+            confirm_no_new_fsid(&[[1, 2]], Ok(vec![[1, 2]])),
+            MountProbe::ConfirmedExternalUnmount
+        );
+        assert!(matches!(
+            confirm_no_new_fsid(&[[1, 2]], Ok(vec![[1, 2], [3, 4]])),
+            MountProbe::Unknown { .. }
+        ));
+        assert!(matches!(
+            confirm_no_new_fsid(&[[1, 2]], Err(io::Error::from_raw_os_error(libc::EIO))),
+            MountProbe::Unknown { .. }
+        ));
     }
 }

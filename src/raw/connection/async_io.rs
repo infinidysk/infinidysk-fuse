@@ -164,15 +164,12 @@ impl FuseConnection {
     }
 
     /// Returns the underlying device descriptor, or `None` for the in-memory test connection.
+    #[cfg(target_os = "linux")]
     pub(crate) fn as_fd_opt(&self) -> Option<BorrowedFd<'_>> {
         match &self.mode {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ConnectionMode::Block(connection) => Some(connection.file.as_fd()),
 
-            #[cfg(any(
-                all(target_os = "linux", feature = "unprivileged"),
-                target_os = "freebsd",
-            ))]
+            #[cfg(feature = "unprivileged")]
             ConnectionMode::NonBlock(connection) => Some(connection.fd.as_fd()),
 
             #[cfg(test)]
