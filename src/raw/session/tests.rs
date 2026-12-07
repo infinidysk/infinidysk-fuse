@@ -1,6 +1,6 @@
 //! Dispatcher tests over the in-memory connection. No mount, no `/dev/fuse`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Result as IoResult};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
@@ -12,8 +12,9 @@ use std::time::Duration;
 use tokio::sync::Notify as Signal;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use zerocopy::IntoBytes;
 
-use super::{MountHandle, MountHandleInner, Session};
+use super::{MountHandle, MountHandleInner, Session, parse_batch_forget_entries};
 use crate::notify::Notify;
 use crate::raw::abi::*;
 use crate::raw::connection::{FuseConnection, KernelSide};
@@ -30,6 +31,7 @@ const MAX_WRITE: u32 = 16 * 1024;
 const MAX_READAHEAD: u32 = 128 * 1024;
 const ROOT: Inode = 1;
 const HELLO: Inode = 2;
+const SUBDIR: Inode = 3;
 const UNKNOWN_OPCODE: u32 = 9999;
 /// `copy_file_range` reports one byte more than it was asked to copy for this input handle.
 const OVERREPORTING_FH: u64 = 2;
@@ -51,6 +53,9 @@ struct TestFs {
     /// `getattr` signals this on entry, then waits for `getattr_gate`.
     getattr_entered: Signal,
     getattr_gate: Signal,
+    mkdir_calls: Mutex<Vec<(Inode, OsString, u32, u32)>>,
+    batch_forgets: Mutex<Vec<Vec<(Inode, u64)>>>,
+    batch_forget_done: Signal,
 }
 
 impl TestFs {
@@ -185,6 +190,34 @@ impl Filesystem for TestFs {
         } else {
             Ok(ReplyXAttr::Data(XATTR_DATA.into()))
         }
+    }
+
+    async fn mkdir(
+        &self,
+        _req: Request,
+        parent: Inode,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+    ) -> Result<ReplyEntry> {
+        self.mkdir_calls
+            .lock()
+            .expect("no test panics while holding the mkdir_calls lock")
+            .push((parent, name.to_os_string(), mode, umask));
+
+        if parent == ROOT && name == "subdir" {
+            Ok(mkdir_entry())
+        } else {
+            Err(libc::EEXIST.into())
+        }
+    }
+
+    async fn batch_forget(&self, _req: Request, inodes: &[(Inode, u64)]) {
+        self.batch_forgets
+            .lock()
+            .expect("no test panics while holding the batch_forgets lock")
+            .push(inodes.to_vec());
+        self.batch_forget_done.notify_one();
     }
 
     async fn lookup(&self, _req: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
@@ -1381,4 +1414,227 @@ async fn dropping_the_handle_off_the_runtime_does_not_panic() {
     std::thread::spawn(move || drop(handle))
         .join()
         .expect("dropping the handle does not panic");
+}
+
+fn mkdir_entry() -> ReplyEntry {
+    let time = Timestamp::new(1_700_000_000, 123_456_789);
+
+    ReplyEntry {
+        ttl: Duration::new(2, 500_000_000),
+        attr: FileAttr {
+            ino: SUBDIR,
+            size: 0,
+            blocks: 0,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            #[cfg(target_os = "macos")]
+            crtime: time,
+            kind: FileType::Directory,
+            perm: 0o755,
+            nlink: 2,
+            uid: 1000,
+            gid: 1000,
+            rdev: 0,
+            #[cfg(target_os = "macos")]
+            flags: 0,
+            blksize: 4096,
+        },
+        generation: 7,
+    }
+}
+
+fn mkdir_body(mode: u32, umask: u32, name: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + name.len());
+    body.extend_from_slice(&mode.to_ne_bytes());
+    body.extend_from_slice(&umask.to_ne_bytes());
+    body.extend_from_slice(name);
+    body
+}
+
+fn batch_forget_body(count: u32, entries: &[(u64, u64)], trailing: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + entries.len() * FUSE_FORGET_ONE_SIZE + trailing.len());
+    body.extend_from_slice(&count.to_ne_bytes());
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    for &(nodeid, nlookup) in entries {
+        body.extend_from_slice(&nodeid.to_ne_bytes());
+        body.extend_from_slice(&nlookup.to_ne_bytes());
+    }
+    body.extend_from_slice(trailing);
+    body
+}
+
+#[tokio::test]
+async fn mkdir_replies_with_entry_bytes_or_errno() {
+    let mkdir = fuse_opcode::FUSE_MKDIR as u32;
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(mkdir, 2, ROOT, &mkdir_body(0o755, 0o022, b"subdir\0"));
+    let reply = harness.reply().await;
+
+    let expected_header = fuse_out_header {
+        len: (FUSE_OUT_HEADER_SIZE + FUSE_ENTRY_OUT_SIZE) as u32,
+        error: 0,
+        unique: 2,
+    };
+    let expected_entry: fuse_entry_out = mkdir_entry().into();
+    let expected: Vec<u8> = [expected_header.as_bytes(), expected_entry.as_bytes()].concat();
+    assert_eq!(reply, expected);
+
+    harness.send(mkdir, 3, ROOT, &mkdir_body(0o755, 0o022, b"exists\0"));
+    assert_eq!(
+        out_header(&harness.reply().await),
+        (FUSE_OUT_HEADER_SIZE, -libc::EEXIST, 3)
+    );
+
+    // Truncated fuse_mkdir_in and missing NUL terminator both reply EINVAL.
+    harness.send(mkdir, 4, ROOT, &[0; 4]);
+    assert_eq!(
+        out_header(&harness.reply().await),
+        (FUSE_OUT_HEADER_SIZE, -libc::EINVAL, 4)
+    );
+    harness.send(mkdir, 5, ROOT, &mkdir_body(0o755, 0o022, b"no_null"));
+    assert_eq!(
+        out_header(&harness.reply().await),
+        (FUSE_OUT_HEADER_SIZE, -libc::EINVAL, 5)
+    );
+
+    let calls = harness
+        .fs
+        .mkdir_calls
+        .lock()
+        .expect("no test panics while holding the mkdir_calls lock")
+        .clone();
+    assert_eq!(
+        calls,
+        vec![
+            (ROOT, OsString::from("subdir"), 0o755, 0o022),
+            (ROOT, OsString::from("exists"), 0o755, 0o022),
+        ]
+    );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn batch_forget_delivers_all_inodes_in_order() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    let expected = vec![
+        (HELLO, 1u64),
+        (0x8000_0000_0000_0042, 0xfedc_ba98_7654_3210),
+        (SUBDIR, 3),
+    ];
+    let body = batch_forget_body(expected.len() as u32, &expected, &[]);
+    harness.send(fuse_opcode::FUSE_BATCH_FORGET as u32, 2, 0, &body);
+
+    timeout(WAIT, harness.fs.batch_forget_done.notified())
+        .await
+        .expect("batch_forget completes within the timeout");
+
+    // BATCH_FORGET emits no reply; a follow-up LOOKUP reply must arrive next.
+    harness.send(fuse_opcode::FUSE_LOOKUP as u32, 3, ROOT, b"hello\0");
+    let reply = harness.reply().await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 3));
+
+    let batches = harness
+        .fs
+        .batch_forgets
+        .lock()
+        .expect("no test panics while holding the batch_forgets lock")
+        .clone();
+    assert_eq!(batches, vec![expected]);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn batch_forget_empty_batch() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(
+        fuse_opcode::FUSE_BATCH_FORGET as u32,
+        2,
+        0,
+        &batch_forget_body(0, &[], &[]),
+    );
+    timeout(WAIT, harness.fs.batch_forget_done.notified())
+        .await
+        .expect("empty batch_forget completes within the timeout");
+
+    let batches = harness
+        .fs
+        .batch_forgets
+        .lock()
+        .expect("no test panics while holding the batch_forgets lock")
+        .clone();
+    assert_eq!(batches, vec![Vec::new()]);
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn batch_forget_ignores_malformed_frames_and_continues() {
+    let batch_forget = fuse_opcode::FUSE_BATCH_FORGET as u32;
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    let two = [(HELLO, 1), (SUBDIR, 2)];
+    let cases = [
+        vec![0u8; 4],                          // truncated fuse_batch_forget_in
+        batch_forget_body(3, &two, &[]),       // count larger than entries
+        batch_forget_body(1, &two, &[]),       // count smaller than entries
+        batch_forget_body(u32::MAX, &[], &[]), // huge count must not allocate
+    ];
+
+    for (idx, body) in cases.into_iter().enumerate() {
+        harness.send(batch_forget, 2 + idx as u64, 0, &body);
+    }
+
+    harness.send(fuse_opcode::FUSE_LOOKUP as u32, 20, ROOT, b"hello\0");
+    let reply = harness.reply().await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 20));
+
+    let batches = harness
+        .fs
+        .batch_forgets
+        .lock()
+        .expect("no test panics while holding the batch_forgets lock")
+        .clone();
+    assert!(
+        batches.is_empty(),
+        "malformed batches reached fs: {batches:?}"
+    );
+
+    harness.finish().await;
+}
+
+#[test]
+fn parse_batch_forget_entries_decodes_and_validates() {
+    assert_eq!(parse_batch_forget_entries(0, &[]), Some(Vec::new()));
+
+    let mut payload = Vec::new();
+    for &(nodeid, nlookup) in &[(2u64, 1u64), (u64::MAX, 0x0123_4567_89ab_cdef)] {
+        payload.extend_from_slice(&nodeid.to_ne_bytes());
+        payload.extend_from_slice(&nlookup.to_ne_bytes());
+    }
+    assert_eq!(
+        parse_batch_forget_entries(2, &payload),
+        Some(vec![(2, 1), (u64::MAX, 0x0123_4567_89ab_cdef)])
+    );
+
+    // Trailing bytes shorter than one entry remain accepted, matching prior behavior.
+    let mut with_trailing = payload.clone();
+    with_trailing.extend_from_slice(&[0xaa; 5]);
+    assert_eq!(
+        parse_batch_forget_entries(2, &with_trailing),
+        Some(vec![(2, 1), (u64::MAX, 0x0123_4567_89ab_cdef)])
+    );
+
+    assert_eq!(parse_batch_forget_entries(1, &payload), None);
+    assert_eq!(parse_batch_forget_entries(3, &payload), None);
+    assert_eq!(parse_batch_forget_entries(u32::MAX, &[]), None);
 }

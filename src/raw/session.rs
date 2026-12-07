@@ -54,7 +54,7 @@ use crate::raw::connection::{BlockingReads, Slot};
 use crate::raw::filesystem::Filesystem;
 use crate::raw::reply::ReplyXAttr;
 use crate::raw::request::Request;
-use crate::{Errno, SetAttr};
+use crate::{Errno, Inode, SetAttr};
 
 /// A Future which returns when a file system is unmounted
 ///
@@ -2175,7 +2175,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let (mkdir_in, data) = match fuse_mkdir_in::read_from_prefix(data) {
             Err(err) => {
                 error!(
-                    "deserialize fuse_mknod_in failed {}, request unique {}",
+                    "deserialize fuse_mkdir_in failed {}, request unique {}",
                     err, request.unique
                 );
 
@@ -2192,7 +2192,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let name = match get_first_null_position(data) {
             None => {
                 error!(
-                    "deserialize fuse_mknod_in doesn't have null unique {}",
+                    "deserialize fuse_mkdir_in doesn't have null unique {}",
                     request.unique
                 );
 
@@ -2237,11 +2237,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                         error: 0,
                         unique: request.unique,
                     };
-
-                    let mut data = Vec::with_capacity(FUSE_OUT_HEADER_SIZE + FUSE_ENTRY_OUT_SIZE);
-
-                    out_header.write_to_io(&mut data).unwrap();
-                    entry_out.write_to_io(&mut data).unwrap();
 
                     resp_sender.send2(&out_header, entry_out.as_bytes()).await;
                 }
@@ -4040,7 +4035,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         data: &[u8],
         fs: &Arc<FS>,
     ) {
-        let (batch_forget_in, mut data) = match fuse_batch_forget_in::read_from_prefix(data) {
+        let (batch_forget_in, data) = match fuse_batch_forget_in::read_from_prefix(data) {
             Err(err) => {
                 error!(
                     "deserialize fuse_batch_forget_in failed {}, request unique {}",
@@ -4054,46 +4049,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             Ok(r) => r,
         };
 
-        let mut forgets = vec![];
-
-        // TODO if has less data, should I return error?
-        while data.len() >= FUSE_FORGET_ONE_SIZE {
-            match fuse_forget_one::read_from_prefix(data) {
-                Err(err) => {
-                    error!(
-                        "deserialize fuse_batch_forget_in body fuse_forget_one failed {}, request unique {}",
-                        err, request.unique
-                    );
-
-                    // no need to reply
-                    return;
-                }
-
-                Ok((forget_one, remaining_data)) => {
-                    data = remaining_data;
-
-                    forgets.push(forget_one);
-                }
-            }
-        }
-
-        if forgets.len() != batch_forget_in.count as usize {
+        let Some(inodes) = parse_batch_forget_entries(batch_forget_in.count, data) else {
             error!(
                 "fuse_forget_one count != fuse_batch_forget_in.count, request unique {}",
                 request.unique
             );
 
             return;
-        }
+        };
 
         let fs = fs.clone();
 
         self.spawn(debug_span!("fuse_batch_forget"), async move {
-            let inodes = forgets
-                .into_iter()
-                .map(|forget_one| (forget_one.nodeid, forget_one.nlookup))
-                .collect::<Vec<_>>();
-
             debug!("batch_forget unique {} inodes {:?}", request.unique, inodes);
 
             fs.batch_forget(request, &inodes).await
@@ -4522,6 +4489,24 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             resp_sender.send2(&out_header, write_out.as_bytes()).await;
         });
     }
+}
+
+/// Decode `count` `fuse_forget_one` wire records directly into `(Inode, u64)` pairs.
+/// Returns `None` when `data` does not hold `count` whole records.
+fn parse_batch_forget_entries(count: u32, data: &[u8]) -> Option<Vec<(Inode, u64)>> {
+    let count = usize::try_from(count).ok()?;
+    let (chunks, _) = data.as_chunks::<FUSE_FORGET_ONE_SIZE>();
+    if chunks.len() != count {
+        return None;
+    }
+
+    let mut inodes = Vec::with_capacity(count);
+    for chunk in chunks {
+        let forget_one = fuse_forget_one::read_from_bytes(chunk).ok()?;
+        inodes.push((forget_one.nodeid, forget_one.nlookup));
+    }
+
+    Some(inodes)
 }
 
 /// Resolve `(max_background, congestion_threshold)` for `fuse_init_out`.
