@@ -561,6 +561,14 @@ async fn mount_identity_capture_does_not_block_before_init() {
             .spawn()
             .expect("spawn pre-INIT watchdog child");
 
+        let cleanup_if_mounted = |path: &Path| {
+            if is_mounted(path) {
+                let _ = std::process::Command::new("fusermount3")
+                    .args([OsStr::new("-uz"), OsStr::new("--"), path.as_os_str()])
+                    .status();
+            }
+        };
+
         let deadline = Instant::now() + WAIT;
         let status = loop {
             if let Some(status) = child.try_wait().expect("poll child") {
@@ -569,22 +577,19 @@ async fn mount_identity_capture_does_not_block_before_init() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                if is_mounted(directory.path()) {
-                    let _ = std::process::Command::new("fusermount3")
-                        .args([
-                            OsStr::new("-uz"),
-                            OsStr::new("--"),
-                            directory.path().as_os_str(),
-                        ])
-                        .status();
-                }
                 break None;
             }
             sleep(Duration::from_millis(20)).await;
         };
 
-        let status = status.expect("mount and identity capture deadlocked before INIT");
-        assert!(status.success(), "pre-INIT child test failed: {status}");
+        let Some(status) = status else {
+            cleanup_if_mounted(directory.path());
+            panic!("mount and identity capture deadlocked before INIT");
+        };
+        if !status.success() {
+            cleanup_if_mounted(directory.path());
+            panic!("pre-INIT child test failed: {status}");
+        }
         assert!(!is_mounted(directory.path()));
         return;
     }

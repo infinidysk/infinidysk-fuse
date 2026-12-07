@@ -52,7 +52,7 @@ use crate::raw::filesystem::Filesystem;
 #[cfg(target_os = "freebsd")]
 use crate::raw::mount_ownership::snapshot_freebsd_fsids;
 #[cfg(target_os = "linux")]
-use crate::raw::mount_ownership::snapshot_linux_pre_mount_dev;
+use crate::raw::mount_ownership::snapshot_linux_pre_mount;
 use crate::raw::mount_ownership::{MountTarget, OsMount, UnmountOutcome, canonicalize_mount_path};
 #[cfg(target_os = "macos")]
 use crate::raw::mount_ownership::{capture_macos_after_helper, snapshot_macos_fsids};
@@ -824,7 +824,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
-        let pre_mount_dev = snapshot_linux_pre_mount_dev(&canonical_path);
+        let pre_mount_dev = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new_with_unprivileged(
@@ -836,7 +836,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),
-            pre_mount_dev,
+            Some(pre_mount_dev),
             fuse_connection.as_fd(),
             true,
         )));
@@ -867,7 +867,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
-        let pre_mount_dev = snapshot_linux_pre_mount_dev(&canonical_path);
+        let pre_mount_dev = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new(notify.clone())?;
@@ -898,7 +898,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),
-            pre_mount_dev,
+            Some(pre_mount_dev),
             fuse_connection.as_fd(),
             false,
         )));
