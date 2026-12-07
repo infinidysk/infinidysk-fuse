@@ -1481,7 +1481,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         }
     }
 
-    #[instrument(skip(self, data, fs))]
+    #[instrument(level = "debug", skip(self, data, fuse_connection, fs))]
     async fn handle_init(
         &mut self,
         request: Request,
@@ -1766,7 +1766,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         Ok(reply.max_write)
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_lookup(
         &mut self,
         request: Request,
@@ -1791,7 +1790,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_lookup"), async move {
+        let span = debug_span!(
+            "fuse_lookup",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "lookup unique {} name {:?} in parent {}",
                 request.unique, name, in_header.nodeid
@@ -1819,7 +1823,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     /// if Ok(true), quit the dispatch
-    #[instrument(skip(self, data, fs))]
     async fn handle_forget(
         &mut self,
         request: Request,
@@ -1843,7 +1846,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_forget"), async move {
+        let span = debug_span!(
+            "fuse_forget",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "forget unique {} inode {} nlookup {}",
                 request.unique, in_header.nodeid, forget_in.nlookup
@@ -1854,7 +1862,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_getattr(
         &mut self,
         request: Request,
@@ -1882,7 +1889,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_getattr"), async move {
+        let span = debug_span!(
+            "fuse_getattr",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "getattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -1921,7 +1933,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_setattr(
         &mut self,
         request: Request,
@@ -1949,7 +1960,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_setattr"), async move {
+        let span = debug_span!(
+            "fuse_setattr",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             let set_attr = SetAttr::from(&setattr_in);
 
             let fh = if setattr_in.valid & FATTR_FH > 0 {
@@ -1982,12 +1998,16 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, fs))]
     async fn handle_readlink(&mut self, request: Request, in_header: fuse_in_header, fs: &Arc<FS>) {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_readlink"), async move {
+        let span = debug_span!(
+            "fuse_readlink",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "readlink unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -2010,7 +2030,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_symlink(
         &mut self,
         request: Request,
@@ -2054,7 +2073,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_symlink"), async move {
+        let span = debug_span!(
+            "fuse_symlink",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "symlink unique {} parent {} name {:?} link {:?}",
                 request.unique, in_header.nodeid, name, link_name
@@ -2083,7 +2107,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_mknod(
         &mut self,
         request: Request,
@@ -2128,7 +2151,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_mknod"), async move {
+        let span = debug_span!(
+            "fuse_mknod",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "mknod unique {} parent {} name {:?} {:?}",
                 request.unique, in_header.nodeid, name, mknod_in
@@ -2163,7 +2191,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_mkdir(
         &mut self,
         request: Request,
@@ -2208,7 +2235,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_mkdir"), async move {
+        let span = debug_span!(
+            "fuse_mkdir",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "mkdir unique {} parent {} name {:?} {:?}",
                 request.unique, in_header.nodeid, name, mkdir_in
@@ -2248,7 +2280,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_unlink(
         &mut self,
         request: Request,
@@ -2276,7 +2307,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_unlink"), async move {
+        let span = debug_span!(
+            "fuse_unlink",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "unlink unique {} parent {} name {:?}",
                 request.unique, in_header.nodeid, name
@@ -2298,7 +2334,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_rmdir(
         &mut self,
         request: Request,
@@ -2326,7 +2361,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_rmdir"), async move {
+        let span = debug_span!(
+            "fuse_rmdir",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "rmdir unique {} parent {} name {:?}",
                 request.unique, in_header.nodeid, name
@@ -2348,7 +2388,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_rename(
         &mut self,
         request: Request,
@@ -2412,7 +2451,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_rename"), async move {
+        let span = debug_span!(
+            "fuse_rename",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "rename unique {} parent {} name {:?} new parent {} new name {:?}",
                 request.unique, in_header.nodeid, name, rename_in.newdir, new_name
@@ -2443,7 +2487,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_link(
         &mut self,
         request: Request,
@@ -2488,7 +2531,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_link"), async move {
+        let span = debug_span!(
+            "fuse_link",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "link unique {} inode {} new parent {} new name {:?}",
                 request.unique, link_in.oldnodeid, in_header.nodeid, name
@@ -2517,7 +2565,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_open(
         &mut self,
         request: Request,
@@ -2545,7 +2592,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_open"), async move {
+        let span = debug_span!(
+            "fuse_open",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "open unique {} inode {} flags {}",
                 request.unique, in_header.nodeid, open_in.flags
@@ -2572,7 +2624,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_read(
         &mut self,
         request: Request,
@@ -2600,7 +2651,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_read"), async move {
+        let span = debug_span!(
+            "fuse_read",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "read unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, read_in
@@ -2638,7 +2694,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_write(
         &mut self,
         request: Request,
@@ -2664,7 +2719,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         };
 
         if write_in.size as usize != data.len() {
-            error!("fuse_write_in body len is invalid");
+            error!(
+                unique = request.unique,
+                expected = write_in.size,
+                actual = data.len(),
+                "fuse_write_in body len is invalid"
+            );
 
             self.response_sender()
                 .send_err(&request, libc::EINVAL.into())
@@ -2678,7 +2738,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_write"), async move {
+        let span = debug_span!(
+            "fuse_write",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "write unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, write_in
@@ -2716,12 +2781,16 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, fs))]
     async fn handle_statfs(&mut self, request: Request, in_header: fuse_in_header, fs: &Arc<FS>) {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_statfs"), async move {
+        let span = debug_span!(
+            "fuse_statfs",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "statfs unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -2748,7 +2817,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_release(
         &mut self,
         request: Request,
@@ -2776,7 +2844,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_release"), async move {
+        let span = debug_span!(
+            "fuse_release",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             let flush = release_in.release_flags & FUSE_RELEASE_FLUSH > 0;
 
             debug!(
@@ -2815,7 +2888,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_fsync(
         &mut self,
         request: Request,
@@ -2843,7 +2915,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_fsync"), async move {
+        let span = debug_span!(
+            "fuse_fsync",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             let data_sync = fsync_in.fsync_flags & 1 > 0;
 
             debug!(
@@ -2870,7 +2947,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_setxattr(
         &mut self,
         request: Request,
@@ -2935,7 +3011,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_setxattr"), async move {
+        let span = debug_span!(
+            "fuse_setxattr",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "setxattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -2968,7 +3049,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_getxattr(
         &mut self,
         request: Request,
@@ -3010,7 +3090,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_getxattr"), async move {
+        let span = debug_span!(
+            "fuse_getxattr",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "getxattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3067,7 +3152,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_listxattr(
         &mut self,
         request: Request,
@@ -3095,7 +3179,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_listxattr"), async move {
+        let span = debug_span!(
+            "fuse_listxattr",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "listxattr unique {} inode {} size {}",
                 request.unique, in_header.nodeid, listxattr_in.size
@@ -3153,7 +3242,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_removexattr(
         &mut self,
         request: Request,
@@ -3181,7 +3269,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_removexattr"), async move {
+        let span = debug_span!(
+            "fuse_removexattr",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "removexattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3204,7 +3297,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_flush(
         &mut self,
         request: Request,
@@ -3232,7 +3324,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_flush"), async move {
+        let span = debug_span!(
+            "fuse_flush",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "flush unique {} inode {} fh {} lock_owner {}",
                 request.unique, in_header.nodeid, flush_in.fh, flush_in.lock_owner
@@ -3257,7 +3354,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_opendir(
         &mut self,
         request: Request,
@@ -3285,7 +3381,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_opendir"), async move {
+        let span = debug_span!(
+            "fuse_opendir",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "opendir unique {} inode {} flags {}",
                 request.unique, in_header.nodeid, open_in.flags
@@ -3312,7 +3413,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_readdir(
         &mut self,
         request: Request,
@@ -3347,7 +3447,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_readdir"), async move {
+        let span = debug_span!(
+            "fuse_readdir",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "readdir unique {} inode {} fh {} offset {}",
                 request.unique, in_header.nodeid, read_in.fh, read_in.offset
@@ -3419,7 +3524,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_releasedir(
         &mut self,
         request: Request,
@@ -3447,7 +3551,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_releasedir"), async move {
+        let span = debug_span!(
+            "fuse_releasedir",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "releasedir unique {} inode {} fh {} flags {}",
                 request.unique, in_header.nodeid, release_in.fh, release_in.flags
@@ -3472,7 +3581,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_fsyncdir(
         &mut self,
         request: Request,
@@ -3500,7 +3608,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_fsyncdir"), async move {
+        let span = debug_span!(
+            "fuse_fsyncdir",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             let data_sync = fsync_in.fsync_flags & 1 > 0;
 
             debug!(
@@ -3528,7 +3641,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     #[cfg(feature = "file-lock")]
-    #[instrument(skip(self, data, fs))]
     async fn handle_getlk(
         &mut self,
         request: Request,
@@ -3556,7 +3668,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_getlk"), async move {
+        let span = debug_span!(
+            "fuse_getlk",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "getlk unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, getlk_in
@@ -3596,7 +3713,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     #[cfg(feature = "file-lock")]
-    #[instrument(skip(self, data, fs))]
     async fn handle_setlk(
         &mut self,
         request: Request,
@@ -3631,7 +3747,13 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_setlk"), async move {
+        let span = debug_span!(
+            "fuse_setlk",
+            unique = request.unique,
+            nodeid = in_header.nodeid,
+            block,
+        );
+        self.spawn(span, async move {
             debug!(
                 "setlk unique {} inode {} block {} {:?}",
                 request.unique, in_header.nodeid, block, setlk_in
@@ -3666,7 +3788,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_access(
         &mut self,
         request: Request,
@@ -3694,7 +3815,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_access"), async move {
+        let span = debug_span!(
+            "fuse_access",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "access unique {} inode {} mask {}",
                 request.unique, in_header.nodeid, access_in.mask
@@ -3719,7 +3845,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_create(
         &mut self,
         request: Request,
@@ -3764,7 +3889,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_create"), async move {
+        let span = debug_span!(
+            "fuse_create",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "create unique {} parent {} name {:?} mode {} flags {}",
                 request.unique, in_header.nodeid, name, create_in.mode, create_in.flags
@@ -3802,7 +3932,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_interrupt(&mut self, request: Request, data: &[u8], fs: &Arc<FS>) {
         let interrupt_in = match fuse_interrupt_in::read_from_prefix(data) {
             Err(err) => {
@@ -3824,7 +3953,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_interrupt"), async move {
+        let span = debug_span!(
+            "fuse_interrupt",
+            unique = request.unique,
+            interrupt_unique = interrupt_in.unique,
+        );
+        self.spawn(span, async move {
             debug!(
                 "interrupt_in unique {} interrupt unique {}",
                 request.unique, interrupt_in.unique
@@ -3846,7 +3980,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_bmap(
         &mut self,
         request: Request,
@@ -3874,7 +4007,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_bmap"), async move {
+        let span = debug_span!(
+            "fuse_bmap",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "bmap unique {} inode {} block size {} idx {}",
                 request.unique, in_header.nodeid, bmap_in.blocksize, bmap_in.block
@@ -3904,7 +4042,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_poll(
         &mut self,
         request: Request,
@@ -3934,7 +4071,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let notify = self.get_notify();
 
-        self.spawn(debug_span!("fuse_poll"), async move {
+        let span = debug_span!(
+            "fuse_poll",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "poll unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, poll_in
@@ -3978,7 +4120,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_notify_reply(
         &mut self,
         request: Request,
@@ -4016,7 +4157,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_notify_reply"), async move {
+        let span = debug_span!(
+            "fuse_notify_reply",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             if let Err(err) = fs
                 .notify_reply(
                     request,
@@ -4031,7 +4177,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(level = "debug", skip(self, data, fs))]
     async fn handle_batch_forget(
         &mut self,
         request: Request,
@@ -4087,7 +4232,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_batch_forget"), async move {
+        let span = debug_span!(
+            "fuse_batch_forget",
+            unique = request.unique,
+            count = forgets.len(),
+        );
+        self.spawn(span, async move {
             let inodes = forgets
                 .into_iter()
                 .map(|forget_one| (forget_one.nodeid, forget_one.nlookup))
@@ -4099,7 +4249,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_fallocate(
         &mut self,
         request: Request,
@@ -4127,7 +4276,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_fallocate"), async move {
+        let span = debug_span!(
+            "fuse_fallocate",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "fallocate unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, fallocate_in
@@ -4159,7 +4313,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_readdirplus(
         &mut self,
         request: Request,
@@ -4187,7 +4340,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_readdirplus"), async move {
+        let span = debug_span!(
+            "fuse_readdirplus",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "readdirplus unique {} parent {} {:?}",
                 request.unique, in_header.nodeid, readdirplus_in
@@ -4278,7 +4436,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_rename2(
         &mut self,
         request: Request,
@@ -4342,7 +4499,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_rename2"), async move {
+        let span = debug_span!(
+            "fuse_rename2",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "rename2 unique {} parent {} name {:?} new parent {} new name {:?} flags {}",
                 request.unique,
@@ -4379,7 +4541,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_lseek(
         &mut self,
         request: Request,
@@ -4404,7 +4565,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let fs = fs.clone();
 
-        self.spawn(debug_span!("fuse_lseek"), async move {
+        let span = debug_span!(
+            "fuse_lseek",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "lseek unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, lseek_in
@@ -4439,7 +4605,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         });
     }
 
-    #[instrument(skip(self, data, fs))]
     async fn handle_copy_file_range(
         &mut self,
         request: Request,
@@ -4470,7 +4635,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         // The reply carries the copied count in a u32.
         let length = copy_file_range_in.len.min(u64::from(u32::MAX));
 
-        self.spawn(debug_span!("fuse_copy_file_range"), async move {
+        let span = debug_span!(
+            "fuse_copy_file_range",
+            unique = request.unique,
+            nodeid = in_header.nodeid
+        );
+        self.spawn(span, async move {
             debug!(
                 "reply_copy_file_range unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, copy_file_range_in
