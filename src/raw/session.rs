@@ -970,7 +970,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .spawn(span, fut);
     }
 
-    #[instrument(level = "debug", skip(self, fs), ret, err)]
+    #[instrument(level = "debug", skip(self, fs, fuse_connection), ret, err)]
     async fn init_filesystem(
         &mut self,
         fs: &FS,
@@ -1043,7 +1043,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         Ok(max_write)
     }
 
-    #[instrument(level = "debug", skip(self, header_buffer, data_buffer), ret)]
+    #[instrument(
+        level = "debug",
+        skip(self, fuse_connection, header_buffer, data_buffer),
+        ret
+    )]
     async fn read_fuse_request(
         &mut self,
         fuse_connection: &FuseConnection,
@@ -1793,6 +1797,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_lookup",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -1849,6 +1854,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_forget",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -1892,6 +1898,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_getattr",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -1963,6 +1970,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_setattr",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2005,6 +2013,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_readlink",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2076,6 +2085,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_symlink",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2154,6 +2164,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_mknod",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2238,6 +2249,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_mkdir",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2310,6 +2322,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_unlink",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2364,6 +2377,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_rmdir",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2454,7 +2468,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_rename",
             unique = request.unique,
-            nodeid = in_header.nodeid
+            pid = request.pid,
+            nodeid = in_header.nodeid,
+            newdir = rename_in.newdir,
         );
         self.spawn(span, async move {
             debug!(
@@ -2534,7 +2550,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_link",
             unique = request.unique,
-            nodeid = in_header.nodeid
+            pid = request.pid,
+            nodeid = in_header.nodeid,
+            oldnodeid = link_in.oldnodeid,
         );
         self.spawn(span, async move {
             debug!(
@@ -2595,6 +2613,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_open",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2654,6 +2673,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_read",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2741,6 +2761,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_write",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2788,6 +2809,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_statfs",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2847,6 +2869,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_release",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -2918,6 +2941,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_fsync",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3014,6 +3038,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_setxattr",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3093,6 +3118,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_getxattr",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3182,6 +3208,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_listxattr",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3272,6 +3299,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_removexattr",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3327,6 +3355,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_flush",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3384,6 +3413,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_opendir",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3450,6 +3480,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_readdir",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3554,6 +3585,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_releasedir",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3611,6 +3643,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_fsyncdir",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3671,6 +3704,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_getlk",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3750,6 +3784,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_setlk",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid,
             block,
         );
@@ -3818,6 +3853,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_access",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3892,6 +3928,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_create",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -3956,6 +3993,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_interrupt",
             unique = request.unique,
+            pid = request.pid,
             interrupt_unique = interrupt_in.unique,
         );
         self.spawn(span, async move {
@@ -4010,6 +4048,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_bmap",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -4074,6 +4113,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_poll",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -4160,6 +4200,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_notify_reply",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -4235,6 +4276,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_batch_forget",
             unique = request.unique,
+            pid = request.pid,
             count = forgets.len(),
         );
         self.spawn(span, async move {
@@ -4279,6 +4321,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_fallocate",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -4343,6 +4386,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_readdirplus",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -4502,7 +4546,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_rename2",
             unique = request.unique,
-            nodeid = in_header.nodeid
+            pid = request.pid,
+            nodeid = in_header.nodeid,
+            newdir = rename2_in.newdir,
         );
         self.spawn(span, async move {
             debug!(
@@ -4568,6 +4614,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_lseek",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
@@ -4638,6 +4685,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let span = debug_span!(
             "fuse_copy_file_range",
             unique = request.unique,
+            pid = request.pid,
             nodeid = in_header.nodeid
         );
         self.spawn(span, async move {
