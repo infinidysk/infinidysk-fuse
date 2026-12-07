@@ -1310,18 +1310,27 @@ mod request_spans {
     use std::fmt::Debug;
     use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use bytes::Bytes;
     use tokio::time::timeout;
     use tracing::field::{Field, Visit};
     use tracing::metadata::LevelFilter;
     use tracing::span::{Attributes, Id, Record};
-    use tracing::subscriber::Interest;
-    use tracing::{Event, Level, Metadata, Subscriber};
+    use tracing::subscriber::{Interest, NoSubscriber};
+    use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
     use super::{MAX_WRITE, Session, WAIT, init_body, request_frame};
-    use crate::raw::abi::{FUSE_OUT_HEADER_SIZE, fuse_opcode};
+    #[cfg(feature = "file-lock")]
+    use crate::raw::abi::fuse_lk_in;
+    use crate::raw::abi::{
+        FUSE_OUT_HEADER_SIZE, fuse_access_in, fuse_batch_forget_in, fuse_bmap_in,
+        fuse_copy_file_range_in, fuse_create_in, fuse_fallocate_in, fuse_flush_in, fuse_forget_in,
+        fuse_fsync_in, fuse_getattr_in, fuse_getxattr_in, fuse_interrupt_in, fuse_link_in,
+        fuse_lseek_in, fuse_mkdir_in, fuse_mknod_in, fuse_notify_retrieve_in, fuse_opcode,
+        fuse_open_in, fuse_poll_in, fuse_release_in, fuse_rename_in, fuse_rename2_in,
+        fuse_setattr_in, fuse_setxattr_in,
+    };
     use crate::raw::connection::{FuseConnection, KernelSide};
     use crate::raw::filesystem::Filesystem;
     #[cfg(feature = "file-lock")]
@@ -1545,6 +1554,14 @@ mod request_spans {
         F: FnOnce() -> Fut,
         Fut: Future<Output = ()>,
     {
+        // tracing-core caches each callsite's interest for the whole process. While only one
+        // dispatcher is registered, it asks the default dispatcher of the thread that reaches
+        // the callsite first. Another test thread with no subscriber then caches `never`, and
+        // this test misses the span. A second dispatcher that stays alive makes tracing-core
+        // ask every live dispatcher instead.
+        static ANCHOR: OnceLock<Dispatch> = OnceLock::new();
+        ANCHOR.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+
         let (subscriber, records) = RecordingSubscriber::new(max_level);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1562,9 +1579,230 @@ mod request_spans {
         }
     }
 
-    #[test]
-    fn no_info_spans_across_all_opcodes() {
-        let records = run_with_subscriber(Level::INFO, || async {
+    /// A zeroed `T`, which every request struct here accepts as a valid body.
+    fn zeroed<T>() -> Vec<u8> {
+        vec![0; size_of::<T>()]
+    }
+
+    /// A zeroed `T` followed by NUL-terminated names.
+    fn zeroed_with_names<T>(names: &[&str]) -> Vec<u8> {
+        let mut body = zeroed::<T>();
+        for name in names {
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+        }
+        body
+    }
+
+    fn names(names: &[&str]) -> Vec<u8> {
+        zeroed_with_names::<()>(names)
+    }
+
+    /// One valid minimal request for every opcode `Session::serve` dispatches to a handler, with
+    /// the span name the handler creates. Each body passes decoding and every check before
+    /// `spawn`, so the handler reaches its span.
+    fn opcode_fixtures() -> Vec<(fuse_opcode, &'static str, Vec<u8>)> {
+        let fixtures = vec![
+            (fuse_opcode::FUSE_LOOKUP, "fuse_lookup", names(&["a"])),
+            (
+                fuse_opcode::FUSE_FORGET,
+                "fuse_forget",
+                zeroed::<fuse_forget_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_GETATTR,
+                "fuse_getattr",
+                zeroed::<fuse_getattr_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_SETATTR,
+                "fuse_setattr",
+                zeroed::<fuse_setattr_in>(),
+            ),
+            (fuse_opcode::FUSE_READLINK, "fuse_readlink", Vec::new()),
+            (
+                fuse_opcode::FUSE_SYMLINK,
+                "fuse_symlink",
+                names(&["a", "b"]),
+            ),
+            (
+                fuse_opcode::FUSE_MKNOD,
+                "fuse_mknod",
+                zeroed_with_names::<fuse_mknod_in>(&["a"]),
+            ),
+            (
+                fuse_opcode::FUSE_MKDIR,
+                "fuse_mkdir",
+                zeroed_with_names::<fuse_mkdir_in>(&["a"]),
+            ),
+            (fuse_opcode::FUSE_UNLINK, "fuse_unlink", names(&["a"])),
+            (fuse_opcode::FUSE_RMDIR, "fuse_rmdir", names(&["a"])),
+            (
+                fuse_opcode::FUSE_RENAME,
+                "fuse_rename",
+                zeroed_with_names::<fuse_rename_in>(&["a", "b"]),
+            ),
+            (
+                fuse_opcode::FUSE_LINK,
+                "fuse_link",
+                zeroed_with_names::<fuse_link_in>(&["a"]),
+            ),
+            (
+                fuse_opcode::FUSE_OPEN,
+                "fuse_open",
+                zeroed::<fuse_open_in>(),
+            ),
+            (fuse_opcode::FUSE_READ, "fuse_read", read_body(16)),
+            (
+                fuse_opcode::FUSE_WRITE,
+                "fuse_write",
+                write_body(4, b"data"),
+            ),
+            (fuse_opcode::FUSE_STATFS, "fuse_statfs", Vec::new()),
+            (
+                fuse_opcode::FUSE_RELEASE,
+                "fuse_release",
+                zeroed::<fuse_release_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_FSYNC,
+                "fuse_fsync",
+                zeroed::<fuse_fsync_in>(),
+            ),
+            // A zero `size` matches the empty value after the name.
+            (
+                fuse_opcode::FUSE_SETXATTR,
+                "fuse_setxattr",
+                zeroed_with_names::<fuse_setxattr_in>(&["user.a"]),
+            ),
+            (
+                fuse_opcode::FUSE_GETXATTR,
+                "fuse_getxattr",
+                zeroed_with_names::<fuse_getxattr_in>(&["user.a"]),
+            ),
+            (
+                fuse_opcode::FUSE_LISTXATTR,
+                "fuse_listxattr",
+                zeroed::<fuse_getxattr_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_REMOVEXATTR,
+                "fuse_removexattr",
+                names(&["user.a"]),
+            ),
+            (
+                fuse_opcode::FUSE_FLUSH,
+                "fuse_flush",
+                zeroed::<fuse_flush_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_OPENDIR,
+                "fuse_opendir",
+                zeroed::<fuse_open_in>(),
+            ),
+            (fuse_opcode::FUSE_READDIR, "fuse_readdir", read_body(16)),
+            (
+                fuse_opcode::FUSE_RELEASEDIR,
+                "fuse_releasedir",
+                zeroed::<fuse_release_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_FSYNCDIR,
+                "fuse_fsyncdir",
+                zeroed::<fuse_fsync_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_ACCESS,
+                "fuse_access",
+                zeroed::<fuse_access_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_CREATE,
+                "fuse_create",
+                zeroed_with_names::<fuse_create_in>(&["a"]),
+            ),
+            (
+                fuse_opcode::FUSE_INTERRUPT,
+                "fuse_interrupt",
+                zeroed::<fuse_interrupt_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_BMAP,
+                "fuse_bmap",
+                zeroed::<fuse_bmap_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_POLL,
+                "fuse_poll",
+                zeroed::<fuse_poll_in>(),
+            ),
+            // A zero `size` needs no retrieved data after the struct.
+            (
+                fuse_opcode::FUSE_NOTIFY_REPLY,
+                "fuse_notify_reply",
+                zeroed::<fuse_notify_retrieve_in>(),
+            ),
+            // A zero `count` needs no `fuse_forget_one` entries.
+            (
+                fuse_opcode::FUSE_BATCH_FORGET,
+                "fuse_batch_forget",
+                zeroed::<fuse_batch_forget_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_FALLOCATE,
+                "fuse_fallocate",
+                zeroed::<fuse_fallocate_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_READDIRPLUS,
+                "fuse_readdirplus",
+                read_body(16),
+            ),
+            (
+                fuse_opcode::FUSE_RENAME2,
+                "fuse_rename2",
+                zeroed_with_names::<fuse_rename2_in>(&["a", "b"]),
+            ),
+            (
+                fuse_opcode::FUSE_LSEEK,
+                "fuse_lseek",
+                zeroed::<fuse_lseek_in>(),
+            ),
+            (
+                fuse_opcode::FUSE_COPY_FILE_RANGE,
+                "fuse_copy_file_range",
+                zeroed::<fuse_copy_file_range_in>(),
+            ),
+        ];
+        #[cfg(feature = "file-lock")]
+        let fixtures = {
+            let mut fixtures = fixtures;
+            fixtures.extend([
+                (
+                    fuse_opcode::FUSE_GETLK,
+                    "fuse_getlk",
+                    zeroed::<fuse_lk_in>(),
+                ),
+                (
+                    fuse_opcode::FUSE_SETLK,
+                    "fuse_setlk",
+                    zeroed::<fuse_lk_in>(),
+                ),
+                (
+                    fuse_opcode::FUSE_SETLKW,
+                    "fuse_setlk",
+                    zeroed::<fuse_lk_in>(),
+                ),
+            ]);
+            fixtures
+        };
+        fixtures
+    }
+
+    /// Runs INIT, one checked READ (unique 42, nodeid 7), then every opcode fixture, and ends
+    /// the session cleanly.
+    fn drive_all_opcodes(max_level: Level) -> Records {
+        run_with_subscriber(max_level, || async {
             let (mut kernel, session) = start_quiet_session();
 
             kernel
@@ -1587,8 +1825,8 @@ mod request_spans {
                 .requests
                 .send(Ok(request_frame(
                     fuse_opcode::FUSE_READ as u32,
-                    2,
-                    2,
+                    42,
+                    7,
                     &read_body(16),
                 )))
                 .expect("send read");
@@ -1598,60 +1836,15 @@ mod request_spans {
                 .expect("read reply");
             assert_eq!(read_reply.len(), FUSE_OUT_HEADER_SIZE + 16);
 
-            // Dispatch one frame for every opcode handled by Session::serve so any
-            // accidentally INFO-level handler span fails this test.
-            let mut opcodes = vec![
-                fuse_opcode::FUSE_LOOKUP,
-                fuse_opcode::FUSE_FORGET,
-                fuse_opcode::FUSE_GETATTR,
-                fuse_opcode::FUSE_SETATTR,
-                fuse_opcode::FUSE_READLINK,
-                fuse_opcode::FUSE_SYMLINK,
-                fuse_opcode::FUSE_MKNOD,
-                fuse_opcode::FUSE_MKDIR,
-                fuse_opcode::FUSE_UNLINK,
-                fuse_opcode::FUSE_RMDIR,
-                fuse_opcode::FUSE_RENAME,
-                fuse_opcode::FUSE_LINK,
-                fuse_opcode::FUSE_OPEN,
-                fuse_opcode::FUSE_READ,
-                fuse_opcode::FUSE_WRITE,
-                fuse_opcode::FUSE_STATFS,
-                fuse_opcode::FUSE_RELEASE,
-                fuse_opcode::FUSE_FSYNC,
-                fuse_opcode::FUSE_SETXATTR,
-                fuse_opcode::FUSE_GETXATTR,
-                fuse_opcode::FUSE_LISTXATTR,
-                fuse_opcode::FUSE_REMOVEXATTR,
-                fuse_opcode::FUSE_FLUSH,
-                fuse_opcode::FUSE_OPENDIR,
-                fuse_opcode::FUSE_READDIR,
-                fuse_opcode::FUSE_RELEASEDIR,
-                fuse_opcode::FUSE_FSYNCDIR,
-                fuse_opcode::FUSE_ACCESS,
-                fuse_opcode::FUSE_CREATE,
-                fuse_opcode::FUSE_INTERRUPT,
-                fuse_opcode::FUSE_BMAP,
-                fuse_opcode::FUSE_POLL,
-                fuse_opcode::FUSE_NOTIFY_REPLY,
-                fuse_opcode::FUSE_BATCH_FORGET,
-                fuse_opcode::FUSE_FALLOCATE,
-                fuse_opcode::FUSE_READDIRPLUS,
-                fuse_opcode::FUSE_RENAME2,
-                fuse_opcode::FUSE_LSEEK,
-                fuse_opcode::FUSE_COPY_FILE_RANGE,
-            ];
-            #[cfg(feature = "file-lock")]
-            opcodes.extend([
-                fuse_opcode::FUSE_GETLK,
-                fuse_opcode::FUSE_SETLK,
-                fuse_opcode::FUSE_SETLKW,
-            ]);
-
-            for (idx, opcode) in opcodes.into_iter().enumerate() {
+            for (idx, (opcode, _, body)) in opcode_fixtures().into_iter().enumerate() {
                 kernel
                     .requests
-                    .send(Ok(request_frame(opcode as u32, (idx as u64) + 10, 2, &[])))
+                    .send(Ok(request_frame(
+                        opcode as u32,
+                        (idx as u64) + 100,
+                        2,
+                        &body,
+                    )))
                     .expect("send opcode frame");
             }
 
@@ -1662,7 +1855,12 @@ mod request_spans {
                 .expect("session ends in time")
                 .expect("session does not panic")
                 .expect("session ends cleanly");
-        });
+        })
+    }
+
+    #[test]
+    fn no_info_spans_across_all_opcodes() {
+        let records = drive_all_opcodes(Level::INFO);
 
         let info_or_higher: Vec<_> = records
             .spans
@@ -1760,7 +1958,6 @@ mod request_spans {
                     .expect("session does not panic")
                     .expect_err("reply write failure ends session");
                 assert_eq!(err.kind(), std::io::ErrorKind::Other);
-                return;
             }
 
             #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
@@ -1833,46 +2030,24 @@ mod request_spans {
         }
     }
 
+    fn field<'a>(span: &'a RecordedSpan, name: &str) -> Option<&'a str> {
+        span.fields
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn span_named<'a>(records: &'a Records, name: &str) -> &'a RecordedSpan {
+        records
+            .spans
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("{name} span recorded, got: {:?}", records.spans))
+    }
+
     #[test]
     fn debug_subscriber_records_request_spans() {
-        let records = run_with_subscriber(Level::DEBUG, || async {
-            let (mut kernel, session) = start_quiet_session();
-
-            kernel
-                .requests
-                .send(Ok(request_frame(
-                    fuse_opcode::FUSE_INIT as u32,
-                    1,
-                    0,
-                    &init_body(0),
-                )))
-                .expect("send init");
-            let _ = timeout(WAIT, kernel.replies.recv())
-                .await
-                .expect("init reply in time")
-                .expect("init reply");
-
-            kernel
-                .requests
-                .send(Ok(request_frame(
-                    fuse_opcode::FUSE_READ as u32,
-                    42,
-                    7,
-                    &read_body(16),
-                )))
-                .expect("send read");
-            let _ = timeout(WAIT, kernel.replies.recv())
-                .await
-                .expect("read reply in time")
-                .expect("read reply");
-
-            drop(kernel.requests);
-            timeout(WAIT, session)
-                .await
-                .expect("session ends in time")
-                .expect("session does not panic")
-                .expect("session ends cleanly");
-        });
+        let records = drive_all_opcodes(Level::DEBUG);
 
         assert!(
             records.spans.iter().all(|s| s.level > Level::INFO),
@@ -1880,45 +2055,43 @@ mod request_spans {
             records.spans
         );
 
-        let init_span = records
-            .spans
-            .iter()
-            .find(|s| s.name == "handle_init" && s.level == Level::DEBUG)
-            .expect("handle_init DEBUG span recorded");
-        assert!(
-            !init_span
-                .fields
-                .iter()
-                .any(|(k, _)| *k == "fuse_connection"),
-            "handle_init must skip fuse_connection, got: {:?}",
-            init_span.fields
-        );
+        // The same fixtures as the INFO test reach every handler span, so that test covers them.
+        for (_, name, _) in opcode_fixtures() {
+            let span = span_named(&records, name);
+            assert_eq!(span.level, Level::DEBUG, "{name} must be a DEBUG span");
+            assert!(field(span, "unique").is_some(), "{name} missing unique");
+            assert!(field(span, "pid").is_some(), "{name} missing pid");
+        }
+
+        // Per-request and init spans do not format the connection.
+        for name in ["handle_init", "init_filesystem", "read_fuse_request"] {
+            let span = span_named(&records, name);
+            assert!(
+                field(span, "fuse_connection").is_none(),
+                "{name} must skip fuse_connection, got: {:?}",
+                span.fields
+            );
+        }
 
         let read_span = records
             .spans
             .iter()
-            .find(|s| s.name == "fuse_read" && s.level == Level::DEBUG)
-            .expect("fuse_read DEBUG span recorded");
-        assert!(
-            read_span
-                .fields
-                .iter()
-                .any(|(k, v)| *k == "unique" && v == "42"),
-            "fuse_read missing unique=42: {:?}",
-            read_span.fields
-        );
-        assert!(
-            read_span
-                .fields
-                .iter()
-                .any(|(k, v)| *k == "nodeid" && v == "7"),
-            "fuse_read missing nodeid=7: {:?}",
-            read_span.fields
-        );
+            .find(|s| s.name == "fuse_read" && field(s, "unique") == Some("42"))
+            .expect("fuse_read span for unique 42");
+        assert_eq!(field(read_span, "nodeid"), Some("7"));
+        assert_eq!(field(read_span, "pid"), Some("0"));
+
+        // Spans for two-inode requests also name the second inode.
+        assert!(field(span_named(&records, "fuse_link"), "oldnodeid").is_some());
+        assert!(field(span_named(&records, "fuse_rename"), "newdir").is_some());
+        assert!(field(span_named(&records, "fuse_rename2"), "newdir").is_some());
 
         assert!(
-            !records.spans.iter().any(|s| s.name == "handle_read"),
-            "redundant handle_read intake span must not be created: {:?}",
+            !records
+                .spans
+                .iter()
+                .any(|s| s.name.starts_with("handle_") && s.name != "handle_init"),
+            "redundant handle_* intake spans must not be created: {:?}",
             records.spans
         );
     }
