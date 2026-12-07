@@ -18,7 +18,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -92,8 +92,8 @@ struct SharedBenchFs(Arc<BenchFs>);
 impl Filesystem for SharedBenchFs {
     async fn init(&self, _: Request) -> Result<ReplyInit> {
         let mut init = ReplyInit::new(NonZeroU32::new(1024 * 1024).expect("1 MiB is non-zero"));
-        init.max_background = Some(64);
-        init.congestion_threshold = Some(48);
+        init.max_background = NonZeroU16::new(64);
+        init.congestion_threshold = NonZeroU16::new(48);
         Ok(init)
     }
 
