@@ -7,7 +7,7 @@ use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::IoSlice;
 use std::io::Result as IoResult;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
@@ -1725,15 +1725,16 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         };
         self.fs_initialized = true;
 
+        let (max_background, congestion_threshold) =
+            resolve_background_limits(reply.max_background, reply.congestion_threshold);
+
         let init_out = fuse_init_out {
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION,
             max_readahead: init_in.max_readahead,
             flags: reply_flags,
-            max_background: reply.max_background.unwrap_or(DEFAULT_MAX_BACKGROUND),
-            congestion_threshold: reply
-                .congestion_threshold
-                .unwrap_or(DEFAULT_CONGESTION_THRESHOLD),
+            max_background,
+            congestion_threshold,
             max_write: reply.max_write.get(),
             time_gran: DEFAULT_TIME_GRAN,
             max_pages: DEFAULT_MAX_PAGES,
@@ -4521,6 +4522,31 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             resp_sender.send2(&out_header, write_out.as_bytes()).await;
         });
     }
+}
+
+/// Resolve `(max_background, congestion_threshold)` for `fuse_init_out`.
+///
+/// An unspecified `congestion_threshold` defaults to 75% of the effective `max_background`
+/// (minimum `1`). An explicit threshold above `max_background` is clamped to `max_background`,
+/// matching `libfuse` `fuse-3.17.1` (`lib/fuse_lowlevel.c`).
+fn resolve_background_limits(
+    max_background: Option<NonZeroU16>,
+    congestion_threshold: Option<NonZeroU16>,
+) -> (u16, u16) {
+    let max_background = max_background.map_or(DEFAULT_MAX_BACKGROUND, NonZeroU16::get);
+    let congestion_threshold = match congestion_threshold {
+        None => default_congestion_threshold(max_background),
+        Some(threshold) if threshold.get() > max_background => {
+            warn!(
+                requested = threshold.get(),
+                max_background, "clamping congestion_threshold to max_background"
+            );
+            max_background
+        }
+        Some(threshold) => threshold.get(),
+    };
+
+    (max_background, congestion_threshold)
 }
 
 /// Whether a GETXATTR or LISTXATTR reply matches what the kernel asked for.

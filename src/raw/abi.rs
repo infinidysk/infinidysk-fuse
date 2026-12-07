@@ -36,9 +36,21 @@ pub const FUSE_KERNEL_VERSION: u32 = 7;
 
 pub const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
 
+/// Default maximum number of pending background requests.
+///
+/// Matches Linux `v6.14` (`include/uapi/linux/fuse.h` ABI 7.13+, `fs/fuse/inode.c`
+/// `FUSE_DEFAULT_MAX_BACKGROUND = 12`, applied in `process_init_limits`).
 pub const DEFAULT_MAX_BACKGROUND: u16 = 12;
 
-pub const DEFAULT_CONGESTION_THRESHOLD: u16 = DEFAULT_MAX_BACKGROUND * 3 / 4;
+/// Default congestion threshold for a given `max_background` limit.
+///
+/// Matches Linux `v6.14` (`fs/fuse/inode.c`, `FUSE_DEFAULT_CONGESTION_THRESHOLD =
+/// FUSE_DEFAULT_MAX_BACKGROUND * 3 / 4`), computed in `u32` to avoid `u16` overflow and
+/// floored at `1` so Linux applies the threshold instead of keeping its built-in default (`9`).
+pub(crate) const fn default_congestion_threshold(max_background: u16) -> u16 {
+    let threshold = (max_background as u32 * 3) / 4;
+    if threshold == 0 { 1 } else { threshold as u16 }
+}
 
 pub const DEFAULT_TIME_GRAN: u32 = 1;
 
