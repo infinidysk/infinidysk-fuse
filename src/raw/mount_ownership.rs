@@ -364,6 +364,36 @@ fn select_linux_pre_mount_with(
     }
 }
 
+/// Queries a newly mounted Linux FUSE path using `preferred` strategy, falling back to
+/// [`LinuxStatStrategy::FdinfoMountinfo`] when `statx` fails with `EACCES` (for example a root
+/// daemon mounting with explicit `uid`/`gid` and `allow_other` disabled, where Linux v6.12
+/// `fuse_getattr` rejects the daemon's credentials before checking `AT_STATX_DONT_SYNC`).
+///
+/// Returns the sampled stat together with the strategy that succeeded so teardown retains it.
+#[cfg(any(target_os = "linux", test))]
+fn stat_linux_capture_with(
+    preferred: LinuxStatStrategy,
+    statx: impl FnOnce() -> io::Result<LinuxPathStat>,
+    fdinfo_mountinfo: impl FnOnce() -> io::Result<LinuxPathStat>,
+) -> io::Result<(LinuxPathStat, LinuxStatStrategy)> {
+    match preferred {
+        LinuxStatStrategy::Statx => match statx() {
+            Ok(ps) => Ok((ps, LinuxStatStrategy::Statx)),
+            Err(err) if err.raw_os_error() == Some(libc::EACCES) => fdinfo_mountinfo()
+                .map(|ps| (ps, LinuxStatStrategy::FdinfoMountinfo))
+                .map_err(|fallback_err| {
+                    io::Error::other(format!(
+                        "statx failed with EACCES ({err}) and /proc/self/fdinfo + /proc/self/mountinfo fallback failed: {fallback_err}"
+                    ))
+                }),
+            Err(err) => Err(err),
+        },
+        LinuxStatStrategy::FdinfoMountinfo => {
+            fdinfo_mountinfo().map(|ps| (ps, LinuxStatStrategy::FdinfoMountinfo))
+        }
+    }
+}
+
 /// Validates a Linux post-mount `stat_path` sample against the mount's `/dev/fuse` connection.
 ///
 /// Order matters: `stat_path` runs BEFORE `poll_err`. If our mount was externally unmounted and
@@ -717,14 +747,19 @@ fn probe_macos_with(
 
 /// Outcome of inspecting `getfsstat` after `mount_macfuse` exited with an error.
 ///
-/// Ownership and error reporting stay separate: zero new FSIDs proves nothing was attached (so
-/// teardown must not call `unmount(2)`), while preserving the original `io::Error` (including its
-/// raw OS error and `ErrorKind`) for the caller.
+/// Ownership and error reporting stay separate on every branch: neither branch authorizes
+/// `unmount(2)`, and both preserve the original `io::Error` (including its raw OS error and
+/// `ErrorKind`) for the caller.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 enum MacOsHelperFailureCheck {
-    NotMounted { helper_err: io::Error },
-    Unknown(String),
+    NotMounted {
+        helper_err: io::Error,
+    },
+    Unknown {
+        reason: String,
+        helper_err: io::Error,
+    },
 }
 
 /// When `mount_macfuse` exits with an error, confirms whether zero new mounts appeared at the path
@@ -739,12 +774,18 @@ fn classify_macos_helper_failure(
         Ok(after) if !after.iter().any(|id| !before.contains(id)) => {
             MacOsHelperFailureCheck::NotMounted { helper_err }
         }
-        Ok(_) => MacOsHelperFailureCheck::Unknown(format!(
-            "mount_macfuse failed ({helper_err}), but a new FUSE mount appeared at the path"
-        )),
-        Err(err) => MacOsHelperFailureCheck::Unknown(format!(
-            "mount_macfuse failed ({helper_err}) and getfsstat could not verify the path: {err}"
-        )),
+        Ok(_) => MacOsHelperFailureCheck::Unknown {
+            reason: format!(
+                "mount_macfuse failed ({helper_err}), but a new FUSE mount appeared at the path"
+            ),
+            helper_err,
+        },
+        Err(err) => MacOsHelperFailureCheck::Unknown {
+            reason: format!(
+                "mount_macfuse failed ({helper_err}) and getfsstat could not verify the path: {err}"
+            ),
+            helper_err,
+        },
     }
 }
 
@@ -771,6 +812,7 @@ mod linux {
         LinuxIdentity, LinuxPathStat, LinuxPreMount, LinuxStatStrategy, MountProbe, UnmountOutcome,
         capture_linux_with, parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id,
         parse_mountinfo_dev_for_mnt_id, probe_linux_with, select_linux_pre_mount_with,
+        stat_linux_capture_with,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -852,9 +894,15 @@ mod linux {
             fuse_fd: BorrowedFd<'_>,
             unprivileged: bool,
         ) -> Self {
+            let mut strategy = pre_mount.strategy;
             let identity = match capture_linux_with(
                 pre_mount.dev,
-                || stat_mount_path(&canonical_path, pre_mount.strategy),
+                || {
+                    let (ps, used) =
+                        stat_mount_path_for_capture(&canonical_path, pre_mount.strategy)?;
+                    strategy = used;
+                    Ok(ps)
+                },
                 || read_fdinfo_fuse_connection(fuse_fd),
                 || poll_has_err(fuse_fd),
             ) {
@@ -875,7 +923,7 @@ mod linux {
                 path: canonical_path,
                 #[cfg(feature = "unprivileged")]
                 unprivileged,
-                strategy: pre_mount.strategy,
+                strategy,
                 identity,
             }
         }
@@ -1066,6 +1114,24 @@ mod linux {
             unique_mount_id: None,
             legacy_mount_id: Some(mnt_id),
         })
+    }
+
+    /// Opens `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, queries `(dev, mount_id)` using
+    /// `preferred` (falling back to `FdinfoMountinfo` if `statx` hits `EACCES` on a direct mount
+    /// with explicit owner IDs and `allow_other` disabled), and closes the fd before returning.
+    fn stat_mount_path_for_capture(
+        path: &Path,
+        preferred: LinuxStatStrategy,
+    ) -> io::Result<(LinuxPathStat, LinuxStatStrategy)> {
+        let opath_fd = open_opath_nofollow(path)?;
+        let raw_fd = opath_fd.as_raw_fd();
+        let res = stat_linux_capture_with(
+            preferred,
+            || stat_opath_via_statx(raw_fd),
+            || stat_opath_via_fdinfo_mountinfo(raw_fd),
+        );
+        drop(opath_fd);
+        res
     }
 
     /// Opens `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, queries `(dev, mount_id)` using
@@ -1456,8 +1522,22 @@ mod macos {
     #[derive(Debug)]
     pub(crate) enum MacOsCapturedIdentity {
         Established([i32; 2]),
-        ConfirmedNotMounted { helper_err: io::Error },
-        Unknown(String),
+        ConfirmedNotMounted {
+            helper_err: io::Error,
+        },
+        Unknown {
+            reason: String,
+            helper_err: Option<io::Error>,
+        },
+    }
+
+    impl MacOsCapturedIdentity {
+        fn unknown(reason: impl Into<String>) -> Self {
+            Self::Unknown {
+                reason: reason.into(),
+                helper_err: None,
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -1470,7 +1550,10 @@ mod macos {
             helper_err: Option<io::Error>,
             fallback_msg: String,
         },
-        Unknown(String),
+        Unknown {
+            reason: String,
+            helper_err: Option<io::Error>,
+        },
     }
 
     impl MacOsIdentity {
@@ -1484,7 +1567,9 @@ mod macos {
                         fallback_msg,
                     }
                 }
-                MacOsCapturedIdentity::Unknown(reason) => Self::Unknown(reason),
+                MacOsCapturedIdentity::Unknown { reason, helper_err } => {
+                    Self::Unknown { reason, helper_err }
+                }
             }
         }
     }
@@ -1494,6 +1579,7 @@ mod macos {
         StillOurs([i32; 2]),
         Probe(MountProbe),
         HelperFailedNotMounted(io::Error),
+        UnknownWithHelperError(io::Error),
     }
 
     /// Captures macOS mount identity immediately when `mount_macfuse` exits, before teardown.
@@ -1515,11 +1601,14 @@ mod macos {
                     "pre-mount getfsstat failed; teardown will refuse to unmount"
                 );
                 return match helper_result {
-                    Err(helper_err) => MacOsCapturedIdentity::Unknown(format!(
-                        "mount_macfuse failed ({helper_err}) and pre-mount getfsstat failed: {err}"
-                    )),
+                    Err(helper_err) => MacOsCapturedIdentity::Unknown {
+                        reason: format!(
+                            "mount_macfuse failed ({helper_err}) and pre-mount getfsstat failed: {err}"
+                        ),
+                        helper_err: Some(helper_err),
+                    },
                     Ok(()) => {
-                        MacOsCapturedIdentity::Unknown(format!("pre-mount getfsstat failed: {err}"))
+                        MacOsCapturedIdentity::unknown(format!("pre-mount getfsstat failed: {err}"))
                     }
                 };
             }
@@ -1534,7 +1623,12 @@ mod macos {
                 MacOsHelperFailureCheck::NotMounted { helper_err } => {
                     MacOsCapturedIdentity::ConfirmedNotMounted { helper_err }
                 }
-                MacOsHelperFailureCheck::Unknown(reason) => MacOsCapturedIdentity::Unknown(reason),
+                MacOsHelperFailureCheck::Unknown { reason, helper_err } => {
+                    MacOsCapturedIdentity::Unknown {
+                        reason,
+                        helper_err: Some(helper_err),
+                    }
+                }
             };
         }
 
@@ -1546,7 +1640,7 @@ mod macos {
                     %err,
                     "post-mount getfsstat failed; teardown will refuse to unmount"
                 );
-                return MacOsCapturedIdentity::Unknown(format!("getfsstat failed: {err}"));
+                return MacOsCapturedIdentity::unknown(format!("getfsstat failed: {err}"));
             }
         };
 
@@ -1554,24 +1648,24 @@ mod macos {
         // `snapshot_fsids` ran, the descriptor reports dead (or is already closed), preventing us
         // from adopting a replacement mount B's FSID.
         let Some(conn) = connection.upgrade() else {
-            return MacOsCapturedIdentity::Unknown(
-                "macFUSE connection closed before mount identity capture finished".into(),
+            return MacOsCapturedIdentity::unknown(
+                "macFUSE connection closed before mount identity capture finished",
             );
         };
         let Some(fd) = conn.as_fd_opt() else {
-            return MacOsCapturedIdentity::Unknown(
-                "macFUSE connection has no OS device descriptor".into(),
+            return MacOsCapturedIdentity::unknown(
+                "macFUSE connection has no OS device descriptor",
             );
         };
         match is_macos_device_dead(fd) {
             Ok(false) => {}
             Ok(true) => {
-                return MacOsCapturedIdentity::Unknown(
-                    "macFUSE connection reported dead during mount capture".into(),
+                return MacOsCapturedIdentity::unknown(
+                    "macFUSE connection reported dead during mount capture",
                 );
             }
             Err(err) => {
-                return MacOsCapturedIdentity::Unknown(format!(
+                return MacOsCapturedIdentity::unknown(format!(
                     "cannot check macFUSE device state during mount capture: {err}"
                 ));
             }
@@ -1584,7 +1678,7 @@ mod macos {
                     path = %canonical_path.display(),
                     "cannot uniquely identify macFUSE mount fsid; teardown will refuse to unmount"
                 );
-                MacOsCapturedIdentity::Unknown("cannot uniquely identify macFUSE mount fsid".into())
+                MacOsCapturedIdentity::unknown("cannot uniquely identify macFUSE mount fsid")
             }
         }
     }
@@ -1746,7 +1840,16 @@ mod macos {
                         .unwrap_or_else(|| io::Error::other(fallback_msg.clone()));
                     return MacOsResolution::HelperFailedNotMounted(err);
                 }
-                MacOsIdentity::Unknown(reason) => {
+                MacOsIdentity::Unknown { reason, helper_err } => {
+                    if let Some(err) = helper_err.take() {
+                        warn!(
+                            path = %self.path.display(),
+                            %reason,
+                            %err,
+                            "macFUSE mount ownership unknown after helper failure; refusing to unmount"
+                        );
+                        return MacOsResolution::UnknownWithHelperError(err);
+                    }
                     return MacOsResolution::Probe(MountProbe::unknown(reason.clone()));
                 }
                 MacOsIdentity::Pending => {
@@ -1791,6 +1894,12 @@ mod macos {
             let fsid = match self.resolve_identity(fuse_fd) {
                 MacOsResolution::HelperFailedNotMounted(helper_err) => {
                     return UnmountOutcome::Refused(helper_err);
+                }
+                MacOsResolution::UnknownWithHelperError(helper_err) => {
+                    return UnmountOutcome::UnknownOwnership {
+                        err: helper_err,
+                        unverifiable_dead_conn: false,
+                    };
                 }
                 MacOsResolution::Probe(MountProbe::ConfirmedExternalUnmount) => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
@@ -1937,7 +2046,8 @@ mod tests {
         capture_linux_with, classify_fusermount3_failure, classify_macos_helper_failure,
         diff_unique_fsid, is_freebsd_fuse_fstype, parse_fdinfo_fuse_connection,
         parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with, probe_macos_with,
-        select_freebsd_fsid, select_linux_pre_mount_with, try_unmount_freebsd_with,
+        select_freebsd_fsid, select_linux_pre_mount_with, stat_linux_capture_with,
+        try_unmount_freebsd_with,
     };
 
     #[test]
@@ -2371,6 +2481,68 @@ mod tests {
     }
 
     #[test]
+    fn linux_capture_falls_back_to_fdinfo_when_statx_returns_eacces() {
+        // When statx succeeds on the FUSE mount, retain Statx and its unique mount ID.
+        let (ps, strategy) = stat_linux_capture_with(
+            LinuxStatStrategy::Statx,
+            || {
+                Ok(LinuxPathStat {
+                    dev: (0, 42),
+                    unique_mount_id: Some(1001),
+                    legacy_mount_id: None,
+                })
+            },
+            || unreachable!("fdinfo fallback must not run when statx succeeds"),
+        )
+        .unwrap();
+        assert_eq!(strategy, LinuxStatStrategy::Statx);
+        assert_eq!(ps.unique_mount_id, Some(1001));
+
+        // Direct mount with explicit uid/gid and allow_other=false: statx returns EACCES from
+        // fuse_getattr; fall back to fdinfo/mountinfo and retain FdinfoMountinfo for teardown.
+        let (ps, strategy) = stat_linux_capture_with(
+            LinuxStatStrategy::Statx,
+            || Err(io::Error::from_raw_os_error(libc::EACCES)),
+            || {
+                Ok(LinuxPathStat {
+                    dev: (0, 42),
+                    unique_mount_id: None,
+                    legacy_mount_id: Some(77),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(strategy, LinuxStatStrategy::FdinfoMountinfo);
+        assert_eq!(ps.dev, (0, 42));
+        assert_eq!(ps.legacy_mount_id, Some(77));
+
+        // Non-EACCES statx errors do not silently downgrade the strategy.
+        let err = stat_linux_capture_with(
+            LinuxStatStrategy::Statx,
+            || Err(io::Error::from_raw_os_error(libc::EIO)),
+            || unreachable!("non-EACCES error should not invoke fallback"),
+        )
+        .expect_err("EIO must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+        // When pre-mount already selected FdinfoMountinfo (Linux < 5.8), never call statx.
+        let (ps, strategy) = stat_linux_capture_with(
+            LinuxStatStrategy::FdinfoMountinfo,
+            || unreachable!("statx must not run when FdinfoMountinfo was pre-selected"),
+            || {
+                Ok(LinuxPathStat {
+                    dev: (0, 42),
+                    unique_mount_id: None,
+                    legacy_mount_id: Some(77),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(strategy, LinuxStatStrategy::FdinfoMountinfo);
+        assert_eq!(ps.legacy_mount_id, Some(77));
+    }
+
+    #[test]
     fn fdinfo_and_mountinfo_parsers_extract_ids_and_dev_with_non_utf8_paths() {
         let sample = b"pos:\t0\nflags:\t02004002\nmnt_id:\t23\nfuse_connection:\t42\n";
         assert_eq!(parse_fdinfo_fuse_connection(sample), Some(42));
@@ -2706,27 +2878,29 @@ mod tests {
             other => panic!("expected NotMounted preserving raw errno, got {other:?}"),
         }
 
-        let new_mount = classify_macos_helper_failure(
+        match classify_macos_helper_failure(
             &[[1, 2]],
             Ok(vec![[1, 2], [3, 4]]),
-            io::Error::other("mount_macfuse exited with status 1"),
-        );
-        assert!(matches!(
-            new_mount,
-            MacOsHelperFailureCheck::Unknown(ref reason)
-                if reason.contains("mount_macfuse exited with status 1")
-        ));
+            io::Error::from_raw_os_error(libc::ECHILD),
+        ) {
+            MacOsHelperFailureCheck::Unknown { reason, helper_err } => {
+                assert_eq!(helper_err.raw_os_error(), Some(libc::ECHILD));
+                assert!(reason.contains("a new FUSE mount appeared"));
+            }
+            other => panic!("expected Unknown preserving raw errno, got {other:?}"),
+        }
 
-        let stat_err = classify_macos_helper_failure(
+        match classify_macos_helper_failure(
             &[[1, 2]],
             Err(io::Error::from_raw_os_error(libc::EIO)),
-            io::Error::other("mount_macfuse exited with status 1"),
-        );
-        assert!(matches!(
-            stat_err,
-            MacOsHelperFailureCheck::Unknown(ref reason)
-                if reason.contains("mount_macfuse exited with status 1")
-        ));
+            io::Error::from_raw_os_error(libc::ECHILD),
+        ) {
+            MacOsHelperFailureCheck::Unknown { reason, helper_err } => {
+                assert_eq!(helper_err.raw_os_error(), Some(libc::ECHILD));
+                assert!(reason.contains("getfsstat could not verify"));
+            }
+            other => panic!("expected Unknown preserving raw errno, got {other:?}"),
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2762,6 +2936,25 @@ mod tests {
                 assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
             }
             other => panic!("expected Refused(ECHILD), got {other:?}"),
+        }
+
+        // Unknown-ownership outcome after helper wait error also preserves raw errno without
+        // authorizing unmount(2).
+        let unknown_slot = Arc::new(Slot::default());
+        unknown_slot.put(MacOsCapturedIdentity::Unknown {
+            reason: "mount_macfuse failed, but a new FUSE mount appeared at the path".into(),
+            helper_err: Some(io::Error::from_raw_os_error(libc::ECHILD)),
+        });
+        let unknown_mount =
+            MacOsMount::new(PathBuf::from("/tmp/nonexistent-fuse-test"), unknown_slot);
+        match unknown_mount.try_unmount(None) {
+            UnmountOutcome::UnknownOwnership {
+                err,
+                unverifiable_dead_conn: false,
+            } => {
+                assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
+            }
+            other => panic!("expected UnknownOwnership(ECHILD), got {other:?}"),
         }
 
         // Unfilled capture waits until the bounded deadline and fails closed as Unknown.

@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 use futures_util::future::{self, Either};
+#[cfg(target_os = "macos")]
+use tracing::warn;
 
 #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
 pub use async_io::FuseConnection;
@@ -206,6 +208,22 @@ async fn combine_macos_handoff_error_with(
 ) -> io::Error {
     match wait_slot_timeout(helper_done, wait).await {
         Some(Err(helper_err)) => {
+            if recv_err.raw_os_error().is_some() {
+                warn!(
+                    %recv_err,
+                    %helper_err,
+                    "mount_macfuse failed during descriptor handoff"
+                );
+                return recv_err;
+            }
+            if helper_err.raw_os_error().is_some() {
+                warn!(
+                    %recv_err,
+                    %helper_err,
+                    "mount_macfuse wait failed after descriptor handoff error"
+                );
+                return helper_err;
+            }
             let kind = if helper_err.kind() != io::ErrorKind::Other {
                 helper_err.kind()
             } else {
@@ -368,6 +386,26 @@ mod macos_tests {
                 .contains("mount helper sent no fuse fd")
         );
         assert!(combined.to_string().contains("wait failed"));
+
+        // Raw OS receive error is preserved even when the helper also exits nonzero.
+        let recv_os_slot = Slot::default();
+        recv_os_slot.put(Err(io::Error::other("mount_macfuse exited with status 1")));
+        let preserved_recv = crate::raw::session::block_on(combine_macos_handoff_error_with(
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+            &recv_os_slot,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(preserved_recv.raw_os_error(), Some(libc::ECONNRESET));
+
+        // Raw OS helper wait error is preserved when recv_fd returned a generic error.
+        let helper_os_slot = Slot::default();
+        helper_os_slot.put(Err(io::Error::from_raw_os_error(libc::ECHILD)));
+        let preserved_helper = crate::raw::session::block_on(combine_macos_handoff_error_with(
+            io::Error::other("mount helper sent no fuse fd"),
+            &helper_os_slot,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(preserved_helper.raw_os_error(), Some(libc::ECHILD));
 
         // Helper Ok(()) keeps the original handoff error unchanged.
         let ok_slot = Slot::default();
