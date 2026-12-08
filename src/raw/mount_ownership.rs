@@ -126,12 +126,12 @@ impl OsMount {
     #[cfg(target_os = "linux")]
     pub(crate) fn capture_linux(
         canonical_path: PathBuf,
-        pre_mount_dev: Option<(u32, u32)>,
+        pre_mount: LinuxPreMount,
         fuse_fd: BorrowedFd<'_>,
         unprivileged: bool,
     ) -> Self {
         Self {
-            inner: linux::LinuxMount::capture(canonical_path, pre_mount_dev, fuse_fd, unprivileged),
+            inner: linux::LinuxMount::capture(canonical_path, pre_mount, fuse_fd, unprivileged),
         }
     }
 
@@ -172,7 +172,14 @@ impl OsMount {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn snapshot_linux_pre_mount(canonical_path: &Path) -> io::Result<(u32, u32)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinuxPreMount {
+    dev: (u32, u32),
+    strategy: LinuxStatStrategy,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn snapshot_linux_pre_mount(canonical_path: &Path) -> io::Result<LinuxPreMount> {
     linux::snapshot_pre_mount(canonical_path)
 }
 
@@ -315,20 +322,52 @@ fn probe_linux_with(
     }
 }
 
-/// Validates a pre-mount Linux `stat_path` sample before calling `mount(2)` or `fusermount3`.
-///
-/// Refuses to mount if the kernel provides neither `STATX_MNT_ID_UNIQUE`, `STATX_MNT_ID`, nor
-/// `/proc/self/fdinfo/<fd>` `mnt_id:`, so setup never returns a handle that teardown cannot safely
-/// detach.
+/// How Linux queries a mount point's `(dev, mount_id)` without sending FUSE requests.
 #[cfg(any(target_os = "linux", test))]
-fn validate_linux_pre_mount_stat(ps: LinuxPathStat) -> io::Result<(u32, u32)> {
-    if ps.unique_mount_id.is_none() && ps.legacy_mount_id.is_none() {
-        return Err(io::Error::new(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxStatStrategy {
+    /// Linux >= 5.8: `statx(AT_EMPTY_PATH | AT_STATX_DONT_SYNC)` returns a mount ID and FUSE
+    /// honors `AT_STATX_DONT_SYNC` without sending `FUSE_GETATTR`.
+    Statx,
+    /// Linux 3.15–5.7 (or when `statx` is unavailable/blocked): read `mnt_id:` from
+    /// `/proc/self/fdinfo/<opath_fd>` and `major:minor` from `/proc/self/mountinfo` without ever
+    /// calling `statx` on the FUSE mountpoint.
+    FdinfoMountinfo,
+}
+
+/// Selects the Linux mount-stat strategy from the unmounted target directory before calling
+/// `mount(2)` or `fusermount3`.
+///
+/// Running `statx` here on the local directory never touches FUSE. If `statx` returns a mount ID
+/// (Linux >= 5.8, where FUSE also honors `AT_STATX_DONT_SYNC`), use [`LinuxStatStrategy::Statx`].
+/// If `statx` fails (e.g., Linux 4.9 / glibc 2.28 rejecting `AT_STATX_DONT_SYNC`) or returns no
+/// mount ID (Linux 4.11–5.7, where early FUSE kernels ignore `AT_STATX_DONT_SYNC`), fall back to
+/// [`LinuxStatStrategy::FdinfoMountinfo`] so post-mount capture and teardown never call `statx` on
+/// the FUSE mountpoint. If neither provides a mount ID, refuse setup with `ErrorKind::Unsupported`.
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_pre_mount_with(
+    statx: impl FnOnce() -> io::Result<LinuxPathStat>,
+    fdinfo_mountinfo: impl FnOnce() -> io::Result<LinuxPathStat>,
+) -> io::Result<(LinuxPathStat, LinuxStatStrategy)> {
+    if let Ok(ps) = statx()
+        && (ps.unique_mount_id.is_some() || ps.legacy_mount_id.is_some())
+    {
+        return Ok((ps, LinuxStatStrategy::Statx));
+    }
+
+    match fdinfo_mountinfo() {
+        Ok(ps) if ps.legacy_mount_id.is_some() => Ok((ps, LinuxStatStrategy::FdinfoMountinfo)),
+        Ok(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "kernel provides neither STATX_MNT_ID_UNIQUE, STATX_MNT_ID, nor /proc/self/fdinfo mnt_id; cannot verify mount ownership",
-        ));
+        )),
+        Err(err) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "kernel provides no statx mount ID and /proc/self/fdinfo + /proc/self/mountinfo fallback failed: {err}"
+            ),
+        )),
     }
-    Ok(ps.dev)
 }
 
 /// Validates a Linux post-mount `stat_path` sample against the mount's `/dev/fuse` connection.
@@ -393,6 +432,22 @@ fn parse_fdinfo_mnt_id(content: &str) -> Option<u64> {
     content.lines().find_map(|line| {
         let rest = line.strip_prefix("mnt_id:")?;
         rest.trim().parse::<u64>().ok()
+    })
+}
+
+/// Finds the `major:minor` device pair for `mnt_id` in `/proc/self/mountinfo`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo_dev_for_mnt_id(content: &str, mnt_id: u64) -> Option<(u32, u32)> {
+    content.lines().find_map(|line| {
+        let mut fields = line.split(' ');
+        let id = fields.next()?.parse::<u64>().ok()?;
+        if id != mnt_id {
+            return None;
+        }
+        let _parent_id = fields.next()?;
+        let dev = fields.next()?;
+        let (major, minor) = dev.split_once(':')?;
+        Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
     })
 }
 
@@ -567,9 +622,9 @@ mod linux {
     #[cfg(feature = "unprivileged")]
     use super::classify_fusermount3_failure;
     use super::{
-        LinuxIdentity, LinuxPathStat, MountProbe, UnmountOutcome, capture_linux_with,
-        parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, probe_linux_with,
-        validate_linux_pre_mount_stat,
+        LinuxIdentity, LinuxPathStat, LinuxPreMount, LinuxStatStrategy, MountProbe, UnmountOutcome,
+        capture_linux_with, parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id,
+        parse_mountinfo_dev_for_mnt_id, probe_linux_with, select_linux_pre_mount_with,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -635,6 +690,7 @@ mod linux {
         path: PathBuf,
         #[cfg(feature = "unprivileged")]
         unprivileged: bool,
+        strategy: LinuxStatStrategy,
         identity: Option<LinuxIdentity>,
     }
 
@@ -645,13 +701,13 @@ mod linux {
 
         pub(super) fn capture(
             canonical_path: PathBuf,
-            pre_mount_dev: Option<(u32, u32)>,
+            pre_mount: LinuxPreMount,
             fuse_fd: BorrowedFd<'_>,
             unprivileged: bool,
         ) -> Self {
             let identity = match capture_linux_with(
-                pre_mount_dev,
-                || stat_mount_path(&canonical_path),
+                Some(pre_mount.dev),
+                || stat_mount_path(&canonical_path, pre_mount.strategy),
                 || read_fdinfo_fuse_connection(fuse_fd),
                 || poll_has_err(fuse_fd),
             ) {
@@ -672,6 +728,7 @@ mod linux {
                 path: canonical_path,
                 #[cfg(feature = "unprivileged")]
                 unprivileged,
+                strategy: pre_mount.strategy,
                 identity,
             }
         }
@@ -679,7 +736,7 @@ mod linux {
         fn probe(&self, fuse_fd: Option<BorrowedFd<'_>>) -> MountProbe {
             probe_linux_with(
                 self.identity,
-                || stat_mount_path(&self.path),
+                || stat_mount_path(&self.path, self.strategy),
                 || match fuse_fd {
                     Some(fd) => poll_has_err(fd),
                     None => Ok(true),
@@ -770,9 +827,18 @@ mod linux {
         }
     }
 
-    pub(super) fn snapshot_pre_mount(canonical_path: &Path) -> io::Result<(u32, u32)> {
-        let ps = stat_mount_path(canonical_path)?;
-        validate_linux_pre_mount_stat(ps)
+    pub(super) fn snapshot_pre_mount(canonical_path: &Path) -> io::Result<LinuxPreMount> {
+        let opath_fd = open_opath_nofollow(canonical_path)?;
+        let raw_fd = opath_fd.as_raw_fd();
+        let (ps, strategy) = select_linux_pre_mount_with(
+            || stat_opath_via_statx(raw_fd),
+            || stat_opath_via_fdinfo_mountinfo(raw_fd),
+        )?;
+        drop(opath_fd);
+        Ok(LinuxPreMount {
+            dev: ps.dev,
+            strategy,
+        })
     }
 
     fn read_fdinfo_fuse_connection(fd: BorrowedFd<'_>) -> Option<u32> {
@@ -781,17 +847,7 @@ mod linux {
         parse_fdinfo_fuse_connection(&content)
     }
 
-    fn read_fdinfo_mnt_id(raw_fd: libc::c_int) -> Option<u64> {
-        let path = format!("/proc/self/fdinfo/{raw_fd}");
-        let content = std::fs::read_to_string(path).ok()?;
-        parse_fdinfo_mnt_id(&content)
-    }
-
-    /// Opens `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, runs `statx` with
-    /// `AT_EMPTY_PATH | AT_STATX_DONT_SYNC` (which sends no FUSE request), falls back to
-    /// `/proc/self/fdinfo/<fd>` `mnt_id:` on Linux < 5.8, and closes the fd before returning so
-    /// the mount is never pinned.
-    fn stat_mount_path(path: &Path) -> io::Result<LinuxPathStat> {
+    fn open_opath_nofollow(path: &Path) -> io::Result<OwnedFd> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -800,7 +856,7 @@ mod linux {
         })?;
 
         // SAFETY: `c_path` is NUL-terminated. `O_PATH` opens a path reference without
-        // requesting FUSE_OPEN.
+        // requesting FUSE_OPEN or FUSE_GETATTR.
         let raw_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -811,31 +867,60 @@ mod linux {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `raw_fd` was just returned by `open` and is owned exclusively here.
-        let opath_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+    }
 
+    fn stat_opath_via_statx(raw_fd: libc::c_int) -> io::Result<LinuxPathStat> {
         let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
-        let stx = do_statx(
-            opath_fd.as_raw_fd(),
-            flags,
-            STATX_MNT_ID_UNIQUE | STATX_MNT_ID,
-        )?;
+        let stx = do_statx(raw_fd, flags, STATX_MNT_ID_UNIQUE | STATX_MNT_ID)?;
 
         let (unique_mount_id, legacy_mount_id) = if (stx.stx_mask & STATX_MNT_ID_UNIQUE) != 0 {
             (Some(stx.stx_mnt_id), None)
         } else if (stx.stx_mask & STATX_MNT_ID) != 0 {
             (None, Some(stx.stx_mnt_id))
         } else {
-            // Linux 3.15–5.7 lacks STATX_MNT_ID; read `mnt_id:` from `/proc/self/fdinfo/<fd>`
-            // while `opath_fd` is still open (reads kernel `struct file`, sends no FUSE request).
-            (None, read_fdinfo_mnt_id(opath_fd.as_raw_fd()))
+            (None, None)
         };
-        drop(opath_fd);
 
         Ok(LinuxPathStat {
             dev: (stx.stx_dev_major, stx.stx_dev_minor),
             unique_mount_id,
             legacy_mount_id,
         })
+    }
+
+    /// Reads `mnt_id` from `/proc/self/fdinfo/<raw_fd>` and looks up its `major:minor` in
+    /// `/proc/self/mountinfo`. Both read kernel VFS/mount tables directly without invoking
+    /// `FUSE_GETATTR`, so this never deadlocks before `FUSE_INIT` on Linux 3.15–5.7.
+    fn stat_opath_via_fdinfo_mountinfo(raw_fd: libc::c_int) -> io::Result<LinuxPathStat> {
+        let fdinfo_path = format!("/proc/self/fdinfo/{raw_fd}");
+        let fdinfo = std::fs::read_to_string(&fdinfo_path)?;
+        let mnt_id = parse_fdinfo_mnt_id(&fdinfo)
+            .ok_or_else(|| io::Error::other(format!("no mnt_id field in {fdinfo_path}")))?;
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let dev = parse_mountinfo_dev_for_mnt_id(&mountinfo, mnt_id).ok_or_else(|| {
+            io::Error::other(format!("mnt_id {mnt_id} not found in /proc/self/mountinfo"))
+        })?;
+        Ok(LinuxPathStat {
+            dev,
+            unique_mount_id: None,
+            legacy_mount_id: Some(mnt_id),
+        })
+    }
+
+    /// Opens `path` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, queries `(dev, mount_id)` using
+    /// `strategy` (sending no FUSE request on any supported kernel), and closes the fd before
+    /// returning so the mount is never pinned.
+    fn stat_mount_path(path: &Path, strategy: LinuxStatStrategy) -> io::Result<LinuxPathStat> {
+        let opath_fd = open_opath_nofollow(path)?;
+        let res = match strategy {
+            LinuxStatStrategy::Statx => stat_opath_via_statx(opath_fd.as_raw_fd()),
+            LinuxStatStrategy::FdinfoMountinfo => {
+                stat_opath_via_fdinfo_mountinfo(opath_fd.as_raw_fd())
+            }
+        };
+        drop(opath_fd);
+        res
     }
 
     fn do_statx(
@@ -1469,11 +1554,12 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::{
-        FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, MacOsHelperFailureCheck, MountProbe,
-        UnmountOutcome, capture_linux_with, classify_fusermount3_failure,
-        classify_macos_helper_failure, diff_unique_fsid, parse_fdinfo_fuse_connection,
-        parse_fdinfo_mnt_id, probe_linux_with, select_freebsd_fsid, try_unmount_freebsd_with,
-        validate_linux_pre_mount_stat,
+        FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, LinuxStatStrategy,
+        MacOsHelperFailureCheck, MountProbe, UnmountOutcome, capture_linux_with,
+        classify_fusermount3_failure, classify_macos_helper_failure, diff_unique_fsid,
+        parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id,
+        probe_linux_with, select_freebsd_fsid, select_linux_pre_mount_with,
+        try_unmount_freebsd_with,
     };
 
     #[test]
@@ -1828,41 +1914,98 @@ mod tests {
     }
 
     #[test]
-    fn linux_pre_mount_check_requires_some_mount_id() {
-        assert_eq!(
-            validate_linux_pre_mount_stat(LinuxPathStat {
-                dev: (8, 1),
-                unique_mount_id: Some(1001),
-                legacy_mount_id: None,
-            })
-            .unwrap(),
-            (8, 1)
-        );
-        assert_eq!(
-            validate_linux_pre_mount_stat(LinuxPathStat {
-                dev: (8, 1),
-                unique_mount_id: None,
-                legacy_mount_id: Some(23),
-            })
-            .unwrap(),
-            (8, 1)
-        );
-        let err = validate_linux_pre_mount_stat(LinuxPathStat {
-            dev: (8, 1),
-            unique_mount_id: None,
-            legacy_mount_id: None,
-        })
-        .expect_err("must refuse mount when kernel provides no mount ID");
+    fn linux_pre_mount_selects_statx_or_fdinfo_fallback_and_refuses_when_neither_works() {
+        // Linux >= 6.8: statx returns unique_mount_id -> Statx strategy.
+        let (ps, strategy) = select_linux_pre_mount_with(
+            || {
+                Ok(LinuxPathStat {
+                    dev: (8, 1),
+                    unique_mount_id: Some(1001),
+                    legacy_mount_id: None,
+                })
+            },
+            || unreachable!("fdinfo fallback is not needed when statx has unique mount ID"),
+        )
+        .unwrap();
+        assert_eq!(ps.dev, (8, 1));
+        assert_eq!(strategy, LinuxStatStrategy::Statx);
+
+        // Linux 5.8-6.7: statx returns legacy_mount_id -> Statx strategy.
+        let (_, strategy) = select_linux_pre_mount_with(
+            || {
+                Ok(LinuxPathStat {
+                    dev: (8, 1),
+                    unique_mount_id: None,
+                    legacy_mount_id: Some(23),
+                })
+            },
+            || unreachable!("fdinfo fallback is not needed when statx has legacy mount ID"),
+        )
+        .unwrap();
+        assert_eq!(strategy, LinuxStatStrategy::Statx);
+
+        // Linux 4.11-5.7: statx succeeds without mount ID -> switches to FdinfoMountinfo so
+        // post-mount capture never calls statx (which would block before INIT on Linux 4.11).
+        let (ps, strategy) = select_linux_pre_mount_with(
+            || {
+                Ok(LinuxPathStat {
+                    dev: (8, 1),
+                    unique_mount_id: None,
+                    legacy_mount_id: None,
+                })
+            },
+            || {
+                Ok(LinuxPathStat {
+                    dev: (8, 1),
+                    unique_mount_id: None,
+                    legacy_mount_id: Some(23),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(ps.legacy_mount_id, Some(23));
+        assert_eq!(strategy, LinuxStatStrategy::FdinfoMountinfo);
+
+        // Linux 4.9 / glibc 2.28: statx fails with EINVAL/ENOSYS -> switches to FdinfoMountinfo.
+        for errno in [libc::EINVAL, libc::ENOSYS] {
+            let (ps, strategy) = select_linux_pre_mount_with(
+                || Err(io::Error::from_raw_os_error(errno)),
+                || {
+                    Ok(LinuxPathStat {
+                        dev: (8, 1),
+                        unique_mount_id: None,
+                        legacy_mount_id: Some(23),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(ps.dev, (8, 1));
+            assert_eq!(strategy, LinuxStatStrategy::FdinfoMountinfo);
+        }
+
+        // Neither statx mount ID nor fdinfo/mountinfo available -> Unsupported before mount.
+        let err = select_linux_pre_mount_with(
+            || Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+            || Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        )
+        .expect_err("must refuse mount when neither statx nor fdinfo/mountinfo works");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
-    fn fdinfo_parsers_extract_fuse_connection_and_mnt_id() {
+    fn fdinfo_and_mountinfo_parsers_extract_ids_and_dev() {
         let sample = "pos:\t0\nflags:\t02004002\nmnt_id:\t23\nfuse_connection:\t42\n";
         assert_eq!(parse_fdinfo_fuse_connection(sample), Some(42));
         assert_eq!(parse_fdinfo_mnt_id(sample), Some(23));
         assert_eq!(parse_fdinfo_fuse_connection("pos:\t0\nmnt_id:\t23\n"), None);
         assert_eq!(parse_fdinfo_mnt_id("pos:\t0\nflags:\t02004002\n"), None);
+
+        let mountinfo = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+23 22 0:42 / /tmp/my\\040mount rw,nosuid,nodev - fuse.infinidysk infinidysk rw\n";
+        assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 22), Some((8, 1)));
+        assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 23), Some((0, 42)));
+        assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 99), None);
     }
 
     #[test]

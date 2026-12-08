@@ -824,7 +824,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
-        let pre_mount_dev = snapshot_linux_pre_mount(&canonical_path)?;
+        let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new_with_unprivileged(
@@ -836,7 +836,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),
-            Some(pre_mount_dev),
+            pre_mount,
             fuse_connection.as_fd(),
             true,
         )));
@@ -867,7 +867,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
-        let pre_mount_dev = snapshot_linux_pre_mount(&canonical_path)?;
+        let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new(notify.clone())?;
@@ -898,7 +898,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),
-            Some(pre_mount_dev),
+            pre_mount,
             fuse_connection.as_fd(),
             false,
         )));
