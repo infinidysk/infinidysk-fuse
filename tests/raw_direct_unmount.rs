@@ -216,17 +216,18 @@ fn cancelled_unmount_still_unmounts() {
     let runtime = one_blocking_thread();
     let hold = Arc::new(Notify::new());
 
-    let handle = watchdog("cancel the unmount, then release destroy", || {
+    let fs = Idle {
+        hold: Some(hold.clone()),
+    };
+    let mut handle = watchdog("mount", || {
+        runtime.block_on(mount_idle(fs, directory.path()))
+    });
+    watchdog("cancel the unmount, then release destroy", || {
         runtime.block_on(async {
-            let fs = Idle {
-                hold: Some(hold.clone()),
-            };
-            let mut handle = mount_idle(fs, directory.path()).await;
             timeout(Duration::from_millis(200), handle.unmount())
                 .await
                 .expect_err("destroy is held, so the unmount cannot finish yet");
             hold.notify_one();
-            handle
         })
     });
     watchdog("unmount after cancel", || wait_unmounted(directory.path()));
