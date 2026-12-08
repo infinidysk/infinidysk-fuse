@@ -231,6 +231,14 @@ fn cancelled_unmount_still_unmounts() {
         })
     });
     watchdog("unmount after cancel", || wait_unmounted(directory.path()));
+    watchdog("owner publishes shutdown after cancel", || {
+        runtime.block_on(async {
+            timeout(Duration::from_secs(5), &mut handle)
+                .await
+                .expect("handle resolves after cancelled unmount finishes")
+                .expect("cancelled unmount completes cleanly");
+        })
+    });
     drop(handle);
     watchdog("runtime drop", || drop(runtime));
 }

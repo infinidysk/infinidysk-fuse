@@ -892,7 +892,7 @@ fn log_init() {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> io::Result<()> {
     log_init();
 
     let args = env::args_os().skip(1).take(1).collect::<Vec<_>>();
@@ -930,18 +930,15 @@ async fn main() {
     loop {
         tokio::select! {
             res = &mut mount_handle => {
-                res.unwrap();
-                break;
+                res?;
+                return Ok(());
             }
             _ = signal::ctrl_c() => match mount_handle.unmount().await {
-                Ok(()) => break,
+                Ok(()) => return Ok(()),
                 Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
                     eprintln!("mount is busy ({err}); close open files and press Ctrl-C again");
                 }
-                Err(err) => {
-                    eprintln!("unmount failed: {err}");
-                    break;
-                }
+                Err(err) => return Err(err),
             },
         }
     }

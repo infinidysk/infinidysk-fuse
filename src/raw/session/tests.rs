@@ -1864,10 +1864,10 @@ async fn wait_owner_committed(control: &Arc<super::OwnerControl>, min_generation
 }
 
 #[tokio::test]
-async fn dropping_handle_while_unmount_in_flight_does_not_duplicate_and_commits_on_busy() {
-    let (mount, release) = GatedMount::new([UnmountOutcome::Refused(
-        std::io::Error::from_raw_os_error(libc::EBUSY),
-    )]);
+async fn dropping_handle_while_unmount_in_flight_retries_once_on_explicit_busy_and_does_not_duplicate_on_detach()
+ {
+    // 1. If an in-flight explicit attempt detaches after Drop, no second OS unmount runs.
+    let (mount, release) = GatedMount::new([UnmountOutcome::Unmounted]);
     let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
     let control = handle.control.clone();
@@ -1884,16 +1884,57 @@ async fn dropping_handle_while_unmount_in_flight_does_not_duplicate_and_commits_
         }
     }
 
-    // Drop the handle while attempt 1 is still running on the OS thread, then let attempt 1 return EBUSY.
     drop(handle);
-    release.send(()).expect("release gated EBUSY");
+    release.send(()).expect("release gated Unmounted");
 
     wait_owner_committed(&control, 1).await;
     wait_destroyed(&fs).await;
     assert_eq!(
         mount.calls(),
         1,
-        "drop must not start a duplicate OS unmount"
+        "drop must not start a duplicate OS unmount when the in-flight attempt detached"
+    );
+    assert_eq!(
+        fs.events().iter().filter(|&&e| e == "destroy").count(),
+        1,
+        "destroy must run exactly once"
+    );
+
+    // 2. If an in-flight explicit attempt returns EBUSY and Drop is pending, the owner must not
+    // reclassify that earlier refusal as the Drop attempt; it runs one Drop attempt instead.
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    {
+        let entered = mount.entered.notified();
+        let unmount = handle.unmount();
+        tokio::pin!(entered);
+        tokio::pin!(unmount);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+
+    drop(handle);
+    release.send(()).expect("release gated EBUSY");
+
+    wait_owner_committed(&control, 2).await;
+    wait_destroyed(&fs).await;
+    assert!(
+        control.lock_state().detached,
+        "Drop attempt after earlier explicit EBUSY must detach the now-idle mount"
+    );
+    assert_eq!(
+        mount.calls(),
+        2,
+        "owner must run one Drop attempt after an earlier explicit refusal"
     );
     assert_eq!(
         fs.events().iter().filter(|&&e| e == "destroy").count(),
@@ -2143,7 +2184,7 @@ async fn retry_after_reader_exit_timeout_does_not_repeat_unmount_or_report_ok_wh
 async fn refused_explicit_unmount_followed_by_refused_automatic_cleanup_never_returns_ok() {
     let (mount, release) = GatedMount::new([
         UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
-        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EPERM)),
     ]);
     let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
@@ -2381,14 +2422,17 @@ async fn dropping_the_handle_runs_mount_cleanup() {
     });
     let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
-    drop(kernel.requests);
+    let control = handle.control.clone();
 
+    // Keep `kernel.requests` open so dispatch is still live and cleanup is driven by Drop.
     drop(handle);
     timeout(WAIT, unmount_done.notified())
         .await
         .expect("drop runs mount cleanup within the timeout");
+    wait_owner_committed(&control, 1).await;
     wait_destroyed(&fs).await;
     assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
+    drop(kernel.requests);
 }
 
 mod request_spans {

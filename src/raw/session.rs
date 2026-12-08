@@ -1216,22 +1216,27 @@ impl SessionOwner {
         started_on_drop: bool,
         outcome: UnmountOutcome,
     ) -> bool {
-        let on_drop = started_on_drop || self.control.lock_state().dropped;
-
         match outcome {
             UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount => {
+                let on_drop = started_on_drop || self.control.lock_state().dropped;
                 self.finish_detached(generation, on_drop).await
             }
             UnmountOutcome::Refused(err) => {
-                self.handle_refusal(generation, on_drop, err, false, false)
+                self.handle_refusal(generation, started_on_drop, err, false, false)
                     .await
             }
             UnmountOutcome::UnknownOwnership {
                 err,
                 unverifiable_dead_conn,
             } => {
-                self.handle_refusal(generation, on_drop, err, true, unverifiable_dead_conn)
-                    .await
+                self.handle_refusal(
+                    generation,
+                    started_on_drop,
+                    err,
+                    true,
+                    unverifiable_dead_conn,
+                )
+                .await
             }
         }
     }
@@ -1364,9 +1369,12 @@ impl SessionOwner {
                     state.completed_generation = state.completed_generation.max(generation);
                     if state.explicit_requested_generation >= generation {
                         // An explicit `unmount()` joined this attempt while waiting for reads.
-                        state.unreported_cleanup_error = Some((generation, err));
-                        state.cleanup_failed = true;
-                    } else if let Err(reads_err) = reads_res {
+                        // Keep its fail-closed ownership error separate from automatic cleanup
+                        // so cancelling `unmount()` and awaiting the handle still reflects the
+                        // automatic reader-exit outcome.
+                        state.unreported_explicit_error = Some((generation, err));
+                    }
+                    if let Err(reads_err) = reads_res {
                         state.unreported_cleanup_error = Some((generation, reads_err));
                         state.cleanup_failed = true;
                     } else {
