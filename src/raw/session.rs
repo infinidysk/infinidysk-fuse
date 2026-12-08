@@ -197,6 +197,64 @@ impl Drop for MountHandle {
     }
 }
 
+/// Tracks in-flight kernel notifications so committed shutdown rejects new submissions from
+/// retained [`Notify`] clones and waits for active notification workers to finish before `destroy`.
+#[derive(Debug, Default)]
+struct NotificationGate {
+    state: Mutex<NotificationGateState>,
+    drained: async_notify::Notify,
+}
+
+#[derive(Debug, Default)]
+struct NotificationGateState {
+    closed: bool,
+    in_flight: usize,
+}
+
+impl NotificationGate {
+    fn lock_state(&self) -> MutexGuard<'_, NotificationGateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(self: &Arc<Self>) -> Option<NotificationGuard> {
+        let mut state = self.lock_state();
+        if state.closed {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(NotificationGuard(self.clone()))
+    }
+
+    fn close(&self) {
+        self.lock_state().closed = true;
+    }
+
+    async fn drain(&self) {
+        loop {
+            if self.lock_state().in_flight == 0 {
+                return;
+            }
+            self.drained.notified().await;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NotificationGuard(Arc<NotificationGate>);
+
+impl Drop for NotificationGuard {
+    fn drop(&mut self) {
+        let notify = {
+            let mut state = self.0.lock_state();
+            state.in_flight -= 1;
+            state.closed && state.in_flight == 0
+        };
+        if notify {
+            self.0.drained.notify();
+        }
+    }
+}
+
 /// A sender for sending response to kernel, it will send response immediately when call send method, and end the session when send failed.
 #[derive(Debug)]
 pub(crate) struct ResponseSender {
@@ -204,6 +262,8 @@ pub(crate) struct ResponseSender {
     failed: AtomicBool,
     /// connection to write response
     connection: Arc<FuseConnection>,
+    /// Rejects new notifications and drains in-flight notification workers before `destroy`.
+    notifications: Arc<NotificationGate>,
     /// Runs notification writes, which may be polled outside the runtime.
     #[cfg(all(
         target_os = "linux",
@@ -310,10 +370,18 @@ impl ResponseSender {
     /// Send a notification in a single write. An error the kernel scopes to this notification
     /// is returned without ending the session; any other error also signals teardown.
     pub(crate) async fn send_notification(&self, bufs: &[IoSlice<'_>]) -> IoResult<()> {
+        let Some(guard) = self.notifications.enter() else {
+            return Err(IoError::from_raw_os_error(libc::ENODEV));
+        };
+
         #[cfg(target_os = "linux")]
-        let result = self.write_notification(bufs).await;
+        let result = self.write_notification(bufs, guard).await;
         #[cfg(not(target_os = "linux"))]
-        let result = self.connection.write_vectored(bufs).await;
+        let result = {
+            let res = self.connection.write_vectored(bufs).await;
+            drop(guard);
+            res
+        };
 
         let err = match result {
             Ok(written) if written == bufs.iter().map(|buf| buf.len()).sum::<usize>() => {
@@ -335,13 +403,20 @@ impl ResponseSender {
     /// Linux v6.12 fuse_reverse_inval_entry waits for a parent inode lock that a pending lookup holds
     /// until its reply is written, so the write must not block an executor worker.
     #[cfg(target_os = "linux")]
-    async fn write_notification(&self, bufs: &[IoSlice<'_>]) -> IoResult<usize> {
+    async fn write_notification(
+        &self,
+        bufs: &[IoSlice<'_>],
+        guard: NotificationGuard,
+    ) -> IoResult<usize> {
         let mut message = Vec::with_capacity(bufs.iter().map(|buf| buf.len()).sum());
         for buf in bufs {
             message.extend_from_slice(buf);
         }
         let connection = self.connection.clone();
-        let write = move || connection.write_vectored_blocking(&[IoSlice::new(&message)]);
+        let write = move || {
+            let _guard = guard;
+            connection.write_vectored_blocking(&[IoSlice::new(&message)])
+        };
 
         #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
         return self
@@ -379,8 +454,7 @@ fn notification_rejected_locally(err: &IoError) -> bool {
         .is_some_and(|errno| LOCAL.contains(&errno))
 }
 
-/// How long shutdown waits for request handlers before cancelling them.
-// ponytail: fixed until 0.11 can make it a mount option.
+/// Default time shutdown waits for request handlers before cancelling them.
 const CALLBACK_GRACE: Duration = Duration::from_secs(10);
 
 /// Spawned handlers are kept until this many are tracked, then finished ones are dropped.
@@ -1663,12 +1737,13 @@ impl Debug for ReadResult {
 impl<FS> Session<FS> {
     /// new a fuse filesystem session.
     pub fn new(mount_options: MountOptions) -> Self {
+        let callback_grace = mount_options.callback_grace.unwrap_or(CALLBACK_GRACE);
         Self {
             fuse_connection: None,
             filesystem: None,
             response_sender: None,
             tasks: None,
-            callback_grace: CALLBACK_GRACE,
+            callback_grace,
             fs_initialized: false,
             kernel_destroyed: false,
             mount_options,
@@ -2025,6 +2100,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let sender = Arc::new(ResponseSender {
             failed: AtomicBool::new(false),
             connection: connection.clone(),
+            notifications: Arc::new(NotificationGate::default()),
             #[cfg(all(
                 target_os = "linux",
                 not(feature = "async-io-runtime"),
@@ -2060,7 +2136,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         &mut self,
         fs: &FS,
         fuse_connection: &FuseConnection,
-    ) -> IoResult<NonZeroU32> {
+    ) -> IoResult<Option<NonZeroU32>> {
         let header_buffer = vec![0; FUSE_IN_HEADER_SIZE];
         let data_buffer = vec![0; FUSE_MIN_READ_BUFFER_SIZE];
 
@@ -2069,10 +2145,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .await
         {
             ReadResult::Destroy => {
-                return Err(IoError::new(
-                    ErrorKind::UnexpectedEof,
-                    "init stage get destroy result",
-                ));
+                debug!("session stopped before FUSE_INIT");
+                return Ok(None);
             }
 
             ReadResult::Request {
@@ -2125,7 +2199,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             error!("filesystem ready panicked");
             return Err(IoError::other("filesystem ready panicked"));
         }
-        Ok(max_write)
+        Ok(Some(max_write))
     }
 
     #[instrument(
@@ -2252,8 +2326,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let fs = self.filesystem.take().expect("filesystem not init");
 
         let max_write = match self.init_filesystem(&fs, &fuse_connection).await {
-            Ok(max_write) => max_write.get() as usize,
+            Ok(Some(max_write)) => max_write.get() as usize,
+            Ok(None) => {
+                self.response_sender().notifications.close();
+                self.response_sender().notifications.drain().await;
+                return Ok(());
+            }
             Err(err) => {
+                self.response_sender().notifications.close();
+                self.response_sender().notifications.drain().await;
                 if self.fs_initialized {
                     fs.destroy(Request::default()).await;
                     debug!("fuse destroyed");
@@ -2270,6 +2351,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .serve(&fuse_connection, fs.clone(), header_buffer, data_buffer)
             .await;
 
+        // Reject new notification submissions from retained `Notify` clones before settling
+        // callbacks, then wait for in-flight notification workers to finish before `destroy`.
+        self.response_sender().notifications.close();
+
         let tasks = self
             .tasks
             .as_mut()
@@ -2277,6 +2362,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         if tasks.settle(self.callback_grace).await && result.is_ok() {
             result = Err(IoError::other("request handler panicked"));
         }
+
+        self.response_sender().notifications.drain().await;
 
         fs.destroy(destroy_request).await;
         debug!("fuse destroyed");

@@ -44,6 +44,8 @@ struct TestFs {
     destroyed: AtomicBool,
     /// `init` fails with `EXDEV`.
     fail_init: AtomicBool,
+    /// `init` panics directly inside dispatch.
+    panic_in_init: AtomicBool,
     max_background: Option<NonZeroU16>,
     congestion_threshold: Option<NonZeroU16>,
     panic_in_ready: AtomicBool,
@@ -87,6 +89,10 @@ impl Drop for GetattrEnded<'_> {
 
 impl Filesystem for TestFs {
     async fn init(&self, _req: Request) -> Result<ReplyInit> {
+        assert!(
+            !self.panic_in_init.load(Ordering::SeqCst),
+            "init panics to test dispatch panics"
+        );
         if self.fail_init.load(Ordering::SeqCst) {
             return Err(libc::EXDEV.into());
         }
@@ -1350,10 +1356,11 @@ impl MockMountOps for ScriptedMount {
     }
 }
 
-/// A [`MountHandle`] for a session on the in-memory connection backed by `mount`.
-fn mount_handle_with(
+/// A [`MountHandle`] for a session on the in-memory connection backed by `mount` and `options`.
+fn mount_handle_with_options(
     fs: TestFs,
     mount: Arc<dyn MockMountOps>,
+    options: MountOptions,
 ) -> (MountHandle, KernelSide, Arc<TestFs>) {
     let (connection, kernel) = FuseConnection::memory();
     let fs = Arc::new(fs);
@@ -1362,7 +1369,7 @@ fn mount_handle_with(
     let destroy_notify = connection.unmount_notify();
     let connection = Arc::new(connection);
     let connection_weak = Arc::downgrade(&connection);
-    let mut session = Session::new(MountOptions::default());
+    let mut session = Session::new(options);
     session.fuse_connection = Some(connection);
     session.filesystem = Some(fs.clone());
 
@@ -1374,6 +1381,14 @@ fn mount_handle_with(
     );
 
     (handle, kernel, fs)
+}
+
+/// A [`MountHandle`] for a session on the in-memory connection backed by `mount`.
+fn mount_handle_with(
+    fs: TestFs,
+    mount: Arc<dyn MockMountOps>,
+) -> (MountHandle, KernelSide, Arc<TestFs>) {
+    mount_handle_with_options(fs, mount, MountOptions::default())
 }
 
 /// A [`MountHandle`] for a session whose unmount fails with `ENOENT`.
@@ -2516,6 +2531,206 @@ async fn joining_automatic_cleanup_during_probe_and_cancelling_still_lets_handle
         !handle.control.lock_state().detached,
         "detached must remain false so explicit unmount() still fails closed"
     );
+}
+
+#[tokio::test]
+async fn mount_options_callback_grace_cancels_slow_callbacks_before_destroy() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let mut options = MountOptions::default();
+    options.callback_grace(Duration::from_millis(50));
+    let (mut handle, mut kernel, fs) =
+        mount_handle_with_options(TestFs::default(), mount.clone(), options);
+    init_reply(&mut kernel).await;
+
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_GETATTR as u32,
+            2,
+            HELLO,
+            &[0u8; std::mem::size_of::<fuse_getattr_in>()],
+        )))
+        .expect("send gated getattr");
+    timeout(WAIT, fs.getattr_entered.notified())
+        .await
+        .expect("getattr entered within timeout");
+
+    // Unmount commits shutdown; callback_grace (50 ms) cancels and joins getattr before destroy.
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount completes well within callback_grace + overhead")
+        .expect("unmount succeeds");
+    assert_eq!(mount.calls(), 1);
+    assert_eq!(fs.events(), vec!["getattr", "getattr ended", "destroy"]);
+}
+
+#[tokio::test]
+async fn retained_notifier_rejects_new_submissions_after_shutdown_and_drains_in_flight_before_destroy()
+ {
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    let notify = fs
+        .notify
+        .lock()
+        .expect("no test panics while holding notify lock")
+        .clone()
+        .expect("ready stores Notify");
+
+    #[cfg(target_os = "linux")]
+    let mut gate = kernel.gate_next_write();
+    #[cfg(not(target_os = "linux"))]
+    let mut gate = kernel.gate_next_async_write();
+
+    let in_flight_notify = tokio::spawn(notify.clone().invalid_entry(ROOT, "hello".into()));
+    timeout(WAIT, &mut gate.entered)
+        .await
+        .expect("notification write enters gate")
+        .expect("gate sender alive");
+
+    // Trigger committed shutdown while the notification write is in flight.
+    let mut unmount_fut = Box::pin(handle.unmount());
+    assert!(
+        timeout(Duration::from_millis(40), &mut unmount_fut)
+            .await
+            .is_err(),
+        "unmount must wait for in-flight notification write before destroy"
+    );
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "destroy must not run while a notification write is still in flight"
+    );
+
+    // Retained Notify clones must reject new submissions immediately once shutdown begins.
+    let err = timeout(WAIT, notify.clone().invalid_entry(ROOT, "new".into()))
+        .await
+        .expect("new notification rejects immediately")
+        .expect_err("retained notifier must reject submissions after shutdown");
+    assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+
+    // Releasing the gated write lets notification drain, destroy, and unmount finish.
+    #[cfg(target_os = "linux")]
+    assert!(gate.release(), "gated write released before timeout");
+    #[cfg(not(target_os = "linux"))]
+    gate.release();
+
+    timeout(WAIT, unmount_fut)
+        .await
+        .expect("unmount finishes after notification drains")
+        .expect("unmount succeeds");
+    timeout(WAIT, in_flight_notify)
+        .await
+        .expect("in-flight notification task finishes")
+        .expect("in-flight notification task does not panic")
+        .expect("in-flight notification write succeeds");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(mount.calls(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_in_flight_notification_worker_still_drains_before_destroy() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    let notify = fs
+        .notify
+        .lock()
+        .expect("no test panics while holding notify lock")
+        .clone()
+        .expect("ready stores Notify");
+
+    let mut gate = kernel.gate_next_write();
+    let in_flight = tokio::spawn(notify.clone().invalid_entry(ROOT, "hello".into()));
+    timeout(WAIT, &mut gate.entered)
+        .await
+        .expect("blocking notification worker enters gate")
+        .expect("gate sender alive");
+
+    // Cancel the caller future while the blocking worker is still inside the kernel write.
+    in_flight.abort();
+    let _ = in_flight.await;
+
+    let mut unmount_fut = Box::pin(handle.unmount());
+    assert!(
+        timeout(Duration::from_millis(40), &mut unmount_fut)
+            .await
+            .is_err(),
+        "unmount must wait for the cancelled notification's blocking worker before destroy"
+    );
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "destroy must not run while the blocking notification worker is still running"
+    );
+
+    assert!(gate.release(), "gated write released before timeout");
+    timeout(WAIT, unmount_fut)
+        .await
+        .expect("unmount finishes after blocking worker exits")
+        .expect("unmount succeeds");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn unmount_before_init_skips_destroy_and_unmounts_cleanly() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let (mut handle, _kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount before FUSE_INIT finishes within timeout")
+        .expect("unmount before FUSE_INIT succeeds");
+    assert_eq!(mount.calls(), 1);
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "destroy must not run when FUSE_INIT never arrived"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_panic_preserves_session_error_and_runs_cleanup() {
+    let fs = TestFs::default();
+    fs.panic_in_init.store(true, Ordering::SeqCst);
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let (mut handle, kernel, fs) = mount_handle_with(fs, mount.clone());
+
+    send_init(&kernel);
+    let err = timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after dispatch panic")
+        .expect_err("dispatch panic must surface as session error");
+    assert!(
+        err.to_string().contains("fuse session panicked"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        mount.calls(),
+        1,
+        "cleanup must still run after dispatch panic"
+    );
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "destroy must not run when init panicked before succeeding"
+    );
+}
+
+#[tokio::test]
+async fn dropping_handle_from_non_runtime_thread_runs_cleanup() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    std::thread::spawn(move || drop(handle))
+        .join()
+        .expect("non-runtime drop thread succeeds");
+
+    wait_owner_committed(&control, 1).await;
+    wait_destroyed(&fs).await;
+    assert_eq!(mount.calls(), 1);
+    drop(kernel.requests);
 }
 
 mod request_spans {

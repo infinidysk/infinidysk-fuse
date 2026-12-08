@@ -244,8 +244,10 @@ impl FuseConnection {
                 target_os = "freebsd"
             ))]
             ConnectionMode::NonBlock(connection) => connection.write_vectored(bufs).await,
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ConnectionMode::Memory(connection) => connection.write_vectored(bufs),
+            #[cfg(all(test, not(target_os = "linux")))]
+            ConnectionMode::Memory(connection) => connection.write_vectored_async(bufs).await,
         }
     }
 

@@ -18,6 +18,27 @@ enum ScriptedWrite {
     Short(usize),
     #[cfg(target_os = "linux")]
     Gate(gate::GatedWrite),
+    #[cfg(not(target_os = "linux"))]
+    AsyncGate {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
+}
+
+/// Holds an async in-memory write suspended until released (used on non-Linux targets where
+/// notifications use `write_vectored().await`).
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct AsyncWriteGate {
+    pub(crate) entered: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl AsyncWriteGate {
+    pub(crate) fn release(self) {
+        let _ = self.release.send(());
+    }
 }
 
 /// Only Linux moves blocking writes off the executor, so only Linux tests can gate one.
@@ -126,6 +147,18 @@ impl KernelSide {
         self.script(ScriptedWrite::Gate(gated));
         gate
     }
+
+    /// The next async write suspends until the gate is released, then succeeds.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn gate_next_async_write(&self) -> AsyncWriteGate {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        self.script(ScriptedWrite::AsyncGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        AsyncWriteGate { entered, release }
+    }
 }
 
 impl MemoryConnection {
@@ -187,9 +220,39 @@ impl MemoryConnection {
             #[cfg(target_os = "linux")]
             Some(ScriptedWrite::Gate(gate)) => gate.wait(),
 
+            #[cfg(not(target_os = "linux"))]
+            Some(ScriptedWrite::AsyncGate { .. }) => {
+                unreachable!("AsyncGate is only consumed by write_vectored_async")
+            }
+
             None => {}
         }
 
+        self.record_write(bufs)
+    }
+
+    /// Async version of [`Self::write_vectored`] that supports suspending on [`ScriptedWrite::AsyncGate`].
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) async fn write_vectored_async(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let scripted = self
+            .write_script
+            .lock()
+            .expect("no test panics while holding the write-script lock")
+            .pop_front();
+        match scripted {
+            Some(ScriptedWrite::Fail(errno)) => return Err(io::Error::from_raw_os_error(errno)),
+            Some(ScriptedWrite::Short(written)) => return Ok(written),
+            Some(ScriptedWrite::AsyncGate { entered, release }) => {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            None => {}
+        }
+
+        self.record_write(bufs)
+    }
+
+    fn record_write(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         let frame = bufs
             .iter()
             .flat_map(|buf| buf.iter().copied())

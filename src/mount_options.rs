@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
+use std::time::Duration;
 
 #[cfg(target_os = "freebsd")]
 use nix::mount::Nmount;
@@ -12,6 +13,7 @@ use nix::unistd;
 pub struct MountOptions {
     // Options implemented within fuse3
     pub(crate) nonempty: bool,
+    pub(crate) callback_grace: Option<Duration>,
 
     // mount options
     pub(crate) allow_other: bool,
@@ -110,6 +112,18 @@ impl MountOptions {
     /// allow fuse filesystem mount on a non-empty directory, default is not allowed.
     pub fn nonempty(&mut self, nonempty: bool) -> &mut Self {
         self.nonempty = nonempty;
+
+        self
+    }
+
+    /// Set how long committed shutdown waits for in-flight request handlers before cancelling and
+    /// joining them ahead of `destroy`. Defaults to 10 seconds.
+    ///
+    /// This is a grace period for filesystem callbacks, not a deadline for total shutdown:
+    /// in-flight notifications, OS unmount, and blocking-reader teardown still finish after it
+    /// expires.
+    pub fn callback_grace(&mut self, grace: Duration) -> &mut Self {
+        self.callback_grace = Some(grace);
 
         self
     }
