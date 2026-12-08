@@ -152,12 +152,14 @@ impl Drop for ReadGuard {
 }
 
 /// A value one thread hands to one async waiter.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub(crate) struct Slot<T> {
     value: Mutex<Option<T>>,
     filled: async_notify::Notify,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T> Default for Slot<T> {
     fn default() -> Self {
         Self {
@@ -167,6 +169,7 @@ impl<T> Default for Slot<T> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T> Slot<T> {
     pub(crate) fn put(&self, value: T) {
         *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);

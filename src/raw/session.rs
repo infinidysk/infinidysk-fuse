@@ -1242,7 +1242,7 @@ impl Drop for SessionOwner {
             let session_failed = state.session_failed;
             let already_detached = self.os_detached || state.detached;
             let completed_in_flight = state.in_flight_result.take();
-            if !already_detached
+            if !state.detached
                 && state.unreported_session_error.is_none()
                 && state.unreported_cleanup_error.is_none()
             {
