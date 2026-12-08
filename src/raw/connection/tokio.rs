@@ -69,7 +69,10 @@ use tokio::task;
     target_os = "macos"
 ))]
 use tracing::debug;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd"
+))]
 use tracing::warn;
 
 #[cfg(any(
@@ -493,15 +496,41 @@ impl NonBlockFuseConnection {
             return Err(io::Error::other("fusermount run failed"));
         }
 
-        let fd = task::spawn_blocking(move || {
-            handoff::recv_fd(our_end).inspect_err(|_| {
-                handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
+        let fd = {
+            let binary_path = binary_path.clone();
+            let mount_path = mount_path.clone();
+            task::spawn_blocking(move || {
+                handoff::recv_fd(our_end).inspect_err(|_| {
+                    handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
+                })
             })
+            .await
+            .map_err(io::Error::other)??
+        };
+
+        Self::from_fd_or_unmount(fd, reads, move || {
+            handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
         })
         .await
-        .map_err(io::Error::other)??;
+    }
 
-        Self::from_fd(fd, reads)
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    async fn from_fd_or_unmount(
+        fd: OwnedFd,
+        reads: &Arc<BlockingReads>,
+        unmount: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        match Self::from_fd(fd, reads) {
+            Ok(connection) => Ok(connection),
+            Err(err) => {
+                // `fd` was moved into `from_fd` and dropped on error, so the device is closed
+                // before unmounting the helper's mount.
+                if let Err(join_err) = task::spawn_blocking(unmount).await {
+                    warn!(%join_err, "unmount task after failed connection setup failed");
+                }
+                Err(err)
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
@@ -881,6 +910,68 @@ mod tests {
             assert!(
                 within(LIMIT, reads.exited()).await.is_some(),
                 "closing reads must stop the rescue thread even while the connection stays alive"
+            );
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[test]
+    fn nonblock_from_fd_or_unmount_cleans_up_on_error_only() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::NonBlockFuseConnection;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (ours, _peer) = pair();
+            let reads = Arc::new(BlockingReads::default());
+            let unmounted = Arc::new(AtomicBool::new(false));
+            let unmounted_flag = unmounted.clone();
+            let connection = NonBlockFuseConnection::from_fd_or_unmount(
+                OwnedFd::from(ours),
+                &reads,
+                move || {
+                    unmounted_flag.store(true, Ordering::Release);
+                },
+            )
+            .await
+            .expect("from_fd succeeds on open reads");
+            assert!(
+                !unmounted.load(Ordering::Acquire),
+                "successful setup must not unmount"
+            );
+            reads.close();
+            drop(connection);
+            assert!(within(LIMIT, reads.exited()).await.is_some());
+
+            let (ours, mut peer) = pair();
+            let closed_reads = Arc::new(BlockingReads::default());
+            closed_reads.close();
+            let saw_closed_before_unmount = Arc::new(AtomicBool::new(false));
+            let saw_closed_flag = saw_closed_before_unmount.clone();
+            let err = NonBlockFuseConnection::from_fd_or_unmount(
+                OwnedFd::from(ours),
+                &closed_reads,
+                move || {
+                    peer.set_nonblocking(true).expect("set nonblocking");
+                    let mut buf = [0u8; 1];
+                    let closed = matches!(peer.read(&mut buf), Ok(0));
+                    saw_closed_flag.store(closed, Ordering::Release);
+                },
+            )
+            .await
+            .expect_err("from_fd fails on closed reads");
+            assert_eq!(err.raw_os_error(), Some(libc::ENODEV));
+            assert!(
+                saw_closed_before_unmount.load(Ordering::Acquire),
+                "device descriptor must be closed before unmount runs"
             );
         });
     }
