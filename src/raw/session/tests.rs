@@ -2435,6 +2435,89 @@ async fn dropping_the_handle_runs_mount_cleanup() {
     drop(kernel.requests);
 }
 
+#[tokio::test]
+async fn drop_unmount_stops_dispatch_and_runs_destroy_before_os_unmount() {
+    #[derive(Debug)]
+    struct ObserveDestroyMount {
+        fs: std::sync::OnceLock<Arc<TestFs>>,
+        saw_destroyed: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl MockMountOps for ObserveDestroyMount {
+        fn try_unmount(&self) -> UnmountOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let destroyed = self
+                .fs
+                .get()
+                .expect("fs stored before drop")
+                .destroyed
+                .load(Ordering::SeqCst);
+            self.saw_destroyed.store(destroyed, Ordering::SeqCst);
+            UnmountOutcome::Unmounted
+        }
+    }
+
+    let mount = Arc::new(ObserveDestroyMount {
+        fs: std::sync::OnceLock::new(),
+        saw_destroyed: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    });
+    let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    mount.fs.set(fs).expect("store fs once");
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    drop(handle);
+    wait_owner_committed(&control, 1).await;
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        mount.saw_destroyed.load(Ordering::SeqCst),
+        "drop-triggered unmount must stop dispatch and run destroy before OS unmount"
+    );
+    drop(kernel.requests);
+}
+
+#[tokio::test]
+async fn joining_automatic_cleanup_during_probe_and_cancelling_still_lets_handle_await_succeed() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other(
+            "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)",
+        ),
+        unverifiable_dead_conn: true,
+    }]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Clean disconnect starts automatic generation 1; gate its ownership probe.
+    let entered = mount.entered.notified();
+    drop(kernel.requests);
+    timeout(WAIT, entered)
+        .await
+        .expect("automatic cleanup probe starts");
+
+    // Join generation 1 with `unmount()` while the probe is still running, then cancel it.
+    {
+        let unmount = handle.unmount();
+        tokio::pin!(unmount);
+        let _ = timeout(Duration::from_millis(20), &mut unmount).await;
+    }
+
+    release
+        .send(())
+        .expect("release automatic UnknownOwnership probe");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after clean automatic cleanup")
+        .expect(
+            "handle.await succeeds after clean disconnect even if unmount() joined and cancelled",
+        );
+    assert!(
+        !handle.control.lock_state().detached,
+        "detached must remain false so explicit unmount() still fails closed"
+    );
+}
+
 mod request_spans {
     use std::fmt::Debug;
     use std::num::NonZeroU32;

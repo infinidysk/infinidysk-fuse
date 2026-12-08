@@ -619,6 +619,7 @@ fn finish_or_deliver_unmount(
     control: Arc<OwnerControl>,
     unmount_done: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
+    connection: Weak<FuseConnection>,
     mount_target: MountTarget,
     outcome: UnmountOutcome,
     started_on_drop: bool,
@@ -626,11 +627,21 @@ fn finish_or_deliver_unmount(
     let abandoned = {
         let mut state = control.lock_state();
         if state.owner_abandoned {
+            let live_conn = if !started_on_drop && state.dropped {
+                state
+                    .drop_live_connection
+                    .take()
+                    .or_else(|| connection.upgrade())
+            } else {
+                None
+            };
             Some((
                 mount_target,
                 outcome,
-                started_on_drop || state.dropped,
+                started_on_drop,
+                state.dropped,
                 state.session_failed,
+                live_conn,
             ))
         } else {
             state.in_flight_result = Some((mount_target, outcome));
@@ -638,8 +649,33 @@ fn finish_or_deliver_unmount(
         }
     };
 
-    if let Some((mount_target, outcome, on_drop, session_failed)) = abandoned {
-        finish_abandoned_outcome(mount_target, outcome, &reads, on_drop, session_failed);
+    if let Some((mount_target, outcome, started_on_drop, dropped, session_failed, live_conn)) =
+        abandoned
+    {
+        // If an explicit attempt was refused while Drop is pending, run one fallback Drop attempt
+        // (re-verifying ownership) instead of dropping the mount target with the mount attached.
+        if !started_on_drop
+            && dropped
+            && !matches!(
+                outcome,
+                UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount
+            )
+        {
+            #[cfg(target_os = "macos")]
+            block_on(mount_target.wait_for_capture(MACOS_CAPTURE_WAIT));
+            let (mount_target, drop_outcome) =
+                run_try_unmount_catching_panic(mount_target, UnmountConnection::Owned(live_conn));
+            finish_abandoned_outcome(mount_target, drop_outcome, &reads, true, session_failed);
+            return;
+        }
+        drop(live_conn);
+        finish_abandoned_outcome(
+            mount_target,
+            outcome,
+            &reads,
+            started_on_drop || dropped,
+            session_failed,
+        );
     } else {
         unmount_done.notify();
     }
@@ -702,6 +738,7 @@ fn finish_abandoned_outcome(
 struct UnmountAttemptPayload {
     mount_target: MountTarget,
     conn: UnmountConnection,
+    connection: Weak<FuseConnection>,
     control: Arc<OwnerControl>,
     unmount_done: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
@@ -727,6 +764,7 @@ fn spawn_unmount_attempt(
                 payload.control,
                 payload.unmount_done,
                 payload.reads,
+                payload.connection,
                 mount_target,
                 outcome,
                 payload.on_drop,
@@ -895,6 +933,7 @@ struct SessionOwner {
     unmount_done: Arc<async_notify::Notify>,
     in_flight_gen: Option<u64>,
     in_flight_on_drop: bool,
+    in_flight_automatic: bool,
     os_detached: bool,
     kernel_destroyed: bool,
     session_outcome: Option<IoResult<()>>,
@@ -910,10 +949,12 @@ impl SessionOwner {
                 self.mount_target = Some(mount_target);
                 let generation = self.in_flight_gen.take().unwrap_or(0);
                 let on_drop = self.in_flight_on_drop;
+                let automatic = self.in_flight_automatic;
                 self.in_flight_on_drop = false;
+                self.in_flight_automatic = false;
 
                 if self
-                    .handle_unmount_outcome(generation, on_drop, outcome)
+                    .handle_unmount_outcome(generation, on_drop, automatic, outcome)
                     .await
                 {
                     self.armed = false;
@@ -961,27 +1002,28 @@ impl SessionOwner {
                             state.requested_generation
                         };
                         let drop_conn = state.drop_live_connection.take();
-                        Some((generation, true, drop_conn))
+                        Some((generation, true, false, drop_conn))
                     } else if state.requested_generation > state.completed_generation {
-                        Some((state.requested_generation, false, None))
+                        Some((state.requested_generation, false, false, None))
                     } else if self.dispatch.is_none() && !state.committed {
                         state.requested_generation += 1;
-                        Some((state.requested_generation, false, None))
+                        Some((state.requested_generation, false, true, None))
                     } else {
                         None
                     }
                 };
 
-                if let Some((generation, on_drop, drop_conn)) = start {
+                if let Some((generation, on_drop, automatic, drop_conn)) = start {
                     if let Some((mount_target, outcome)) = self
-                        .start_unmount_attempt(generation, on_drop, drop_conn)
+                        .start_unmount_attempt(generation, on_drop, automatic, drop_conn)
                         .await
                     {
                         self.mount_target = Some(mount_target);
                         self.in_flight_gen = None;
                         self.in_flight_on_drop = false;
+                        self.in_flight_automatic = false;
                         if self
-                            .handle_unmount_outcome(generation, on_drop, outcome)
+                            .handle_unmount_outcome(generation, on_drop, automatic, outcome)
                             .await
                         {
                             self.armed = false;
@@ -1076,6 +1118,7 @@ impl SessionOwner {
         &mut self,
         generation: u64,
         on_drop: bool,
+        automatic: bool,
         drop_conn: Option<Arc<FuseConnection>>,
     ) -> Option<(MountTarget, UnmountOutcome)> {
         #[cfg(target_os = "macos")]
@@ -1083,21 +1126,28 @@ impl SessionOwner {
             target.wait_for_capture(MACOS_CAPTURE_WAIT).await;
         }
 
-        let mount_target = self.mount_target.take()?;
         let conn = if on_drop {
-            UnmountConnection::Owned(drop_conn.or_else(|| self.connection.upgrade()))
+            // Retain the connection across `stop_dispatch()` so the ownership probe still sees
+            // the live device, while `destroy` runs before the OS unmount (releasing any mount
+            // references held by the filesystem).
+            let live_conn = drop_conn.or_else(|| self.connection.upgrade());
+            self.stop_dispatch().await;
+            UnmountConnection::Owned(live_conn)
         } else {
             UnmountConnection::Live {
                 probe: self.connection.upgrade(),
                 weak: self.connection.clone(),
             }
         };
+        let mount_target = self.mount_target.take()?;
         self.in_flight_gen = Some(generation);
         self.in_flight_on_drop = on_drop;
+        self.in_flight_automatic = automatic;
 
         match spawn_unmount_attempt(UnmountAttemptPayload {
             mount_target,
             conn,
+            connection: self.connection.clone(),
             control: self.control.clone(),
             unmount_done: self.unmount_done.clone(),
             reads: self.reads.clone(),
@@ -1214,6 +1264,7 @@ impl SessionOwner {
         &mut self,
         generation: u64,
         started_on_drop: bool,
+        automatic: bool,
         outcome: UnmountOutcome,
     ) -> bool {
         match outcome {
@@ -1222,7 +1273,7 @@ impl SessionOwner {
                 self.finish_detached(generation, on_drop).await
             }
             UnmountOutcome::Refused(err) => {
-                self.handle_refusal(generation, started_on_drop, err, false, false)
+                self.handle_refusal(generation, started_on_drop, automatic, err, false, false)
                     .await
             }
             UnmountOutcome::UnknownOwnership {
@@ -1232,6 +1283,7 @@ impl SessionOwner {
                 self.handle_refusal(
                     generation,
                     started_on_drop,
+                    automatic,
                     err,
                     true,
                     unverifiable_dead_conn,
@@ -1245,6 +1297,7 @@ impl SessionOwner {
         &mut self,
         generation: u64,
         on_drop: bool,
+        automatic: bool,
         err: IoError,
         unknown_ownership: bool,
         unverifiable_dead_conn: bool,
@@ -1354,41 +1407,38 @@ impl SessionOwner {
             debug!(%err, "confirmed external unmount via FUSE_DESTROY");
             return self.finish_detached(generation, false).await;
         }
-        if unverifiable_dead_conn && !session_failed {
-            let explicit = self.control.lock_state().explicit_requested_generation >= generation;
-            if !explicit {
-                self.reads.close();
-                let reads_res = reads_exited_within(&self.reads, self.reader_exit_timeout).await;
-                debug!(
-                    %err,
-                    "skipping automatic unmount after clean disconnect without non-recyclable mount ID"
-                );
-                let waker = {
-                    let mut state = self.control.lock_state();
-                    state.committed = true;
-                    state.completed_generation = state.completed_generation.max(generation);
-                    if state.explicit_requested_generation >= generation {
-                        // An explicit `unmount()` joined this attempt while waiting for reads.
-                        // Keep its fail-closed ownership error separate from automatic cleanup
-                        // so cancelling `unmount()` and awaiting the handle still reflects the
-                        // automatic reader-exit outcome.
-                        state.unreported_explicit_error = Some((generation, err));
-                    }
-                    if let Err(reads_err) = reads_res {
-                        state.unreported_cleanup_error = Some((generation, reads_err));
-                        state.cleanup_failed = true;
-                    } else {
-                        state.unreported_cleanup_error = None;
-                        state.cleanup_failed = false;
-                    }
-                    state.poll_waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
+        if unverifiable_dead_conn && !session_failed && automatic {
+            self.reads.close();
+            let reads_res = reads_exited_within(&self.reads, self.reader_exit_timeout).await;
+            debug!(
+                %err,
+                "skipping automatic unmount after clean disconnect without non-recyclable mount ID"
+            );
+            let waker = {
+                let mut state = self.control.lock_state();
+                state.committed = true;
+                state.completed_generation = state.completed_generation.max(generation);
+                if state.explicit_requested_generation >= generation {
+                    // An explicit `unmount()` joined this automatic attempt (during the probe
+                    // or while waiting for reads). Keep its fail-closed ownership error separate
+                    // from automatic cleanup so cancelling `unmount()` and awaiting the handle
+                    // still reflects the automatic reader-exit outcome.
+                    state.unreported_explicit_error = Some((generation, err));
                 }
-                self.control.wake_handle.notify();
-                return false;
+                if let Err(reads_err) = reads_res {
+                    state.unreported_cleanup_error = Some((generation, reads_err));
+                    state.cleanup_failed = true;
+                } else {
+                    state.unreported_cleanup_error = None;
+                    state.cleanup_failed = false;
+                }
+                state.poll_waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
             }
+            self.control.wake_handle.notify();
+            return false;
         }
 
         // Dispatch already exited, so commit shutdown while keeping the owner alive for retries.
@@ -1504,11 +1554,26 @@ impl Drop for SessionOwner {
             return;
         }
 
-        // An OS unmount thread already took `mount_target`. Release `live_connection` so
-        // `/dev/fuse` can close immediately if `unmount(2)` is waiting for `FUSE_DESTROY`.
-        drop(live_connection);
-
         if let Some((mount_target, outcome)) = completed_in_flight {
+            if !self.in_flight_on_drop
+                && on_drop
+                && !matches!(
+                    outcome,
+                    UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount
+                )
+            {
+                // An explicit attempt was refused before the owner stopped with Drop pending:
+                // run one fallback Drop attempt with the retained connection for ownership check.
+                spawn_drop_teardown(FallbackTeardown {
+                    mount_target,
+                    live_connection,
+                    reads: self.reads.clone(),
+                    on_drop: true,
+                    session_failed,
+                });
+                return;
+            }
+            drop(live_connection);
             spawn_abandoned_outcome_finish(
                 mount_target,
                 outcome,
@@ -1516,7 +1581,13 @@ impl Drop for SessionOwner {
                 on_drop,
                 session_failed,
             );
+            return;
         }
+
+        // An OS unmount thread already took `mount_target` and has not published its result yet.
+        // Release `live_connection` so `/dev/fuse` can close immediately if `unmount(2)` is waiting
+        // for `FUSE_DESTROY`.
+        drop(live_connection);
     }
 }
 
@@ -1887,6 +1958,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             unmount_done: Arc::new(async_notify::Notify::new()),
             in_flight_gen: None,
             in_flight_on_drop: false,
+            in_flight_automatic: false,
             os_detached: false,
             kernel_destroyed: false,
             session_outcome: None,

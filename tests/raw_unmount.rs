@@ -293,7 +293,34 @@ async fn bounded_open(
 }
 
 async fn bounded_close(file: std::fs::File, wait: Duration, context: &str) {
-    bounded_fs_call("fuse-probe-close", wait, context, move || drop(file)).await;
+    let (handoff_tx, handoff_rx) = std::sync::mpsc::sync_channel::<std::fs::File>(1);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("fuse-probe-close".into())
+        .spawn(move || {
+            if let Ok(file) = handoff_rx.recv() {
+                drop(file);
+            }
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(_) => {
+            if let Err(std::sync::mpsc::SendError(file)) = handoff_tx.send(file) {
+                // Never synchronously close a potentially wedged FUSE fd on the test thread.
+                std::mem::forget(file);
+                panic!("{context}: close thread exited before receiving file");
+            }
+        }
+        Err(err) => {
+            // Never synchronously close a potentially wedged FUSE fd on the test thread.
+            std::mem::forget(file);
+            panic!("{context}: spawn probe close thread: {err}");
+        }
+    }
+    timeout(wait, done_rx)
+        .await
+        .unwrap_or_else(|_| panic!("{context} timed out after {wait:?}"))
+        .expect("probe close thread exited without sending");
 }
 
 /// Keeps a FUSE file descriptor off the test thread if a test unwinds (or a timed-out open drops
