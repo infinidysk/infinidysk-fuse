@@ -145,7 +145,7 @@ async fn notification_waiting_for_a_parent_lock_does_not_hold_back_replies() {
     let state = Arc::new(State::default());
     let mut options = MountOptions::default();
     options.fs_name("infinidysk-fuse-lock-cycle-test");
-    let handle = Session::new(options)
+    let mut handle = Session::new(options)
         .mount_with_unprivileged(GatedLookup(state.clone()), &root)
         .await
         .expect("explicitly requested kernel test requires working FUSE");

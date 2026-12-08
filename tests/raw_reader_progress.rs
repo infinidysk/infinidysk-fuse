@@ -534,7 +534,7 @@ mod tokio_matrix {
                 _dir,
                 _cleanup,
                 root,
-                handle,
+                mut handle,
                 runtime,
                 ..
             } = self;
@@ -926,7 +926,7 @@ mod async_io_matrix {
                 _dir,
                 _cleanup,
                 root,
-                handle,
+                mut handle,
                 ..
             } = self;
             let detached = may_be_detached(outcome);

@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::io::{self, IoSlice};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::Arc;
+use std::sync::Weak;
 
 use bytes::{Buf, Bytes};
 use zerocopy::IntoBytes;
@@ -26,16 +26,19 @@ use crate::raw::session::ResponseSender;
 /// failure or incomplete write returns an error and signals session teardown.
 /// Notifications never use the ordinary request-reply fallback.
 pub struct Notify {
-    sender: Arc<ResponseSender>,
+    sender: Weak<ResponseSender>,
 }
 
 impl Notify {
-    pub(crate) fn new(sender: Arc<ResponseSender>) -> Self {
+    pub(crate) fn new(sender: Weak<ResponseSender>) -> Self {
         Self { sender }
     }
 
     /// Send one notification and return the kernel write result.
     async fn notify(&mut self, kind: NotifyKind) -> io::Result<()> {
+        let Some(sender) = self.sender.upgrade() else {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        };
         match &kind {
             NotifyKind::Wakeup { kh } => {
                 let out_header = fuse_out_header {
@@ -46,7 +49,7 @@ impl Notify {
 
                 let wakeup_out = fuse_notify_poll_wakeup_out { kh: *kh };
 
-                self.sender
+                sender
                     .send_notification(&[
                         IoSlice::new(out_header.as_bytes()),
                         IoSlice::new(wakeup_out.as_bytes()),
@@ -67,7 +70,7 @@ impl Notify {
                     len: *len,
                 };
 
-                self.sender
+                sender
                     .send_notification(&[
                         IoSlice::new(out_header.as_bytes()),
                         IoSlice::new(invalid_inode_out.as_bytes()),
@@ -89,7 +92,7 @@ impl Notify {
                     _padding: 0,
                 };
 
-                self.sender
+                sender
                     .send_notification(&[
                         IoSlice::new(out_header.as_bytes()),
                         IoSlice::new(invalid_entry_out.as_bytes()),
@@ -118,7 +121,7 @@ impl Notify {
                     _padding: 0,
                 };
 
-                self.sender
+                sender
                     .send_notification(&[
                         IoSlice::new(out_header.as_bytes()),
                         IoSlice::new(delete_out.as_bytes()),
@@ -146,7 +149,7 @@ impl Notify {
                     _padding: 0,
                 };
 
-                self.sender
+                sender
                     .send_notification(&[
                         IoSlice::new(out_header.as_bytes()),
                         IoSlice::new(store_out.as_bytes()),
@@ -175,7 +178,7 @@ impl Notify {
                     _padding: 0,
                 };
 
-                self.sender
+                sender
                     .send_notification(&[
                         IoSlice::new(out_header.as_bytes()),
                         IoSlice::new(retrieve_out.as_bytes()),

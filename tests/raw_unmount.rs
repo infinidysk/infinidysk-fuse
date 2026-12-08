@@ -6,9 +6,10 @@
     feature = "unprivileged"
 ))]
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fmt::Debug;
 use std::num::NonZeroU32;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -131,11 +132,17 @@ async fn wait_for_drop_teardown(canonical_path: &Path) {
 }
 
 /// Fails INIT, which leaves a disconnected mount behind until someone unmounts it.
-struct FailingInit(Arc<Notify>);
+struct FailingInit {
+    init_called: Arc<Notify>,
+    gate: Option<Arc<Notify>>,
+}
 
 impl Filesystem for FailingInit {
     async fn init(&self, _: Request) -> Result<ReplyInit> {
-        self.0.notify_one();
+        self.init_called.notify_one();
+        if let Some(gate) = &self.gate {
+            gate.notified().await;
+        }
         Err(libc::EXDEV.into())
     }
 
@@ -252,13 +259,40 @@ async fn bounded_metadata(
         .expect("metadata probe thread exited without sending")
 }
 
+/// Pins `path` with an `O_PATH` descriptor so `fusermount3 -u` returns `EBUSY` without sending
+/// any FUSE request (safe even while `FUSE_INIT` is gated).
+fn open_mount_busy_fd(path: &Path) -> OwnedFd {
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("mount path has no NUL");
+    // SAFETY: `c_path` is NUL-terminated; `O_PATH` opens a mount reference without FUSE I/O.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    assert!(
+        raw_fd >= 0,
+        "open O_PATH on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `raw_fd` was just returned by `open` and is exclusively owned here.
+    unsafe { OwnedFd::from_raw_fd(raw_fd) }
+}
+
 /// Mounts [`FailingInit`] and returns once INIT reached it.
 async fn mount_failing(path: &Path) -> MountHandle {
     let init_called = Arc::new(Notify::new());
     let mut options = MountOptions::default();
     options.fs_name("infinidysk-fuse-unmount-test");
     let handle = Session::new(options)
-        .mount_with_unprivileged(FailingInit(init_called.clone()), path)
+        .mount_with_unprivileged(
+            FailingInit {
+                init_called: init_called.clone(),
+                gate: None,
+            },
+            path,
+        )
         .await
         .expect("explicitly requested kernel test requires working FUSE");
     timeout(WAIT, init_called.notified())
@@ -268,12 +302,36 @@ async fn mount_failing(path: &Path) -> MountHandle {
     handle
 }
 
+/// Mounts [`FailingInit`] gated before returning `EXDEV`, so the caller can pin the mount busy
+/// before the session exits and automatic cleanup runs.
+async fn mount_failing_gated(path: &Path) -> (MountHandle, Arc<Notify>) {
+    let init_called = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let mut options = MountOptions::default();
+    options.fs_name("infinidysk-fuse-unmount-test");
+    let handle = Session::new(options)
+        .mount_with_unprivileged(
+            FailingInit {
+                init_called: init_called.clone(),
+                gate: Some(gate.clone()),
+            },
+            path,
+        )
+        .await
+        .expect("explicitly requested kernel test requires working FUSE");
+    timeout(WAIT, init_called.notified())
+        .await
+        .expect("INIT within the timeout");
+    assert!(is_mounted(path));
+    (handle, gate)
+}
+
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn unmount_after_a_session_error_unmounts() {
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
-    let handle = mount_failing(&path).await;
+    let mut handle = mount_failing(&path).await;
 
     let err = timeout(WAIT, handle.unmount())
         .await
@@ -295,18 +353,60 @@ async fn unmount_after_a_session_error_unmounts() {
 
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
-async fn unmount_after_polled_session_error_handles_closed_descriptor() {
+async fn awaiting_handle_after_session_error_detaches_automatically() {
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
     let mut handle = mount_failing(&path).await;
 
-    // Wait for the session task to exit and drop `/dev/fuse` before calling `unmount()`.
+    let err = timeout(WAIT, &mut handle)
+        .await
+        .expect("session ends within the timeout")
+        .expect_err("init failed");
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
+
+    if has_statmount {
+        assert!(
+            !is_mounted(&path),
+            "automatic cleanup must detach dead mount before handle future resolves"
+        );
+        timeout(WAIT, handle.unmount())
+            .await
+            .expect("idempotent unmount within timeout")
+            .expect("idempotent unmount succeeds");
+    } else {
+        assert!(is_mounted(&path));
+        let err = timeout(WAIT, handle.unmount())
+            .await
+            .expect("unmount within timeout")
+            .expect_err("unmount fails closed on Linux < 6.8 after fd closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other, "{err}");
+        let path_for_unmount = path.clone();
+        tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
+            .await
+            .unwrap();
+        assert!(!is_mounted(&path));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn unmount_after_polled_session_error_handles_closed_descriptor() {
+    let (_directory, path) = temp_mount_dir();
+    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let (mut handle, gate) = mount_failing_gated(&path).await;
+
+    // Pin the mount so automatic cleanup hits EBUSY and leaves the failed mount attached while
+    // the session exits and drops `/dev/fuse`.
+    let busy_fd = open_mount_busy_fd(&path);
+    gate.notify_one();
+
     let err = timeout(WAIT, &mut handle)
         .await
         .expect("session ends within the timeout")
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
     assert!(is_mounted(&path));
+    drop(busy_fd);
 
     let unmount_result = timeout(WAIT, handle.unmount())
         .await
@@ -332,7 +432,11 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
     let (_directory, canonical_path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&canonical_path);
     let _ = installed_drop_teardown_tracker();
-    let mut handle = mount_failing(&canonical_path).await;
+    let (mut handle, gate) = mount_failing_gated(&canonical_path).await;
+
+    // Pin the mount across automatic cleanup so dropping the handle performs the final cleanup.
+    let busy_fd = open_mount_busy_fd(&canonical_path);
+    gate.notify_one();
 
     let err = timeout(WAIT, &mut handle)
         .await
@@ -340,6 +444,7 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
     assert!(is_mounted(&canonical_path));
+    drop(busy_fd);
 
     drop(handle);
     timeout(WAIT, wait_for_drop_teardown(&canonical_path))
@@ -358,12 +463,27 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
 }
 
 /// Filesystem whose `init` waits for `gate` (when set) and serves a regular file at `probe`
-/// while counting lookups.
-#[derive(Default)]
+/// while counting lookups and `destroy` calls.
 struct ProbeFs {
     init_gate: Option<Arc<Notify>>,
     ready: Arc<Notify>,
     lookups: Arc<AtomicUsize>,
+    destroy_calls: Arc<AtomicUsize>,
+    notifier: Arc<Mutex<Option<infinidysk_fuse::notify::Notify>>>,
+    entry_ttl: Duration,
+}
+
+impl Default for ProbeFs {
+    fn default() -> Self {
+        Self {
+            init_gate: None,
+            ready: Arc::new(Notify::new()),
+            lookups: Arc::new(AtomicUsize::new(0)),
+            destroy_calls: Arc::new(AtomicUsize::new(0)),
+            notifier: Arc::new(Mutex::new(None)),
+            entry_ttl: Duration::from_secs(1),
+        }
+    }
 }
 
 fn probe_file_attr() -> FileAttr {
@@ -414,11 +534,14 @@ impl Filesystem for ProbeFs {
         ))
     }
 
-    async fn ready(&self, _: infinidysk_fuse::notify::Notify) {
+    async fn ready(&self, notify: infinidysk_fuse::notify::Notify) {
+        *self.notifier.lock().expect("probe notifier mutex") = Some(notify);
         self.ready.notify_one();
     }
 
-    async fn destroy(&self, _: Request) {}
+    async fn destroy(&self, _: Request) {
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+    }
 
     async fn getattr(&self, _: Request, inode: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
         let attr = match inode {
@@ -427,7 +550,7 @@ impl Filesystem for ProbeFs {
             _ => return Err(libc::ENOENT.into()),
         };
         Ok(ReplyAttr {
-            ttl: Duration::from_secs(1),
+            ttl: self.entry_ttl,
             attr,
         })
     }
@@ -436,12 +559,23 @@ impl Filesystem for ProbeFs {
         if parent == 1 && name == "probe" {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             return Ok(ReplyEntry {
-                ttl: Duration::from_secs(1),
+                ttl: self.entry_ttl,
                 attr: probe_file_attr(),
                 generation: 0,
             });
         }
         Err(libc::ENOENT.into())
+    }
+
+    async fn open(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
+        if inode == 2 {
+            return Ok(ReplyOpen { fh: 1, flags: 0 });
+        }
+        Err(libc::ENOENT.into())
+    }
+
+    async fn release(&self, _: Request, _: Inode, _: u64, _: u32, _: u64, _: bool) -> Result<()> {
+        Ok(())
     }
 
     #[cfg(feature = "file-lock")]
@@ -569,11 +703,15 @@ fn supports_unique_mount_id_and_statmount(_path: &Path) -> bool {
 }
 
 /// Panics in INIT without sending a reply, so only closing `/dev/fuse` wakes pending kernel access.
-struct PanickingInit(Arc<Notify>);
+struct PanickingInit {
+    init_called: Arc<Notify>,
+    gate: Arc<Notify>,
+}
 
 impl Filesystem for PanickingInit {
     async fn init(&self, _: Request) -> Result<ReplyInit> {
-        self.0.notify_one();
+        self.init_called.notify_one();
+        self.gate.notified().await;
         panic!("init panic for regression test");
     }
 
@@ -677,7 +815,7 @@ async fn mount_identity_capture_does_not_block_before_init() {
     options.fs_name("infinidysk-fuse-pre-init-capture");
 
     // Mount (including identity capture) must return while `init` is still blocked on `gate`.
-    let handle = timeout(
+    let mut handle = timeout(
         WAIT,
         Session::new(options).mount_with_unprivileged(fs, &path),
     )
@@ -706,7 +844,7 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
     let ready_a = fs_a.ready.clone();
     let mut opts_a = MountOptions::default();
     opts_a.fs_name("infinidysk-fuse-mount-a");
-    let handle_a = Session::new(opts_a)
+    let mut handle_a = Session::new(opts_a)
         .mount_with_unprivileged(fs_a, &path)
         .await
         .expect("mount A");
@@ -724,7 +862,7 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
     let lookups_b = fs_b.lookups.clone();
     let mut opts_b = MountOptions::default();
     opts_b.fs_name("infinidysk-fuse-mount-b");
-    let handle_b = Session::new(opts_b)
+    let mut handle_b = Session::new(opts_b)
         .mount_with_unprivileged(fs_b, &path)
         .await
         .expect("mount B");
@@ -767,12 +905,18 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
     let (_directory, path) = temp_mount_dir();
     let _ = installed_drop_teardown_tracker();
 
-    let mut handle_a = mount_failing(&path).await;
+    let (mut handle_a, gate_a) = mount_failing_gated(&path).await;
+    // Pin A while INIT fails so automatic cleanup hits EBUSY and drop(handle_a) runs against B.
+    let busy_fd = open_mount_busy_fd(&path);
+    gate_a.notify_one();
+
     let err = timeout(WAIT, &mut handle_a)
         .await
         .expect("session A ends within timeout")
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
+    assert!(is_mounted(&path));
+    drop(busy_fd);
 
     // Externally unmount failed A, then mount working B at the same path.
     let path_for_unmount = path.clone();
@@ -786,14 +930,13 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
     let lookups_b = fs_b.lookups.clone();
     let mut opts_b = MountOptions::default();
     opts_b.fs_name("infinidysk-fuse-mount-b-drop");
-    let handle_b = Session::new(opts_b)
+    let mut handle_b = Session::new(opts_b)
         .mount_with_unprivileged(fs_b, &path)
         .await
         .expect("mount B");
     timeout(WAIT, ready_b.notified()).await.expect("B ready");
 
-    // Wait for A's drop cleanup completion event (covers both dedicated-thread and runtime
-    // fallback paths) before verifying replacement B.
+    // Wait for A's drop cleanup completion event before verifying replacement B.
     drop(handle_a);
     timeout(WAIT, wait_for_drop_teardown(&path))
         .await
@@ -827,16 +970,26 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
 
     let init_called = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
     let mut options = MountOptions::default();
     options.fs_name("infinidysk-fuse-init-panic");
     let mut handle = Session::new(options)
-        .mount_with_unprivileged(PanickingInit(init_called.clone()), &path)
+        .mount_with_unprivileged(
+            PanickingInit {
+                init_called: init_called.clone(),
+                gate: gate.clone(),
+            },
+            &path,
+        )
         .await
         .expect("explicitly requested kernel test requires working FUSE");
 
     timeout(WAIT, init_called.notified())
         .await
         .expect("INIT within timeout");
+    let busy_fd = open_mount_busy_fd(&path);
+    gate.notify_one();
+
     let err = timeout(WAIT, &mut handle)
         .await
         .expect("panicking session ends within timeout")
@@ -844,8 +997,8 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
     assert_eq!(err.kind(), std::io::ErrorKind::Other, "{err}");
     assert!(is_mounted(&path));
 
-    // Even while `handle` is still retained, the session has closed `/dev/fuse` so mount access
-    // must fail promptly instead of hanging.
+    // Even while `handle` is still retained and the mount stays attached, the session has closed
+    // `/dev/fuse` so mount access must fail promptly instead of hanging.
     let access = bounded_metadata(
         path.join("probe"),
         WAIT,
@@ -856,6 +1009,7 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
         access.is_err(),
         "accessing an aborted mount must fail promptly"
     );
+    drop(busy_fd);
 
     let unmount_result = timeout(WAIT, handle.unmount())
         .await
@@ -872,4 +1026,96 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
             .unwrap();
     }
     assert!(!is_mounted(&path));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
+    let (_directory, path) = temp_mount_dir();
+    let fs = ProbeFs {
+        entry_ttl: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let ready = fs.ready.clone();
+    let lookups = fs.lookups.clone();
+    let destroy_calls = fs.destroy_calls.clone();
+    let notifier = fs.notifier.clone();
+
+    let mut options = MountOptions::default();
+    options.fs_name("infinidysk-fuse-busy-retry");
+    let mut handle = Session::new(options)
+        .mount_with_unprivileged(fs, &path)
+        .await
+        .expect("explicitly requested kernel test requires working FUSE");
+    timeout(WAIT, ready.notified()).await.expect("fs ready");
+    let notify = notifier
+        .lock()
+        .expect("probe notifier mutex")
+        .clone()
+        .expect("ready stores notifier");
+
+    // Hold a file open inside the mount so unmount hits EBUSY, while priming the dentry cache.
+    let probe_path = path.join("probe");
+    let busy_file = tokio::task::spawn_blocking({
+        let probe_path = probe_path.clone();
+        move || std::fs::File::open(probe_path)
+    })
+    .await
+    .expect("open probe task")
+    .expect("open probe file");
+    let lookups_before = lookups.load(Ordering::SeqCst);
+    assert!(lookups_before >= 1, "opening probe must perform a lookup");
+
+    // Unmount fails with EBUSY; mount stays attached and `destroy` has not run.
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("busy unmount within timeout")
+        .expect_err("busy mount must refuse unmount");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+    assert!(is_mounted(&path), "mount must stay attached after EBUSY");
+    assert_eq!(
+        destroy_calls.load(Ordering::SeqCst),
+        0,
+        "busy refusal must not call destroy"
+    );
+
+    // Notifications and fresh lookups keep working after the busy refusal.
+    timeout(WAIT, notify.invalid_entry(1, "probe".into()))
+        .await
+        .expect("invalid_entry within timeout")
+        .expect("invalid_entry succeeds after EBUSY");
+    let meta = bounded_metadata(
+        probe_path,
+        WAIT,
+        "fresh lookup after EBUSY and invalidation",
+    )
+    .await
+    .expect("fresh lookup succeeds after EBUSY");
+    assert!(meta.is_file());
+    assert!(
+        lookups.load(Ordering::SeqCst) > lookups_before,
+        "invalidation must force a fresh lookup after EBUSY"
+    );
+
+    // Release the busy file off the async worker and retry on the same handle.
+    tokio::task::spawn_blocking(move || drop(busy_file))
+        .await
+        .expect("close busy file task");
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("retry unmount within timeout")
+        .expect("retry unmount succeeds on the same handle");
+    assert!(!is_mounted(&path));
+    assert_eq!(
+        destroy_calls.load(Ordering::SeqCst),
+        1,
+        "destroy must run exactly once"
+    );
+
+    // A further unmount on the detached handle is an idempotent no-op.
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount within timeout")
+        .expect("idempotent unmount succeeds");
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
 }

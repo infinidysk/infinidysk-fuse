@@ -247,7 +247,7 @@ fn linux_helper_mount_read_benchmark() {
     options
         .fs_name("infinidysk-read-bench")
         .custom_options("max_read=1048576");
-    let handle = runtime
+    let mut handle = runtime
         .block_on(Session::new(options).mount_with_unprivileged(SharedBenchFs(fs.clone()), &root))
         .expect("explicitly requested benchmark requires working Linux FUSE");
     if let Err(err) = ready_rx.recv_timeout(READY_TIMEOUT) {

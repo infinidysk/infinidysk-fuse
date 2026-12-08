@@ -176,6 +176,11 @@ impl FuseConnection {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn unmount_notify(&self) -> Arc<Notify> {
+        self.unmount_notify.clone()
+    }
+
     /// The current or next `read_vectored` returns `None`, which ends dispatch.
     pub(crate) fn shut_down(&self) {
         self.reads.close();

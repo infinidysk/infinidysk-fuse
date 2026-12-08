@@ -13,7 +13,7 @@ use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 use std::process::ExitStatus;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
@@ -59,6 +59,30 @@ pub(crate) enum UnmountOutcome {
     },
 }
 
+/// Connection handle supplied to one [`MountTarget::try_unmount`] attempt.
+#[derive(Debug)]
+pub(crate) enum UnmountConnection {
+    /// Live session unmount: upgrades the weak handle only across the brief ownership probe and
+    /// drops the temporary `Arc` before calling the OS unmount syscall. That keeps `Session` as
+    /// the sole strong owner of `/dev/fuse`, so a busy refusal leaves dispatch live and a
+    /// successful unmount closes `/dev/fuse` right after `destroy` (waking FreeBSD and macOS
+    /// `FUSE_DESTROY` waiters without hanging until `daemon_timeout`).
+    Live(Weak<FuseConnection>),
+    /// Drop or runtime-shutdown fallback: holds a strong handle across the ownership probe so a
+    /// stopping runtime cannot close `/dev/fuse` prematurely, then drops it at the
+    /// platform-appropriate point before or after the OS unmount syscall.
+    Owned(Option<Arc<FuseConnection>>),
+}
+
+impl UnmountConnection {
+    fn upgrade_for_probe(&self) -> Option<Arc<FuseConnection>> {
+        match self {
+            Self::Live(weak) => weak.upgrade(),
+            Self::Owned(arc) => arc.clone(),
+        }
+    }
+}
+
 /// Target for OS unmount and ownership verification.
 #[derive(Debug)]
 pub(crate) enum MountTarget {
@@ -76,15 +100,12 @@ impl MountTarget {
         }
     }
 
-    pub(crate) fn try_unmount(
-        &self,
-        live_connection: Option<Arc<FuseConnection>>,
-    ) -> UnmountOutcome {
+    pub(crate) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
         match self {
-            MountTarget::Os(os) => os.try_unmount(live_connection),
+            MountTarget::Os(os) => os.try_unmount(conn),
             #[cfg(test)]
             MountTarget::Mock(mock) => {
-                drop(live_connection);
+                drop(conn);
                 mock.try_unmount()
             }
         }
@@ -155,8 +176,8 @@ impl OsMount {
         }
     }
 
-    fn try_unmount(&self, live_connection: Option<Arc<FuseConnection>>) -> UnmountOutcome {
-        self.inner.try_unmount(live_connection)
+    fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+        self.inner.try_unmount(conn)
     }
 
     #[cfg(target_os = "macos")]
@@ -802,17 +823,16 @@ mod linux {
     use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use tracing::warn;
 
     #[cfg(feature = "unprivileged")]
     use super::classify_fusermount3_failure;
     use super::{
-        LinuxIdentity, LinuxPathStat, LinuxPreMount, LinuxStatStrategy, MountProbe, UnmountOutcome,
-        capture_linux_with, parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id,
-        parse_mountinfo_dev_for_mnt_id, probe_linux_with, select_linux_pre_mount_with,
-        stat_linux_capture_with,
+        LinuxIdentity, LinuxPathStat, LinuxPreMount, LinuxStatStrategy, MountProbe,
+        UnmountConnection, UnmountOutcome, capture_linux_with, parse_fdinfo_fuse_connection,
+        parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with,
+        select_linux_pre_mount_with, stat_linux_capture_with,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -940,14 +960,14 @@ mod linux {
             )
         }
 
-        pub(super) fn try_unmount(
-            &self,
-            live_connection: Option<Arc<FuseConnection>>,
-        ) -> UnmountOutcome {
-            let fuse_fd = live_connection
-                .as_deref()
-                .and_then(FuseConnection::as_fd_opt);
-            match self.probe(fuse_fd) {
+        fn probe_with_conn(&self, conn: &UnmountConnection) -> MountProbe {
+            let live = conn.upgrade_for_probe();
+            let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
+            self.probe(fuse_fd)
+        }
+
+        pub(super) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+            match self.probe_with_conn(&conn) {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
@@ -965,13 +985,13 @@ mod linux {
 
             #[cfg(feature = "unprivileged")]
             if self.unprivileged {
-                return self.unmount_fusermount3(fuse_fd);
+                return self.unmount_fusermount3(&conn);
             }
 
-            self.unmount_direct(fuse_fd)
+            self.unmount_direct(&conn)
         }
 
-        fn unmount_direct(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
+        fn unmount_direct(&self, conn: &UnmountConnection) -> UnmountOutcome {
             let c_path = match CString::new(self.path.as_os_str().as_bytes()) {
                 Ok(p) => p,
                 Err(err) => {
@@ -990,7 +1010,7 @@ mod linux {
 
             let err = io::Error::last_os_error();
             if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT))
-                && self.probe(fuse_fd) == MountProbe::ConfirmedExternalUnmount
+                && self.probe_with_conn(conn) == MountProbe::ConfirmedExternalUnmount
             {
                 return UnmountOutcome::ConfirmedExternalUnmount;
             }
@@ -998,7 +1018,7 @@ mod linux {
         }
 
         #[cfg(feature = "unprivileged")]
-        fn unmount_fusermount3(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
+        fn unmount_fusermount3(&self, conn: &UnmountConnection) -> UnmountOutcome {
             let binary = match find_fusermount3() {
                 Ok(b) => b,
                 Err(err) => return UnmountOutcome::Refused(err),
@@ -1020,7 +1040,7 @@ mod linux {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let classified = classify_fusermount3_failure(output.status, &stderr);
             if classified.raw_os_error() != Some(libc::EBUSY)
-                && self.probe(fuse_fd) == MountProbe::ConfirmedExternalUnmount
+                && self.probe_with_conn(conn) == MountProbe::ConfirmedExternalUnmount
             {
                 return UnmountOutcome::ConfirmedExternalUnmount;
             }
@@ -1247,13 +1267,12 @@ mod freebsd {
     use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use tracing::warn;
 
     use super::{
-        FreeBsdMountEntry, UnmountOutcome, capture_freebsd_with, classify_freebsd_unmount,
-        is_freebsd_fuse_fstype, probe_freebsd_with,
+        FreeBsdMountEntry, UnmountConnection, UnmountOutcome, capture_freebsd_with,
+        classify_freebsd_unmount, is_freebsd_fuse_fstype, probe_freebsd_with,
     };
     use crate::raw::connection::FuseConnection;
 
@@ -1296,40 +1315,40 @@ mod freebsd {
             }
         }
 
-        pub(super) fn try_unmount(
-            &self,
-            live_connection: Option<Arc<FuseConnection>>,
-        ) -> UnmountOutcome {
-            let fsid = match probe_freebsd_with(
-                self.fsid,
-                self.path.as_os_str().as_bytes(),
-                || {
-                    all_mounts().map(|mounts| {
-                        mounts
-                            .into_iter()
-                            .map(|entry| FreeBsdMountEntry {
-                                fstype: cstr_bytes(&entry.f_fstypename).to_vec(),
-                                path: cstr_bytes(&entry.f_mntonname).to_vec(),
-                                fsid: fsid_val(entry.f_fsid),
-                            })
-                            .collect()
-                    })
-                },
-                || match live_connection
-                    .as_deref()
-                    .and_then(FuseConnection::as_fd_opt)
-                {
-                    Some(fd) => kevent_is_dead(fd),
-                    None => Ok(true),
-                },
-            ) {
-                Ok(fsid) => fsid,
-                Err(outcome) => return outcome,
+        pub(super) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+            let fsid = {
+                let live = conn.upgrade_for_probe();
+                match probe_freebsd_with(
+                    self.fsid,
+                    self.path.as_os_str().as_bytes(),
+                    || {
+                        all_mounts().map(|mounts| {
+                            mounts
+                                .into_iter()
+                                .map(|entry| FreeBsdMountEntry {
+                                    fstype: cstr_bytes(&entry.f_fstypename).to_vec(),
+                                    path: cstr_bytes(&entry.f_mntonname).to_vec(),
+                                    fsid: fsid_val(entry.f_fsid),
+                                })
+                                .collect()
+                        })
+                    },
+                    || match live.as_deref().and_then(FuseConnection::as_fd_opt) {
+                        Some(fd) => kevent_is_dead(fd),
+                        None => Ok(true),
+                    },
+                ) {
+                    Ok(fsid) => fsid,
+                    Err(outcome) => return outcome,
+                }
             };
 
-            // Drop `/dev/fuse` before `unmount(MNT_BYFSID)` so `fdata_dtor` marks the session
-            // dead and `fuse_vfsop_unmount` skips waiting `daemon_timeout` for `FUSE_DESTROY`.
-            drop(live_connection);
+            // Drop our connection handle before `unmount(MNT_BYFSID)`:
+            // - For `Live`, only the `Weak` drops so `Session` stays live on `EBUSY` and closes
+            //   `/dev/fuse` immediately after `FUSE_DESTROY` -> `destroy` on success.
+            // - For `Owned`, dropping the `Arc` closes `/dev/fuse` so `fdata_dtor` marks the
+            //   session dead and `fuse_vfsop_unmount` skips waiting `daemon_timeout`.
+            drop(conn);
 
             classify_freebsd_unmount(unmount_by_fsid(fsid))
         }
@@ -1512,7 +1531,7 @@ mod macos {
     use tracing::warn;
 
     use super::{
-        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, UnmountOutcome,
+        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, UnmountConnection, UnmountOutcome,
         classify_macos_helper_failure, diff_unique_fsid, probe_macos_with,
     };
     use crate::raw::connection::{FuseConnection, Slot, wait_slot_timeout};
@@ -1884,48 +1903,46 @@ mod macos {
             }
         }
 
-        pub(super) fn try_unmount(
-            &self,
-            live_connection: Option<Arc<FuseConnection>>,
-        ) -> UnmountOutcome {
-            let fuse_fd = live_connection
-                .as_deref()
-                .and_then(FuseConnection::as_fd_opt);
-            let fsid = match self.resolve_identity(fuse_fd) {
-                MacOsResolution::HelperFailedNotMounted(helper_err) => {
-                    return UnmountOutcome::Refused(helper_err);
-                }
-                MacOsResolution::UnknownWithHelperError(helper_err) => {
-                    return UnmountOutcome::UnknownOwnership {
-                        err: helper_err,
-                        unverifiable_dead_conn: false,
-                    };
-                }
-                MacOsResolution::Probe(MountProbe::ConfirmedExternalUnmount) => {
-                    return UnmountOutcome::ConfirmedExternalUnmount;
-                }
-                MacOsResolution::Probe(MountProbe::Unknown {
-                    reason,
-                    unverifiable_dead_conn,
-                }) => {
-                    return UnmountOutcome::UnknownOwnership {
-                        err: io::Error::other(reason),
+        pub(super) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+            let fsid = {
+                let live = conn.upgrade_for_probe();
+                let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
+                match self.resolve_identity(fuse_fd) {
+                    MacOsResolution::HelperFailedNotMounted(helper_err) => {
+                        return UnmountOutcome::Refused(helper_err);
+                    }
+                    MacOsResolution::UnknownWithHelperError(helper_err) => {
+                        return UnmountOutcome::UnknownOwnership {
+                            err: helper_err,
+                            unverifiable_dead_conn: false,
+                        };
+                    }
+                    MacOsResolution::Probe(MountProbe::ConfirmedExternalUnmount) => {
+                        return UnmountOutcome::ConfirmedExternalUnmount;
+                    }
+                    MacOsResolution::Probe(MountProbe::Unknown {
+                        reason,
                         unverifiable_dead_conn,
-                    };
+                    }) => {
+                        return UnmountOutcome::UnknownOwnership {
+                            err: io::Error::other(reason),
+                            unverifiable_dead_conn,
+                        };
+                    }
+                    MacOsResolution::Probe(MountProbe::StillOurs) => {
+                        return UnmountOutcome::UnknownOwnership {
+                            err: io::Error::other("unexpected macFUSE probe state"),
+                            unverifiable_dead_conn: false,
+                        };
+                    }
+                    MacOsResolution::StillOurs(fsid) => fsid,
                 }
-                MacOsResolution::Probe(MountProbe::StillOurs) => {
-                    return UnmountOutcome::UnknownOwnership {
-                        err: io::Error::other("unexpected macFUSE probe state"),
-                        unverifiable_dead_conn: false,
-                    };
-                }
-                MacOsResolution::StillOurs(fsid) => fsid,
             };
 
-            // Drop our Arc<FuseConnection> before calling `unmount(2)` so `/dev/macfuse*` closes
-            // immediately (or right after a blocked reader receives `FUSE_DESTROY`), avoiding a
-            // `daemon_timeout` hang inside `fuse_vfsop_unmount`.
-            drop(live_connection);
+            // Drop our connection handle before `unmount(2)` so no extra `Arc<FuseConnection>`
+            // delays closing `/dev/macfuse*` once `Session` finishes `destroy` (or immediately on
+            // drop fallback), while keeping `Session` live on `EBUSY`.
+            drop(conn);
 
             match mount::unmount(&self.path, MntFlags::empty()) {
                 Ok(()) => UnmountOutcome::Unmounted,
@@ -2931,7 +2948,7 @@ mod tests {
             "wait_for_capture must populate MacOsIdentity before returning"
         );
         handle.join().expect("writer thread");
-        match mount.try_unmount(None) {
+        match mount.try_unmount(super::UnmountConnection::Owned(None)) {
             UnmountOutcome::Refused(err) => {
                 assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
             }
@@ -2947,7 +2964,7 @@ mod tests {
         });
         let unknown_mount =
             MacOsMount::new(PathBuf::from("/tmp/nonexistent-fuse-test"), unknown_slot);
-        match unknown_mount.try_unmount(None) {
+        match unknown_mount.try_unmount(super::UnmountConnection::Owned(None)) {
             UnmountOutcome::UnknownOwnership {
                 err,
                 unverifiable_dead_conn: false,
@@ -2997,6 +3014,9 @@ mod tests {
         let (ours, mut peer) = UnixStream::pair().expect("socketpair");
         peer.write_all(b"ping").expect("write ping");
         assert!(!is_macos_device_dead(ours.as_fd()).expect("poll alive socket"));
+        // Shut down explicitly before drop so a concurrent test's `fork()` before `exec()`
+        // cannot temporarily keep `peer` open across `FD_CLOEXEC`.
+        let _ = peer.shutdown(std::net::Shutdown::Both);
         drop(peer);
         assert!(is_macos_device_dead(ours.as_fd()).expect("poll closed socket"));
     }

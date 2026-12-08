@@ -143,7 +143,7 @@ fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
 
     watchdog("mount and unmount", || {
         runtime.block_on(async {
-            let handle = mount_idle(Idle::default(), directory.path()).await;
+            let mut handle = mount_idle(Idle::default(), directory.path()).await;
             handle.unmount().await.expect("unmount");
         })
     });
@@ -221,7 +221,7 @@ fn cancelled_unmount_still_unmounts() {
             let fs = Idle {
                 hold: Some(hold.clone()),
             };
-            let handle = mount_idle(fs, directory.path()).await;
+            let mut handle = mount_idle(fs, directory.path()).await;
             timeout(Duration::from_millis(200), handle.unmount())
                 .await
                 .expect_err("destroy is held, so the unmount cannot finish yet");

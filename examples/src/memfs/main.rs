@@ -927,10 +927,8 @@ async fn main() {
             .unwrap()
     };
 
-    let handle = &mut mount_handle;
-
     tokio::select! {
-        res = handle => res.unwrap(),
+        res = &mut mount_handle => res.unwrap(),
         _ = signal::ctrl_c() => {
             mount_handle.unmount().await.unwrap()
         }
