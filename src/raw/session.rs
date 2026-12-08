@@ -110,6 +110,7 @@ impl MountHandle {
                     state.explicit_requested_generation.max(generation);
                 generation
             } else {
+                state.unreported_explicit_error = None;
                 state.unreported_cleanup_error = None;
                 state.requested_generation += 1;
                 let generation = state.requested_generation;
@@ -128,6 +129,13 @@ impl MountHandle {
                 if state.completed_generation >= target_gen {
                     if let Some(err) = state.unreported_session_error.take() {
                         if state
+                            .unreported_explicit_error
+                            .as_ref()
+                            .is_some_and(|(generation, _)| *generation >= target_gen)
+                        {
+                            state.unreported_explicit_error = None;
+                        }
+                        if state
                             .unreported_cleanup_error
                             .as_ref()
                             .is_some_and(|(generation, _)| *generation >= target_gen)
@@ -135,6 +143,12 @@ impl MountHandle {
                             state.unreported_cleanup_error = None;
                         }
                         return Err(err);
+                    }
+                    if let Some((generation, err)) = state.unreported_explicit_error.take() {
+                        if generation >= target_gen {
+                            return Err(err);
+                        }
+                        state.unreported_explicit_error = Some((generation, err));
                     }
                     if let Some((generation, err)) = state.unreported_cleanup_error.take() {
                         if generation >= target_gen {
@@ -551,6 +565,9 @@ struct ControlState {
     session_failed: bool,
     cleanup_failed: bool,
     unreported_session_error: Option<IoError>,
+    /// Refusal from a live explicit `MountHandle::unmount()` kept separate from automatic cleanup
+    /// status so a subsequent clean disconnect cannot overwrite it before the caller observes it.
+    unreported_explicit_error: Option<(u64, IoError)>,
     unreported_cleanup_error: Option<(u64, IoError)>,
     polled_to_completion: bool,
     poll_waker: Option<Waker>,
@@ -561,6 +578,7 @@ struct ControlState {
 }
 
 fn take_detached_outcome(state: &mut ControlState) -> IoResult<()> {
+    state.unreported_explicit_error = None;
     if let Some(err) = state.unreported_session_error.take() {
         state.unreported_cleanup_error = None;
         return Err(err);
@@ -573,7 +591,11 @@ fn take_detached_outcome(state: &mut ControlState) -> IoResult<()> {
 
 fn take_abandoned_outcome(state: &mut ControlState) -> IoResult<()> {
     if let Some(err) = state.unreported_session_error.take() {
+        state.unreported_explicit_error = None;
         state.unreported_cleanup_error = None;
+        return Err(err);
+    }
+    if let Some((_, err)) = state.unreported_explicit_error.take() {
         return Err(err);
     }
     if let Some((_, err)) = state.unreported_cleanup_error.take() {
@@ -692,7 +714,7 @@ struct UnmountAttemptPayload {
 fn spawn_unmount_attempt(
     payload: UnmountAttemptPayload,
 ) -> Result<(), (MountTarget, UnmountConnection, IoError)> {
-    let (handoff, received) = std::sync::mpsc::sync_channel::<UnmountAttemptPayload>(0);
+    let (handoff, received) = std::sync::mpsc::sync_channel::<UnmountAttemptPayload>(1);
     let spawned = std::thread::Builder::new()
         .name("fuse-unmount".into())
         .spawn(move || {
@@ -732,7 +754,7 @@ struct FallbackTeardown {
 }
 
 fn spawn_drop_teardown(payload: FallbackTeardown) {
-    let (handoff, received) = std::sync::mpsc::sync_channel::<FallbackTeardown>(0);
+    let (handoff, received) = std::sync::mpsc::sync_channel::<FallbackTeardown>(1);
     let spawned = std::thread::Builder::new()
         .name("fuse-teardown".into())
         .spawn(move || {
@@ -782,7 +804,7 @@ fn spawn_abandoned_outcome_finish(
         return;
     }
 
-    let (handoff, received) = std::sync::mpsc::sync_channel::<(MountTarget, UnmountOutcome)>(0);
+    let (handoff, received) = std::sync::mpsc::sync_channel::<(MountTarget, UnmountOutcome)>(1);
     let spawned = std::thread::Builder::new()
         .name("fuse-teardown".into())
         .spawn(move || {
@@ -1146,6 +1168,7 @@ impl SessionOwner {
             let reads_ok = match reads_res {
                 Ok(()) => {
                     state.detached = true;
+                    state.unreported_explicit_error = None;
                     state.unreported_cleanup_error = None;
                     state.cleanup_failed = false;
                     true
@@ -1200,13 +1223,14 @@ impl SessionOwner {
                 self.finish_detached(generation, on_drop).await
             }
             UnmountOutcome::Refused(err) => {
-                self.handle_refusal(generation, on_drop, err, false).await
+                self.handle_refusal(generation, on_drop, err, false, false)
+                    .await
             }
             UnmountOutcome::UnknownOwnership {
                 err,
                 unverifiable_dead_conn,
             } => {
-                self.handle_refusal(generation, on_drop, err, unverifiable_dead_conn)
+                self.handle_refusal(generation, on_drop, err, true, unverifiable_dead_conn)
                     .await
             }
         }
@@ -1217,6 +1241,7 @@ impl SessionOwner {
         generation: u64,
         on_drop: bool,
         err: IoError,
+        unknown_ownership: bool,
         unverifiable_dead_conn: bool,
     ) -> bool {
         if on_drop {
@@ -1231,6 +1256,14 @@ impl SessionOwner {
                 let session_failed = session_err.is_some() || state.session_failed;
                 (session_err, session_failed)
             };
+
+            if unknown_ownership && !session_failed && self.kernel_destroyed {
+                debug!(
+                    %err,
+                    "confirmed external unmount via FUSE_DESTROY on drop"
+                );
+                return self.finish_detached(generation, true).await;
+            }
 
             let ok = if unverifiable_dead_conn {
                 if session_failed {
@@ -1294,16 +1327,16 @@ impl SessionOwner {
             {
                 let mut state = self.control.lock_state();
                 state.completed_generation = state.completed_generation.max(generation);
-                state.unreported_cleanup_error = Some((generation, err));
+                state.unreported_explicit_error = Some((generation, err));
             }
             self.control.wake_handle.notify();
             return false;
         }
 
-        // Dispatch already exited. Distinguish three cases when ownership is unverifiable only
-        // because the connection died on a host without unique mount IDs:
+        // Dispatch already exited. Distinguish three cases when ownership could not be verified:
         // 1. Kernel sent `FUSE_DESTROY` and the session ended cleanly (FreeBSD/macOS external
-        //    unmount past `vflush`): confirm teardown without issuing another unmount.
+        //    unmount past `vflush`, including non-root FreeBSD mounts whose FSID was redacted):
+        //    confirm teardown without issuing another unmount.
         // 2. Clean external disconnect without `FUSE_DESTROY` (Linux < 6.8) during automatic
         //    cleanup for `handle.await`: do not issue another unmount, keep `detached = false`
         //    so explicit `handle.unmount()` still fails closed, and let `handle.await` succeed
@@ -1312,15 +1345,11 @@ impl SessionOwner {
         //    the session/cleanup error without detaching anything.
         let session_failed = self.session_outcome.as_ref().is_some_and(Result::is_err)
             || self.control.lock_state().session_failed;
+        if unknown_ownership && !session_failed && self.kernel_destroyed {
+            debug!(%err, "confirmed external unmount via FUSE_DESTROY");
+            return self.finish_detached(generation, false).await;
+        }
         if unverifiable_dead_conn && !session_failed {
-            if self.kernel_destroyed {
-                debug!(
-                    %err,
-                    "confirmed external unmount via FUSE_DESTROY without non-recyclable mount ID"
-                );
-                return self.finish_detached(generation, false).await;
-            }
-
             let explicit = self.control.lock_state().explicit_requested_generation >= generation;
             if !explicit {
                 self.reads.close();
@@ -1493,7 +1522,9 @@ impl Future for MountHandle {
                 "the session result was already returned",
             )));
         }
-        if state.committed {
+        if state.owner_abandoned
+            || (state.committed && state.completed_generation >= state.requested_generation)
+        {
             state.polled_to_completion = true;
             if let Some(err) = state.unreported_session_error.take() {
                 return Poll::Ready(Err(err));

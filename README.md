@@ -111,8 +111,9 @@ async fn main() -> std::io::Result<()> {
         .mount_with_unprivileged(MyFs, "/mnt/myfs")
         .await?;
 
-    // Resolves after the filesystem is unmounted and cleanup finishes.
-    // Bind `let mut handle` and call `handle.unmount().await` to unmount from code instead.
+    // Waits for session shutdown and automatic cleanup.
+    // Bind `let mut handle` and call `handle.unmount().await` to unmount from code
+    // or require confirmation that the mount detached.
     handle.await
 }
 ```

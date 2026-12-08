@@ -1843,6 +1843,26 @@ async fn cancelling_unmount_that_fails_busy_starts_fresh_attempt_on_next_call() 
     assert!(fs.destroyed.load(Ordering::SeqCst));
 }
 
+async fn wait_owner_committed(control: &Arc<super::OwnerControl>, min_generation: u64) {
+    timeout(WAIT, async {
+        loop {
+            {
+                let state = control.lock_state();
+                if state.committed && state.completed_generation >= min_generation {
+                    assert!(
+                        !state.owner_abandoned,
+                        "owner was abandoned before committing drop cleanup"
+                    );
+                    return;
+                }
+            }
+            control.wake_handle.notified().await;
+        }
+    })
+    .await
+    .expect("session owner committed within timeout");
+}
+
 #[tokio::test]
 async fn dropping_handle_while_unmount_in_flight_does_not_duplicate_and_commits_on_busy() {
     let (mount, release) = GatedMount::new([UnmountOutcome::Refused(
@@ -1850,6 +1870,7 @@ async fn dropping_handle_while_unmount_in_flight_does_not_duplicate_and_commits_
     )]);
     let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
+    let control = handle.control.clone();
 
     {
         let entered = mount.entered.notified();
@@ -1867,6 +1888,7 @@ async fn dropping_handle_while_unmount_in_flight_does_not_duplicate_and_commits_
     drop(handle);
     release.send(()).expect("release gated EBUSY");
 
+    wait_owner_committed(&control, 1).await;
     wait_destroyed(&fs).await;
     assert_eq!(
         mount.calls(),
@@ -1890,11 +1912,13 @@ async fn dropping_handle_on_busy_refusal_commits_shutdown_and_runs_destroy_once(
     });
     let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
+    let control = handle.control.clone();
 
     drop(handle);
     timeout(WAIT, unmount_done.notified())
         .await
         .expect("drop invokes unmount within timeout");
+    wait_owner_committed(&control, 1).await;
     wait_destroyed(&fs).await;
     assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -2166,6 +2190,170 @@ async fn refused_explicit_unmount_followed_by_refused_automatic_cleanup_never_re
         .expect("generation-1 waiter resolves within timeout")
         .expect_err("refused unmount must never return Ok when neither attempt detached");
     assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+}
+
+#[tokio::test]
+async fn clean_fuse_destroy_confirms_external_unmount_without_captured_fsid() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other("FreeBSD mount fsid was not captured"),
+        unverifiable_dead_conn: false,
+    });
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Kernel sends FUSE_DESTROY (past vflush on FreeBSD) and closes the device.
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            2,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+    drop(kernel.requests);
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after FUSE_DESTROY")
+        .expect("clean FUSE_DESTROY confirms external unmount even without a captured FSID");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(mount.calls(), 1);
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount after confirmed FUSE_DESTROY")
+        .expect("confirmed external unmount is idempotent");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn explicit_ebusy_survives_automatic_clean_disconnect_without_unique_mount_id() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::UnknownOwnership {
+            err: std::io::Error::other(
+                "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)",
+            ),
+            unverifiable_dead_conn: true,
+        },
+    ]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    let control = handle.control.clone();
+    let mut unmount_fut = Box::pin(handle.unmount());
+    {
+        let entered = mount.entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount_fut => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt 1 did not start within timeout"),
+        }
+    }
+    release.send(()).expect("release EBUSY for attempt 1");
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while control.lock_state().completed_generation < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "generation 1 did not complete within timeout"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // End dispatch cleanly before the generation-1 waiter resumes so automatic generation 2 runs
+    // and skips unmount on a host without unique mount IDs.
+    drop(kernel.requests);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while control.lock_state().completed_generation < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "automatic generation 2 did not complete within timeout"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    let err = timeout(WAIT, unmount_fut)
+        .await
+        .expect("generation-1 waiter resolves within timeout")
+        .expect_err("explicit EBUSY must be preserved for its waiter");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+}
+
+#[tokio::test]
+async fn awaiting_handle_after_cancelling_post_commit_retry_waits_for_retry() {
+    #[derive(Debug)]
+    struct GateSecondMount {
+        calls: AtomicUsize,
+        second_entered: Signal,
+        release_second: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl MockMountOps for GateSecondMount {
+        fn try_unmount(&self) -> UnmountOutcome {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                return UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            if let Some(rx) = self
+                .release_second
+                .lock()
+                .expect("no test panics while holding gate lock")
+                .take()
+            {
+                self.second_entered.notify_waiters();
+                let _ = rx.recv_timeout(WAIT);
+            }
+            UnmountOutcome::Unmounted
+        }
+    }
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let mount = Arc::new(GateSecondMount {
+        calls: AtomicUsize::new(0),
+        second_entered: Signal::new(),
+        release_second: Mutex::new(Some(release_rx)),
+    });
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Dispatch exits cleanly; automatic cleanup (generation 1) runs and returns EBUSY (committed).
+    drop(kernel.requests);
+    timeout(WAIT, handle.wait_completed_generation(1))
+        .await
+        .expect("automatic attempt 1 completes");
+
+    // Start an explicit retry (generation 2), then cancel its future while attempt 2 is in flight.
+    {
+        let entered2 = mount.second_entered.notified();
+        let retry = handle.unmount();
+        tokio::pin!(entered2);
+        tokio::pin!(retry);
+        tokio::select! {
+            _ = &mut entered2 => {}
+            res = &mut retry => panic!("gated retry finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("retry attempt 2 did not start within timeout"),
+        }
+    }
+
+    // Awaiting the handle must wait for in-flight generation 2 instead of failing immediately.
+    assert!(
+        timeout(Duration::from_millis(30), &mut handle)
+            .await
+            .is_err(),
+        "MountHandle resolved while retry generation 2 was still in flight"
+    );
+
+    release_tx
+        .send(())
+        .expect("release Unmounted for attempt 2");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves once retry generation 2 finishes")
+        .expect("retry generation 2 detached cleanly");
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 2);
 }
 
 #[derive(Debug)]

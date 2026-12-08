@@ -216,7 +216,7 @@ fn cancelled_unmount_still_unmounts() {
     let runtime = one_blocking_thread();
     let hold = Arc::new(Notify::new());
 
-    watchdog("cancel the unmount, then release destroy", || {
+    let handle = watchdog("cancel the unmount, then release destroy", || {
         runtime.block_on(async {
             let fs = Idle {
                 hold: Some(hold.clone()),
@@ -226,8 +226,10 @@ fn cancelled_unmount_still_unmounts() {
                 .await
                 .expect_err("destroy is held, so the unmount cannot finish yet");
             hold.notify_one();
+            handle
         })
     });
     watchdog("unmount after cancel", || wait_unmounted(directory.path()));
+    drop(handle);
     watchdog("runtime drop", || drop(runtime));
 }

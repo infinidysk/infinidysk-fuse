@@ -296,6 +296,28 @@ async fn bounded_close(file: std::fs::File, wait: Duration, context: &str) {
     bounded_fs_call("fuse-probe-close", wait, context, move || drop(file)).await;
 }
 
+/// Keeps a FUSE file descriptor off the test thread if a test unwinds before calling [`Self::close`],
+/// so a wedged `FUSE_FLUSH` cannot block unwinding before `MountHandle` drops.
+struct DetachedCloseFile(Option<std::fs::File>);
+
+impl DetachedCloseFile {
+    async fn close(mut self, wait: Duration, context: &str) {
+        if let Some(file) = self.0.take() {
+            bounded_close(file, wait, context).await;
+        }
+    }
+}
+
+impl Drop for DetachedCloseFile {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = std::thread::Builder::new()
+                .name("fuse-probe-unwind-close".into())
+                .spawn(move || drop(file));
+        }
+    }
+}
+
 /// Pins `path` with an `O_PATH` descriptor so `fusermount3 -u` returns `EBUSY` without sending
 /// any FUSE request (safe even while `FUSE_INIT` is gated).
 fn open_mount_busy_fd(path: &Path) -> OwnedFd {
@@ -1106,9 +1128,11 @@ async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
 
     // Hold a file open inside the mount so unmount hits EBUSY, while priming the dentry cache.
     let probe_path = path.join("probe");
-    let busy_file = bounded_open(probe_path.clone(), WAIT, "initial probe open")
-        .await
-        .expect("open probe file");
+    let busy_file = DetachedCloseFile(Some(
+        bounded_open(probe_path.clone(), WAIT, "initial probe open")
+            .await
+            .expect("open probe file"),
+    ));
     let lookups_before = lookups.load(Ordering::SeqCst);
     assert!(lookups_before >= 1, "opening probe must perform a lookup");
 
@@ -1144,7 +1168,7 @@ async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
     );
 
     // Release the busy file off the async worker and retry on the same handle.
-    bounded_close(busy_file, WAIT, "close busy probe file").await;
+    busy_file.close(WAIT, "close busy probe file").await;
     timeout(WAIT, handle.unmount())
         .await
         .expect("retry unmount within timeout")

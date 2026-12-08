@@ -927,10 +927,22 @@ async fn main() {
             .unwrap()
     };
 
-    tokio::select! {
-        res = &mut mount_handle => res.unwrap(),
-        _ = signal::ctrl_c() => {
-            mount_handle.unmount().await.unwrap()
+    loop {
+        tokio::select! {
+            res = &mut mount_handle => {
+                res.unwrap();
+                break;
+            }
+            _ = signal::ctrl_c() => match mount_handle.unmount().await {
+                Ok(()) => break,
+                Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+                    eprintln!("mount is busy ({err}); close open files and press Ctrl-C again");
+                }
+                Err(err) => {
+                    eprintln!("unmount failed: {err}");
+                    break;
+                }
+            },
         }
     }
 }
