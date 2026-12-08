@@ -8,15 +8,16 @@
 //!   a cleanup error without detaching anything.
 
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 use std::process::ExitStatus;
-#[cfg(test)]
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
+
+use crate::raw::connection::FuseConnection;
 
 /// Canonicalizes `path` before mounting, while it is still an ordinary local directory.
 pub(crate) fn canonicalize_mount_path(path: &Path) -> io::Result<PathBuf> {
@@ -33,10 +34,12 @@ pub(crate) enum MountProbe {
     /// Ownership cannot be established; do not detach anything.
     Unknown {
         reason: String,
-        /// Set on Linux < 6.8 when `POLLERR` is active without a 64-bit unique mount ID.
-        /// Explicit `unmount()` still returns an error; `Drop` logs this at debug level so
-        /// external unmounts on older kernels do not spam warnings.
-        legacy_pollerr: bool,
+        /// Set when the FUSE device connection is already dead or closed and the OS provides no
+        /// non-recyclable mount-instance ID (Linux < 6.8 without `STATX_MNT_ID_UNIQUE`, FreeBSD
+        /// and macOS with 16-bit wrapping FSIDs). Explicit `unmount()` still returns an error;
+        /// `Drop` logs at debug level for clean external unmounts and warn level after session
+        /// failure.
+        unverifiable_dead_conn: bool,
     },
 }
 
@@ -52,7 +55,7 @@ pub(crate) enum UnmountOutcome {
     /// Ownership could not be verified; nothing was detached.
     UnknownOwnership {
         err: io::Error,
-        legacy_pollerr: bool,
+        unverifiable_dead_conn: bool,
     },
 }
 
@@ -73,21 +76,17 @@ impl MountTarget {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn try_unmount(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
+    pub(crate) fn try_unmount(
+        &self,
+        live_connection: Option<Arc<FuseConnection>>,
+    ) -> UnmountOutcome {
         match self {
-            MountTarget::Os(os) => os.try_unmount(fuse_fd),
+            MountTarget::Os(os) => os.try_unmount(live_connection),
             #[cfg(test)]
-            MountTarget::Mock(mock) => mock.try_unmount(),
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn try_unmount(&self) -> UnmountOutcome {
-        match self {
-            MountTarget::Os(os) => os.try_unmount(),
-            #[cfg(test)]
-            MountTarget::Mock(mock) => mock.try_unmount(),
+            MountTarget::Mock(mock) => {
+                drop(live_connection);
+                mock.try_unmount()
+            }
         }
     }
 
@@ -139,30 +138,25 @@ impl OsMount {
     pub(crate) fn capture_freebsd(
         canonical_path: PathBuf,
         before_fsids: io::Result<Vec<[i32; 2]>>,
+        fuse_fd: BorrowedFd<'_>,
     ) -> Self {
         Self {
-            inner: freebsd::FreeBsdMount::capture(canonical_path, before_fsids),
+            inner: freebsd::FreeBsdMount::capture(canonical_path, before_fsids, fuse_fd),
         }
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn new_macos(
         canonical_path: PathBuf,
-        captured: std::sync::Arc<crate::raw::connection::Slot<MacOsCapturedIdentity>>,
+        captured: Arc<crate::raw::connection::Slot<MacOsCapturedIdentity>>,
     ) -> Self {
         Self {
             inner: macos::MacOsMount::new(canonical_path, captured),
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn try_unmount(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
-        self.inner.try_unmount(fuse_fd)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn try_unmount(&self) -> UnmountOutcome {
-        self.inner.try_unmount()
+    fn try_unmount(&self, live_connection: Option<Arc<FuseConnection>>) -> UnmountOutcome {
+        self.inner.try_unmount(live_connection)
     }
 
     #[cfg(target_os = "macos")]
@@ -204,7 +198,7 @@ impl MountProbe {
     fn unknown(reason: impl Into<String>) -> Self {
         Self::Unknown {
             reason: reason.into(),
-            legacy_pollerr: false,
+            unverifiable_dead_conn: false,
         }
     }
 }
@@ -299,7 +293,7 @@ fn probe_linux_with(
             reason:
                 "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)"
                     .into(),
-            legacy_pollerr: true,
+            unverifiable_dead_conn: true,
         };
     };
 
@@ -378,12 +372,12 @@ fn select_linux_pre_mount_with(
 /// directly to our `fuse_conn` minor number.
 #[cfg(any(target_os = "linux", test))]
 fn capture_linux_with(
-    pre_mount_dev: Option<(u32, u32)>,
+    pre_mount_dev: (u32, u32),
     stat_path: impl FnOnce() -> io::Result<LinuxPathStat>,
     fdinfo_conn_minor: impl FnOnce() -> Option<u32>,
     poll_err: impl FnOnce() -> io::Result<bool>,
 ) -> Result<LinuxIdentity, String> {
-    let ps = stat_path().map_err(|err| format!("statx on mount path failed: {err}"))?;
+    let ps = stat_path().map_err(|err| format!("failed to query mount path identity: {err}"))?;
     let has_pollerr = poll_err()
         .map_err(|err| format!("poll on fuse device during mount capture failed: {err}"))?;
     if has_pollerr {
@@ -395,7 +389,7 @@ fn capture_linux_with(
             ps.dev.0, ps.dev.1
         ));
     }
-    if pre_mount_dev == Some(ps.dev) {
+    if pre_mount_dev == ps.dev {
         return Err("mounted path still has the pre-mount directory device".into());
     }
     if ps.unique_mount_id.is_none() && ps.legacy_mount_id.is_none() {
@@ -416,36 +410,42 @@ fn capture_linux_with(
     })
 }
 
-/// Parses `fuse_connection:\t<u32>` from `/proc/self/fdinfo/<fd>` (Linux >= 6.16).
+/// Parses `fuse_connection:\t<u32>` from `/proc/self/fdinfo/<fd>` bytes (Linux >= 6.16).
 #[cfg(any(target_os = "linux", test))]
-fn parse_fdinfo_fuse_connection(content: &str) -> Option<u32> {
-    content.lines().find_map(|line| {
-        let rest = line.strip_prefix("fuse_connection:")?;
-        rest.trim().parse::<u32>().ok()
+fn parse_fdinfo_fuse_connection(content: &[u8]) -> Option<u32> {
+    content.split(|&b| b == b'\n').find_map(|line| {
+        let rest = line.strip_prefix(b"fuse_connection:")?;
+        std::str::from_utf8(rest).ok()?.trim().parse::<u32>().ok()
     })
 }
 
-/// Parses `mnt_id:\t<u64>` from `/proc/self/fdinfo/<fd>` (Linux >= 3.15), used as a fallback when
-/// `statx` supports neither `STATX_MNT_ID_UNIQUE` (6.8+) nor `STATX_MNT_ID` (5.8+).
+/// Parses `mnt_id:\t<u64>` from `/proc/self/fdinfo/<fd>` bytes (Linux >= 3.15), used as a fallback
+/// when `statx` supports neither `STATX_MNT_ID_UNIQUE` (6.8+) nor `STATX_MNT_ID` (5.8+).
 #[cfg(any(target_os = "linux", test))]
-fn parse_fdinfo_mnt_id(content: &str) -> Option<u64> {
-    content.lines().find_map(|line| {
-        let rest = line.strip_prefix("mnt_id:")?;
-        rest.trim().parse::<u64>().ok()
+fn parse_fdinfo_mnt_id(content: &[u8]) -> Option<u64> {
+    content.split(|&b| b == b'\n').find_map(|line| {
+        let rest = line.strip_prefix(b"mnt_id:")?;
+        std::str::from_utf8(rest).ok()?.trim().parse::<u64>().ok()
     })
 }
 
-/// Finds the `major:minor` device pair for `mnt_id` in `/proc/self/mountinfo`.
+/// Finds the `major:minor` device pair for `mnt_id` in raw `/proc/self/mountinfo` bytes.
+///
+/// Parses only the leading ASCII numeric fields so non-UTF-8 bytes in unrelated mount pathnames
+/// cannot reject the mount table.
 #[cfg(any(target_os = "linux", test))]
-fn parse_mountinfo_dev_for_mnt_id(content: &str, mnt_id: u64) -> Option<(u32, u32)> {
-    content.lines().find_map(|line| {
-        let mut fields = line.split(' ');
-        let id = fields.next()?.parse::<u64>().ok()?;
+fn parse_mountinfo_dev_for_mnt_id(content: &[u8], mnt_id: u64) -> Option<(u32, u32)> {
+    content.split(|&b| b == b'\n').find_map(|line| {
+        let mut fields = line.split(|&b| b == b' ');
+        let id = std::str::from_utf8(fields.next()?)
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
         if id != mnt_id {
             return None;
         }
         let _parent_id = fields.next()?;
-        let dev = fields.next()?;
+        let dev = std::str::from_utf8(fields.next()?).ok()?;
         let (major, minor) = dev.split_once(':')?;
         Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
     })
@@ -482,6 +482,15 @@ fn diff_unique_fsid(before: &[[i32; 2]], after: &[[i32; 2]]) -> Option<[i32; 2]>
     Some(first)
 }
 
+/// Whether `fstype` is FreeBSD `fusefs` (with or without a `.subtype` suffix from `subtype=`).
+///
+/// FreeBSD `sys/fs/fuse/fuse_vfsops.c` appends `.` + `subtype` to `f_fstypename` whenever
+/// `subtype=` (populated from `MountOptions::fs_name`) is set.
+#[cfg(any(target_os = "freebsd", test))]
+fn is_freebsd_fuse_fstype(fstype: &[u8]) -> bool {
+    fstype == b"fusefs" || fstype.starts_with(b"fusefs.")
+}
+
 /// Selects the single non-redacted FreeBSD FSID added at the mount path.
 ///
 /// FreeBSD `getfsstat` redacts `f_fsid` to `[0, 0]` for unprivileged users (`PRIV_VFS_GENERATION`).
@@ -500,6 +509,27 @@ fn select_freebsd_fsid(before: &[[i32; 2]], after: &[[i32; 2]]) -> Result<[i32; 
     Ok(fsid)
 }
 
+/// Validates a FreeBSD post-mount FSID sample against the `/dev/fuse` connection.
+///
+/// Order matters: `after` (`getfsstat`) runs BEFORE `is_dead` (`kevent(EVFILT_READ)` checking
+/// `EV_EOF`). Observing `!is_dead` after `after` proves our mount was still live during `after`
+/// and could not have been unmounted and replaced before capture ran.
+#[cfg(any(target_os = "freebsd", test))]
+fn capture_freebsd_with(
+    before: io::Result<Vec<[i32; 2]>>,
+    after: impl FnOnce() -> io::Result<Vec<[i32; 2]>>,
+    is_dead: impl FnOnce() -> io::Result<bool>,
+) -> Result<[i32; 2], String> {
+    let before = before.map_err(|err| format!("pre-mount getfsstat failed: {err}"))?;
+    let after = after().map_err(|err| format!("post-mount getfsstat failed: {err}"))?;
+    let dead = is_dead()
+        .map_err(|err| format!("check FreeBSD fuse device during mount capture failed: {err}"))?;
+    if dead {
+        return Err("FreeBSD fuse device already reported dead during mount capture".into());
+    }
+    select_freebsd_fsid(&before, &after).map_err(str::to_owned)
+}
+
 /// Distilled FreeBSD `getfsstat(MNT_NOWAIT)` entry for portable unmount verification.
 #[cfg(any(target_os = "freebsd", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,58 +539,92 @@ struct FreeBsdMountEntry {
     fsid: [i32; 2],
 }
 
-/// FreeBSD unmount decision logic, parameterized for unit testing on all platforms.
+/// Verifies FreeBSD mount ownership before calling `unmount(MNT_BYFSID)`.
 ///
-/// `getfsstat(MNT_NOWAIT)` can omit a mount while a competing `dounmount` is in progress (which
-/// may subsequently fail with `EBUSY`), so absence from `MNT_NOWAIT` never directly yields
-/// `ConfirmedExternalUnmount`. Instead, `MNT_NOWAIT` screens out FSID reuse at another path or
-/// filesystem type, and `unmount(MNT_BYFSID)` authoritatively checks `mountlist` under kernel
-/// locking (`ENOENT` confirms external removal; `EBUSY` and other errors are preserved).
+/// Order of checks matters: `snapshot` (`getfsstat(MNT_NOWAIT)`) MUST run BEFORE `is_dead`
+/// (`kevent(EVFILT_READ)` checking `EV_EOF` for `fdata_get_dead`).
+///
+/// - FreeBSD `vfs_getnewfsid` (`sys/kern/vfs_subr.c`) allocates 16-bit recyclable FSIDs
+///   (`uint16_t mntid_base`). Once `/dev/fuse` is dead or closed (`is_dead == true`), a matching
+///   `fsid` at the original path can belong to a replacement `fusefs` mount B, and absence from
+///   `MNT_NOWAIT` can hide an in-progress `dounmount` that later fails with `EBUSY`. Fail closed
+///   without calling `unmount(MNT_BYFSID)`.
+/// - Observing `!is_dead` AFTER `snapshot` proves `fuse_vfsop_unmount` has not run
+///   `fdata_set_dead` and `dounmount` has not removed our `struct mount` from `mountlist`, so
+///   `fsid` cannot have been recycled.
 #[cfg(any(target_os = "freebsd", test))]
-fn try_unmount_freebsd_with(
+fn probe_freebsd_with(
     fsid: Option<[i32; 2]>,
     expected_path: &[u8],
     snapshot: impl FnOnce() -> io::Result<Vec<FreeBsdMountEntry>>,
-    unmount_by_fsid: impl FnOnce([i32; 2]) -> io::Result<()>,
-) -> UnmountOutcome {
+    is_dead: impl FnOnce() -> io::Result<bool>,
+) -> Result<[i32; 2], UnmountOutcome> {
     let Some(fsid) = fsid else {
-        return UnmountOutcome::UnknownOwnership {
+        return Err(UnmountOutcome::UnknownOwnership {
             err: io::Error::other("FreeBSD mount fsid was not captured"),
-            legacy_pollerr: false,
-        };
+            unverifiable_dead_conn: false,
+        });
     };
     if fsid == [0, 0] {
-        return UnmountOutcome::UnknownOwnership {
+        return Err(UnmountOutcome::UnknownOwnership {
             err: io::Error::other(
                 "FreeBSD mount fsid is redacted ([0, 0]); cannot verify mount ownership",
             ),
-            legacy_pollerr: false,
-        };
+            unverifiable_dead_conn: false,
+        });
     }
 
     let mounts = match snapshot() {
         Ok(mounts) => mounts,
         Err(err) => {
-            return UnmountOutcome::UnknownOwnership {
+            return Err(UnmountOutcome::UnknownOwnership {
                 err: io::Error::other(format!("getfsstat failed: {err}")),
-                legacy_pollerr: false,
-            };
+                unverifiable_dead_conn: false,
+            });
         }
     };
 
+    let dead = match is_dead() {
+        Ok(dead) => dead,
+        Err(err) => {
+            return Err(UnmountOutcome::UnknownOwnership {
+                err: io::Error::other(format!(
+                    "cannot check FreeBSD fuse device state to verify mount ownership: {err}"
+                )),
+                unverifiable_dead_conn: false,
+            });
+        }
+    };
+
+    if dead {
+        return Err(UnmountOutcome::UnknownOwnership {
+            err: io::Error::other(
+                "cannot verify FreeBSD mount ownership after device disconnect (16-bit fsid may be recycled)",
+            ),
+            unverifiable_dead_conn: true,
+        });
+    }
+
     let reused_elsewhere = mounts.iter().any(|entry| {
-        entry.fsid == fsid && (entry.fstype.as_slice() != b"fusefs" || entry.path != expected_path)
+        entry.fsid == fsid
+            && (!is_freebsd_fuse_fstype(&entry.fstype) || entry.path != expected_path)
     });
     if reused_elsewhere {
-        return UnmountOutcome::UnknownOwnership {
+        return Err(UnmountOutcome::UnknownOwnership {
             err: io::Error::other(
                 "FreeBSD mount fsid is now mounted at a different path or filesystem type",
             ),
-            legacy_pollerr: false,
-        };
+            unverifiable_dead_conn: false,
+        });
     }
 
-    match unmount_by_fsid(fsid) {
+    Ok(fsid)
+}
+
+/// Maps FreeBSD `unmount("FSID:...", MNT_BYFSID)` result to [`UnmountOutcome`].
+#[cfg(any(target_os = "freebsd", test))]
+fn classify_freebsd_unmount(res: io::Result<()>) -> UnmountOutcome {
+    match res {
         Ok(()) => UnmountOutcome::Unmounted,
         Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
             UnmountOutcome::ConfirmedExternalUnmount
@@ -569,14 +633,97 @@ fn try_unmount_freebsd_with(
     }
 }
 
+/// Portable FreeBSD unmount sequence combining [`probe_freebsd_with`], closing `/dev/fuse`
+/// (`before_unmount`, so `fuse_vfsop_unmount` skips waiting for `FUSE_DESTROY`), and
+/// `unmount(MNT_BYFSID)`.
+#[cfg(test)]
+fn try_unmount_freebsd_with(
+    fsid: Option<[i32; 2]>,
+    expected_path: &[u8],
+    snapshot: impl FnOnce() -> io::Result<Vec<FreeBsdMountEntry>>,
+    is_dead: impl FnOnce() -> io::Result<bool>,
+    before_unmount: impl FnOnce(),
+    unmount_by_fsid: impl FnOnce([i32; 2]) -> io::Result<()>,
+) -> UnmountOutcome {
+    let fsid = match probe_freebsd_with(fsid, expected_path, snapshot, is_dead) {
+        Ok(fsid) => fsid,
+        Err(outcome) => return outcome,
+    };
+    before_unmount();
+    classify_freebsd_unmount(unmount_by_fsid(fsid))
+}
+
+/// Distilled macOS `getfsstat(MNT_NOWAIT)` entry for portable unmount verification.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsMountEntry {
+    path: Vec<u8>,
+    fsid: [i32; 2],
+}
+
+/// macOS ownership decision logic, parameterized for unit testing on all platforms.
+///
+/// Order of checks matters: `snapshot` (`getfsstat(MNT_NOWAIT)`) MUST run BEFORE `is_dead`.
+/// - XNU `getfsstat(MNT_NOWAIT)` iterates with `VFS_ITERATE_NOSKIP_UNMOUNT`, omitting only mounts
+///   that have reached `MNT_LDEAD` or left `mountlist`, so absence of `fsid` from a complete
+///   snapshot confirms external removal.
+/// - XNU `vfs_getnewfsid` (`bsd/vfs/vfs_subr.c`) uses a 16-bit wrapping counter (`u_short
+///   mntid_gen`), so when `fsid` is present, observing `!is_dead` AFTER `snapshot` is required to
+///   prove our mount still owned `fsid` (and it was not recycled to a replacement mount B).
+#[cfg(any(target_os = "macos", test))]
+fn probe_macos_with(
+    fsid: [i32; 2],
+    expected_path: &[u8],
+    snapshot: impl FnOnce() -> io::Result<Vec<MacOsMountEntry>>,
+    is_dead: impl FnOnce() -> io::Result<bool>,
+) -> MountProbe {
+    let mounts = match snapshot() {
+        Ok(m) => m,
+        Err(err) => return MountProbe::unknown(format!("getfsstat failed: {err}")),
+    };
+
+    let present = mounts.iter().any(|entry| entry.fsid == fsid);
+    if !present {
+        return MountProbe::ConfirmedExternalUnmount;
+    }
+
+    match is_dead() {
+        Ok(false) => {}
+        Ok(true) => {
+            return MountProbe::Unknown {
+                reason: "cannot verify macFUSE mount ownership after device disconnect (16-bit fsid may be recycled)".into(),
+                unverifiable_dead_conn: true,
+            };
+        }
+        Err(err) => {
+            return MountProbe::unknown(format!(
+                "cannot check macFUSE device state to verify mount ownership: {err}"
+            ));
+        }
+    }
+
+    let topmost_at_path = mounts
+        .iter()
+        .rev()
+        .find(|entry| entry.path == expected_path)
+        .map(|entry| entry.fsid);
+
+    if topmost_at_path == Some(fsid) {
+        MountProbe::StillOurs
+    } else {
+        MountProbe::unknown("macFUSE mount is no longer the topmost mount at path")
+    }
+}
+
 /// Outcome of inspecting `getfsstat` after `mount_macfuse` exited with an error.
 ///
 /// Ownership and error reporting stay separate: zero new FSIDs proves nothing was attached (so
-/// teardown must not call `unmount(2)`), while still preserving `helper_err` for the caller.
+/// teardown must not call `unmount(2)`), while preserving the original `io::Error` (including its
+/// raw OS error and `ErrorKind`) for the caller.
 #[cfg(any(target_os = "macos", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum MacOsHelperFailureCheck {
-    NotMounted { helper_err: String },
+    NotMounted { helper_err: io::Error },
     Unknown(String),
 }
 
@@ -586,13 +733,11 @@ enum MacOsHelperFailureCheck {
 fn classify_macos_helper_failure(
     before: &[[i32; 2]],
     after: io::Result<Vec<[i32; 2]>>,
-    helper_err: &io::Error,
+    helper_err: io::Error,
 ) -> MacOsHelperFailureCheck {
     match after {
         Ok(after) if !after.iter().any(|id| !before.contains(id)) => {
-            MacOsHelperFailureCheck::NotMounted {
-                helper_err: helper_err.to_string(),
-            }
+            MacOsHelperFailureCheck::NotMounted { helper_err }
         }
         Ok(_) => MacOsHelperFailureCheck::Unknown(format!(
             "mount_macfuse failed ({helper_err}), but a new FUSE mount appeared at the path"
@@ -616,6 +761,7 @@ mod linux {
     use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use tracing::warn;
 
@@ -628,6 +774,7 @@ mod linux {
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
+    use crate::raw::connection::FuseConnection;
 
     // Linux v5.8 `include/uapi/linux/stat.h`: `STATX_MNT_ID`.
     const STATX_MNT_ID: libc::c_uint = 0x0000_1000;
@@ -706,7 +853,7 @@ mod linux {
             unprivileged: bool,
         ) -> Self {
             let identity = match capture_linux_with(
-                Some(pre_mount.dev),
+                pre_mount.dev,
                 || stat_mount_path(&canonical_path, pre_mount.strategy),
                 || read_fdinfo_fuse_connection(fuse_fd),
                 || poll_has_err(fuse_fd),
@@ -745,18 +892,24 @@ mod linux {
             )
         }
 
-        pub(super) fn try_unmount(&self, fuse_fd: Option<BorrowedFd<'_>>) -> UnmountOutcome {
+        pub(super) fn try_unmount(
+            &self,
+            live_connection: Option<Arc<FuseConnection>>,
+        ) -> UnmountOutcome {
+            let fuse_fd = live_connection
+                .as_deref()
+                .and_then(FuseConnection::as_fd_opt);
             match self.probe(fuse_fd) {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
                 MountProbe::Unknown {
                     reason,
-                    legacy_pollerr,
+                    unverifiable_dead_conn,
                 } => {
                     return UnmountOutcome::UnknownOwnership {
                         err: io::Error::other(reason),
-                        legacy_pollerr,
+                        unverifiable_dead_conn,
                     };
                 }
                 MountProbe::StillOurs => {}
@@ -843,7 +996,7 @@ mod linux {
 
     fn read_fdinfo_fuse_connection(fd: BorrowedFd<'_>) -> Option<u32> {
         let path = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
-        let content = std::fs::read_to_string(path).ok()?;
+        let content = std::fs::read(path).ok()?;
         parse_fdinfo_fuse_connection(&content)
     }
 
@@ -855,19 +1008,25 @@ mod linux {
             )
         })?;
 
-        // SAFETY: `c_path` is NUL-terminated. `O_PATH` opens a path reference without
-        // requesting FUSE_OPEN or FUSE_GETATTR.
-        let raw_fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: `c_path` is NUL-terminated. `O_PATH` opens a path reference without
+            // requesting FUSE_OPEN or FUSE_GETATTR.
+            let raw_fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: `raw_fd` was just returned by `open` and is owned exclusively here.
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) });
         }
-        // SAFETY: `raw_fd` was just returned by `open` and is owned exclusively here.
-        Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
     }
 
     fn stat_opath_via_statx(raw_fd: libc::c_int) -> io::Result<LinuxPathStat> {
@@ -890,14 +1049,15 @@ mod linux {
     }
 
     /// Reads `mnt_id` from `/proc/self/fdinfo/<raw_fd>` and looks up its `major:minor` in
-    /// `/proc/self/mountinfo`. Both read kernel VFS/mount tables directly without invoking
-    /// `FUSE_GETATTR`, so this never deadlocks before `FUSE_INIT` on Linux 3.15–5.7.
+    /// `/proc/self/mountinfo`. Both read kernel VFS/mount tables directly as raw bytes without
+    /// invoking `FUSE_GETATTR`, so this never deadlocks before `FUSE_INIT` on Linux 3.15–5.7 and
+    /// is unaffected by non-UTF-8 pathnames on unrelated mounts.
     fn stat_opath_via_fdinfo_mountinfo(raw_fd: libc::c_int) -> io::Result<LinuxPathStat> {
         let fdinfo_path = format!("/proc/self/fdinfo/{raw_fd}");
-        let fdinfo = std::fs::read_to_string(&fdinfo_path)?;
+        let fdinfo = std::fs::read(&fdinfo_path)?;
         let mnt_id = parse_fdinfo_mnt_id(&fdinfo)
             .ok_or_else(|| io::Error::other(format!("no mnt_id field in {fdinfo_path}")))?;
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let mountinfo = std::fs::read("/proc/self/mountinfo")?;
         let dev = parse_mountinfo_dev_for_mnt_id(&mountinfo, mnt_id).ok_or_else(|| {
             io::Error::other(format!("mnt_id {mnt_id} not found in /proc/self/mountinfo"))
         })?;
@@ -940,17 +1100,23 @@ mod linux {
     }
 
     fn poll_has_err(fd: BorrowedFd<'_>) -> io::Result<bool> {
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: 0,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to one valid `pollfd` struct; timeout 0 is non-blocking.
-        let res = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if res < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` struct; timeout 0 is non-blocking.
+            let res = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if res < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok((pfd.revents & libc::POLLERR) != 0);
         }
-        Ok((pfd.revents & libc::POLLERR) != 0)
     }
 
     /// Queries `statmount(2)` for `unique_mount_id`.
@@ -1012,12 +1178,18 @@ mod linux {
 mod freebsd {
     use std::ffi::{CStr, CString, OsStr};
     use std::io;
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use tracing::warn;
 
-    use super::{FreeBsdMountEntry, UnmountOutcome, select_freebsd_fsid, try_unmount_freebsd_with};
+    use super::{
+        FreeBsdMountEntry, UnmountOutcome, capture_freebsd_with, classify_freebsd_unmount,
+        is_freebsd_fuse_fstype, probe_freebsd_with,
+    };
+    use crate::raw::connection::FuseConnection;
 
     const _: () = assert!(size_of::<libc::fsid_t>() == size_of::<[i32; 2]>());
 
@@ -1035,34 +1207,19 @@ mod freebsd {
         pub(super) fn capture(
             canonical_path: PathBuf,
             before_fsids: io::Result<Vec<[i32; 2]>>,
+            fuse_fd: BorrowedFd<'_>,
         ) -> Self {
-            let fsid = match before_fsids {
-                Ok(before) => match snapshot_fsids(&canonical_path) {
-                    Ok(after) => match select_freebsd_fsid(&before, &after) {
-                        Ok(fsid) => Some(fsid),
-                        Err(reason) => {
-                            warn!(
-                                path = %canonical_path.display(),
-                                %reason,
-                                "cannot verify FreeBSD mount fsid; teardown will refuse to unmount"
-                            );
-                            None
-                        }
-                    },
-                    Err(err) => {
-                        warn!(
-                            path = %canonical_path.display(),
-                            %err,
-                            "post-mount getfsstat failed; teardown will refuse to unmount"
-                        );
-                        None
-                    }
-                },
-                Err(err) => {
+            let fsid = match capture_freebsd_with(
+                before_fsids,
+                || snapshot_fsids(&canonical_path),
+                || kevent_is_dead(fuse_fd),
+            ) {
+                Ok(fsid) => Some(fsid),
+                Err(reason) => {
                     warn!(
                         path = %canonical_path.display(),
-                        %err,
-                        "pre-mount getfsstat failed; teardown will refuse to unmount"
+                        %reason,
+                        "cannot verify FreeBSD mount fsid; teardown will refuse to unmount"
                     );
                     None
                 }
@@ -1073,8 +1230,11 @@ mod freebsd {
             }
         }
 
-        pub(super) fn try_unmount(&self) -> UnmountOutcome {
-            try_unmount_freebsd_with(
+        pub(super) fn try_unmount(
+            &self,
+            live_connection: Option<Arc<FuseConnection>>,
+        ) -> UnmountOutcome {
+            let fsid = match probe_freebsd_with(
                 self.fsid,
                 self.path.as_os_str().as_bytes(),
                 || {
@@ -1089,8 +1249,81 @@ mod freebsd {
                             .collect()
                     })
                 },
-                unmount_by_fsid,
-            )
+                || match live_connection
+                    .as_deref()
+                    .and_then(FuseConnection::as_fd_opt)
+                {
+                    Some(fd) => kevent_is_dead(fd),
+                    None => Ok(true),
+                },
+            ) {
+                Ok(fsid) => fsid,
+                Err(outcome) => return outcome,
+            };
+
+            // Drop `/dev/fuse` before `unmount(MNT_BYFSID)` so `fdata_dtor` marks the session
+            // dead and `fuse_vfsop_unmount` skips waiting `daemon_timeout` for `FUSE_DESTROY`.
+            drop(live_connection);
+
+            classify_freebsd_unmount(unmount_by_fsid(fsid))
+        }
+    }
+
+    /// Checks whether a FreeBSD `/dev/fuse` descriptor has `fdata_get_dead` set via a temporary
+    /// non-blocking `kqueue` + `kevent(EVFILT_READ)`.
+    ///
+    /// FreeBSD `sys/fs/fuse/fuse_device.c` (`fuse_device_filt_read`) sets `EV_EOF` (with
+    /// `fflags = ENODEV`) iff `fdata_get_dead(data)` is true, even when messages remain queued.
+    fn kevent_is_dead(fd: BorrowedFd<'_>) -> io::Result<bool> {
+        let ident = usize::try_from(fd.as_raw_fd())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `kq_raw` was just returned by `kqueue()` and is owned exclusively here.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+        // SAFETY: `kq` is a valid open descriptor; setting `FD_CLOEXEC` avoids fd inheritance.
+        let flags = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0
+            || unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `libc::kevent` is a C POD struct where an all-zero bit pattern is valid.
+        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+        change.ident = ident;
+        change.filter = libc::EVFILT_READ;
+        change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        loop {
+            // SAFETY: `libc::kevent` is a C POD struct where an all-zero bit pattern is valid.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            // SAFETY: `kq` is valid, `change`/`event` each point to one `libc::kevent`, and
+            // `timeout` is a valid zero-duration `timespec`.
+            let res = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
+            if res < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if res == 0 {
+                return Ok(false);
+            }
+            if (event.flags & libc::EV_ERROR) != 0 {
+                let errno = i32::try_from(event.data).unwrap_or(libc::EIO);
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            return Ok((event.flags & libc::EV_EOF) != 0);
         }
     }
 
@@ -1118,7 +1351,7 @@ mod freebsd {
         Ok(mounts
             .into_iter()
             .filter(|entry| {
-                cstr_bytes(&entry.f_fstypename) == b"fusefs"
+                is_freebsd_fuse_fstype(cstr_bytes(&entry.f_fstypename))
                     && OsStr::from_bytes(cstr_bytes(&entry.f_mntonname))
                         == canonical_path.as_os_str()
             })
@@ -1127,34 +1360,57 @@ mod freebsd {
     }
 
     fn all_mounts() -> io::Result<Vec<libc::statfs>> {
-        // SAFETY: `getfsstat(NULL, 0, MNT_NOWAIT)` queries the mount count without blocking on
-        // filesystem callbacks.
-        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let capacity = usize::try_from(count).unwrap_or(0).saturating_add(8);
-        // SAFETY: `libc::statfs` is a C POD struct where an all-zero bit pattern is valid.
-        let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
-        let byte_len = entries
-            .len()
-            .checked_mul(size_of::<libc::statfs>())
-            .and_then(|n| libc::c_long::try_from(n).ok())
-            .ok_or_else(|| io::Error::other("getfsstat buffer size overflow"))?;
+        const MAX_ATTEMPTS: usize = 3;
+        let mut extra = 8usize;
 
-        // SAFETY: `entries` has `byte_len` writable bytes of `libc::statfs`.
-        let n = unsafe { libc::getfsstat(entries.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        for _ in 0..MAX_ATTEMPTS {
+            let count = loop {
+                // SAFETY: `getfsstat(NULL, 0, MNT_NOWAIT)` queries the mount count without
+                // blocking on filesystem callbacks.
+                let res = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+                if res < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                break res;
+            };
+
+            let capacity = usize::try_from(count).unwrap_or(0).saturating_add(extra);
+            // SAFETY: `libc::statfs` is a C POD struct where an all-zero bit pattern is valid.
+            let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
+            let byte_len = entries
+                .len()
+                .checked_mul(size_of::<libc::statfs>())
+                .and_then(|n| libc::c_long::try_from(n).ok())
+                .ok_or_else(|| io::Error::other("getfsstat buffer size overflow"))?;
+
+            let n = loop {
+                // SAFETY: `entries` has `byte_len` writable bytes of `libc::statfs`.
+                let res =
+                    unsafe { libc::getfsstat(entries.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
+                if res < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                break res;
+            };
+            let n = usize::try_from(n).unwrap_or(0);
+            if n < entries.len() {
+                entries.truncate(n);
+                return Ok(entries);
+            }
+            extra = extra.saturating_mul(2);
         }
-        let n = usize::try_from(n).unwrap_or(0);
-        if n >= entries.len() {
-            return Err(io::Error::other(
-                "getfsstat buffer filled; mount list may be incomplete",
-            ));
-        }
-        entries.truncate(n);
-        Ok(entries)
+
+        Err(io::Error::other(
+            "getfsstat buffer filled; mount list may be incomplete",
+        ))
     }
 
     fn fsid_val(fsid: libc::fsid_t) -> [i32; 2] {
@@ -1180,48 +1436,70 @@ mod freebsd {
 mod macos {
     use std::ffi::{CStr, OsStr};
     use std::io;
-    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+    use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::pin::pin;
     use std::sync::{Arc, Mutex, PoisonError, Weak};
     use std::time::Duration;
 
-    use futures_util::future::{self, Either};
     use nix::mount::{self, MntFlags};
     use tracing::warn;
 
     use super::{
-        MacOsHelperFailureCheck, MountProbe, UnmountOutcome, classify_macos_helper_failure,
-        diff_unique_fsid,
+        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, UnmountOutcome,
+        classify_macos_helper_failure, diff_unique_fsid, probe_macos_with,
     };
-    use crate::raw::connection::{FuseConnection, Slot};
+    use crate::raw::connection::{FuseConnection, Slot, wait_slot_timeout};
 
     const _: () = assert!(size_of::<libc::fsid_t>() == size_of::<[i32; 2]>());
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug)]
     pub(crate) enum MacOsCapturedIdentity {
         Established([i32; 2]),
-        ConfirmedNotMounted { helper_err: String },
+        ConfirmedNotMounted { helper_err: io::Error },
         Unknown(String),
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug)]
     pub(super) enum MacOsIdentity {
         Pending,
-        Resolved(MacOsCapturedIdentity),
+        Established([i32; 2]),
+        /// `helper_err` is taken on the first `try_unmount` so its original `raw_os_error()` and
+        /// `ErrorKind` reach the caller; `fallback_msg` backs any repeat inspection.
+        ConfirmedNotMounted {
+            helper_err: Option<io::Error>,
+            fallback_msg: String,
+        },
+        Unknown(String),
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    impl MacOsIdentity {
+        fn from_captured(captured: MacOsCapturedIdentity) -> Self {
+            match captured {
+                MacOsCapturedIdentity::Established(fsid) => Self::Established(fsid),
+                MacOsCapturedIdentity::ConfirmedNotMounted { helper_err } => {
+                    let fallback_msg = helper_err.to_string();
+                    Self::ConfirmedNotMounted {
+                        helper_err: Some(helper_err),
+                        fallback_msg,
+                    }
+                }
+                MacOsCapturedIdentity::Unknown(reason) => Self::Unknown(reason),
+            }
+        }
+    }
+
+    #[derive(Debug)]
     pub(super) enum MacOsResolution {
+        StillOurs([i32; 2]),
         Probe(MountProbe),
-        HelperFailedNotMounted(String),
+        HelperFailedNotMounted(io::Error),
     }
 
     /// Captures macOS mount identity immediately when `mount_macfuse` exits, before teardown.
-    /// Verifies that the pre-mount baseline succeeded and that the `/dev/macfuse*` descriptor is
-    /// still live (`!(POLLERR | POLLHUP)`) immediately after sampling `getfsstat`, so a late
-    /// replacement mount is never adopted as ours.
+    /// Verifies that the pre-mount baseline succeeded and that the macFUSE descriptor is still
+    /// live immediately after sampling `getfsstat`, so a late replacement mount is never adopted
+    /// as ours.
     pub(crate) fn capture_macos_after_helper(
         canonical_path: &Path,
         before_fsids: io::Result<Vec<[i32; 2]>>,
@@ -1251,7 +1529,7 @@ mod macos {
             return match classify_macos_helper_failure(
                 &before,
                 snapshot_fsids(canonical_path),
-                &helper_err,
+                helper_err,
             ) {
                 MacOsHelperFailureCheck::NotMounted { helper_err } => {
                     MacOsCapturedIdentity::ConfirmedNotMounted { helper_err }
@@ -1273,23 +1551,28 @@ mod macos {
         };
 
         // Check device liveness AFTER `snapshot_fsids`: if A was already unmounted before
-        // `snapshot_fsids` ran, the descriptor reports POLLERR/POLLHUP (or is already closed),
-        // preventing us from adopting a replacement mount B's FSID.
+        // `snapshot_fsids` ran, the descriptor reports dead (or is already closed), preventing us
+        // from adopting a replacement mount B's FSID.
         let Some(conn) = connection.upgrade() else {
             return MacOsCapturedIdentity::Unknown(
                 "macFUSE connection closed before mount identity capture finished".into(),
             );
         };
-        match poll_is_dead(conn.as_fd()) {
+        let Some(fd) = conn.as_fd_opt() else {
+            return MacOsCapturedIdentity::Unknown(
+                "macFUSE connection has no OS device descriptor".into(),
+            );
+        };
+        match is_macos_device_dead(fd) {
             Ok(false) => {}
             Ok(true) => {
                 return MacOsCapturedIdentity::Unknown(
-                    "macFUSE connection reported POLLERR/POLLHUP during mount capture".into(),
+                    "macFUSE connection reported dead during mount capture".into(),
                 );
             }
             Err(err) => {
                 return MacOsCapturedIdentity::Unknown(format!(
-                    "cannot poll macFUSE device during mount capture: {err}"
+                    "cannot check macFUSE device state during mount capture: {err}"
                 ));
             }
         }
@@ -1306,18 +1589,89 @@ mod macos {
         }
     }
 
-    fn poll_is_dead(fd: BorrowedFd<'_>) -> io::Result<bool> {
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: 0,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to one valid `pollfd` struct; timeout 0 is non-blocking.
-        let res = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if res < 0 {
+    /// Checks whether a macOS FUSE descriptor is dead (unmounted or disconnected).
+    ///
+    /// - For character devices (`/dev/macfuse*`), calls `select(2)` on `exceptfds` with a zero
+    ///   timeout, which invokes `fuse_device_select(dev, 0, ...)` and reports ready iff
+    ///   `fdata_dead_get(data)` is true. (`poll(2)` with `events = 0` is ignored by XNU, and
+    ///   `POLLPRI` via XNU `kqueue`/`filt_spec_common` fails when `case 0` does not call
+    ///   `selrecord`.)
+    /// - For non-character descriptors (for example sockets or pipes), calls `poll(2)` with
+    ///   `events = POLLHUP` and checks `POLLERR | POLLHUP | POLLNVAL`.
+    // ponytail: macOS `libc::select` is bounded by `FD_SETSIZE` (1024); character-device
+    // descriptors >= 1024 fail closed. Lifting that ceiling requires `_DARWIN_UNLIMITED_SELECT`
+    // bitset allocation or a macFUSE ioctl.
+    pub(super) fn is_macos_device_dead(fd: BorrowedFd<'_>) -> io::Result<bool> {
+        let raw_fd = fd.as_raw_fd();
+        // SAFETY: `libc::stat` is a C POD struct where an all-zero bit pattern is valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw_fd` is a valid borrowed descriptor and `st` is writable.
+        if unsafe { libc::fstat(raw_fd, &mut st) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0)
+
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFCHR {
+            let Ok(fd_idx) = usize::try_from(raw_fd) else {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            };
+            if fd_idx >= libc::FD_SETSIZE {
+                return Err(io::Error::other(format!(
+                    "macFUSE descriptor {raw_fd} exceeds FD_SETSIZE ({})",
+                    libc::FD_SETSIZE
+                )));
+            }
+
+            loop {
+                // SAFETY: `libc::fd_set` is a C POD struct where an all-zero bit pattern is valid.
+                let mut exceptfds: libc::fd_set = unsafe { std::mem::zeroed() };
+                // SAFETY: `0 <= raw_fd < FD_SETSIZE` was verified above and `exceptfds` is valid.
+                unsafe {
+                    libc::FD_ZERO(&mut exceptfds);
+                    libc::FD_SET(raw_fd, &mut exceptfds);
+                }
+                let mut timeout = libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                };
+                // SAFETY: `raw_fd + 1 <= FD_SETSIZE`, `exceptfds` and `timeout` are valid.
+                let res = unsafe {
+                    libc::select(
+                        raw_fd + 1,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut exceptfds,
+                        &mut timeout,
+                    )
+                };
+                if res < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                // SAFETY: `0 <= raw_fd < FD_SETSIZE` was verified above and `exceptfds` is valid.
+                return Ok(res > 0 && unsafe { libc::FD_ISSET(raw_fd, &exceptfds) });
+            }
+        }
+
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` struct; timeout 0 is non-blocking.
+            let res = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if res < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok((pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0);
+        }
     }
 
     #[derive(Debug)]
@@ -1345,9 +1699,9 @@ mod macos {
 
         #[cfg(test)]
         pub(super) fn is_resolved(&self) -> bool {
-            matches!(
+            !matches!(
                 *self.identity.lock().unwrap_or_else(PoisonError::into_inner),
-                MacOsIdentity::Resolved(_)
+                MacOsIdentity::Pending
             )
         }
 
@@ -1361,38 +1715,18 @@ mod macos {
             ) {
                 return;
             }
-            if let Some(resolved) = self.captured.try_take() {
+            if let Some(resolved) = wait_slot_timeout(&self.captured, limit).await {
                 *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
-                    MacOsIdentity::Resolved(resolved);
-                return;
-            }
-
-            let expired = Arc::new(async_notify::Notify::new());
-            let notify = expired.clone();
-            let Ok(_) = std::thread::Builder::new()
-                .name("fuse-capture-deadline".into())
-                .spawn(move || {
-                    std::thread::sleep(limit);
-                    notify.notify();
-                })
-            else {
-                return;
-            };
-
-            let take = pin!(self.captured.take());
-            let deadline = pin!(expired.notified());
-            if let Either::Left((resolved, _)) = future::select(take, deadline).await {
-                *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
-                    MacOsIdentity::Resolved(resolved);
+                    MacOsIdentity::from_captured(resolved);
             }
         }
 
-        pub(super) fn resolve_identity(&self) -> MacOsResolution {
+        pub(super) fn resolve_identity(&self, fuse_fd: Option<BorrowedFd<'_>>) -> MacOsResolution {
             let mut guard = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
 
             if matches!(*guard, MacOsIdentity::Pending) {
                 match self.captured.try_take() {
-                    Some(resolved) => *guard = MacOsIdentity::Resolved(resolved),
+                    Some(resolved) => *guard = MacOsIdentity::from_captured(resolved),
                     None => {
                         return MacOsResolution::Probe(MountProbe::unknown(
                             "mount_macfuse helper has not finished mounting",
@@ -1401,14 +1735,18 @@ mod macos {
                 }
             }
 
-            let fsid = match &*guard {
-                MacOsIdentity::Resolved(MacOsCapturedIdentity::Established(fsid)) => *fsid,
-                MacOsIdentity::Resolved(MacOsCapturedIdentity::ConfirmedNotMounted {
+            let fsid = match &mut *guard {
+                MacOsIdentity::Established(fsid) => *fsid,
+                MacOsIdentity::ConfirmedNotMounted {
                     helper_err,
-                }) => {
-                    return MacOsResolution::HelperFailedNotMounted(helper_err.clone());
+                    fallback_msg,
+                } => {
+                    let err = helper_err
+                        .take()
+                        .unwrap_or_else(|| io::Error::other(fallback_msg.clone()));
+                    return MacOsResolution::HelperFailedNotMounted(err);
                 }
-                MacOsIdentity::Resolved(MacOsCapturedIdentity::Unknown(reason)) => {
+                MacOsIdentity::Unknown(reason) => {
                     return MacOsResolution::Probe(MountProbe::unknown(reason.clone()));
                 }
                 MacOsIdentity::Pending => {
@@ -1419,62 +1757,73 @@ mod macos {
             };
             drop(guard);
 
-            MacOsResolution::Probe(self.probe_fsid(fsid))
-        }
-
-        fn probe_fsid(&self, fsid: [i32; 2]) -> MountProbe {
-            let mounts = match all_mounts() {
-                Ok(m) => m,
-                Err(err) => return MountProbe::unknown(format!("getfsstat failed: {err}")),
-            };
-
-            let present = mounts.iter().any(|entry| fsid_val(entry.f_fsid) == fsid);
-            if !present {
-                return MountProbe::ConfirmedExternalUnmount;
-            }
-
-            let topmost_at_path = mounts
-                .iter()
-                .rev()
-                .find(|entry| {
-                    OsStr::from_bytes(cstr_bytes(&entry.f_mntonname)) == self.path.as_os_str()
-                })
-                .map(|entry| fsid_val(entry.f_fsid));
-
-            if topmost_at_path == Some(fsid) {
-                MountProbe::StillOurs
-            } else {
-                MountProbe::unknown("macFUSE mount is no longer the topmost mount at path")
+            match probe_macos_with(
+                fsid,
+                self.path.as_os_str().as_bytes(),
+                || {
+                    all_mounts().map(|mounts| {
+                        mounts
+                            .into_iter()
+                            .map(|entry| MacOsMountEntry {
+                                path: cstr_bytes(&entry.f_mntonname).to_vec(),
+                                fsid: fsid_val(entry.f_fsid),
+                            })
+                            .collect()
+                    })
+                },
+                || match fuse_fd {
+                    Some(fd) => is_macos_device_dead(fd),
+                    None => Ok(true),
+                },
+            ) {
+                MountProbe::StillOurs => MacOsResolution::StillOurs(fsid),
+                other => MacOsResolution::Probe(other),
             }
         }
 
-        pub(super) fn try_unmount(&self) -> UnmountOutcome {
-            match self.resolve_identity() {
+        pub(super) fn try_unmount(
+            &self,
+            live_connection: Option<Arc<FuseConnection>>,
+        ) -> UnmountOutcome {
+            let fuse_fd = live_connection
+                .as_deref()
+                .and_then(FuseConnection::as_fd_opt);
+            let fsid = match self.resolve_identity(fuse_fd) {
                 MacOsResolution::HelperFailedNotMounted(helper_err) => {
-                    return UnmountOutcome::Refused(io::Error::other(helper_err));
+                    return UnmountOutcome::Refused(helper_err);
                 }
                 MacOsResolution::Probe(MountProbe::ConfirmedExternalUnmount) => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
                 MacOsResolution::Probe(MountProbe::Unknown {
                     reason,
-                    legacy_pollerr,
+                    unverifiable_dead_conn,
                 }) => {
                     return UnmountOutcome::UnknownOwnership {
                         err: io::Error::other(reason),
-                        legacy_pollerr,
+                        unverifiable_dead_conn,
                     };
                 }
-                MacOsResolution::Probe(MountProbe::StillOurs) => {}
-            }
+                MacOsResolution::Probe(MountProbe::StillOurs) => {
+                    return UnmountOutcome::UnknownOwnership {
+                        err: io::Error::other("unexpected macFUSE probe state"),
+                        unverifiable_dead_conn: false,
+                    };
+                }
+                MacOsResolution::StillOurs(fsid) => fsid,
+            };
+
+            // Drop our Arc<FuseConnection> before calling `unmount(2)` so `/dev/macfuse*` closes
+            // immediately (or right after a blocked reader receives `FUSE_DESTROY`), avoiding a
+            // `daemon_timeout` hang inside `fuse_vfsop_unmount`.
+            drop(live_connection);
 
             match mount::unmount(&self.path, MntFlags::empty()) {
                 Ok(()) => UnmountOutcome::Unmounted,
                 Err(errno) => {
                     let err = io::Error::from(errno);
                     if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT))
-                        && self.resolve_identity()
-                            == MacOsResolution::Probe(MountProbe::ConfirmedExternalUnmount)
+                        && fsid_is_absent(fsid)
                     {
                         return UnmountOutcome::ConfirmedExternalUnmount;
                     }
@@ -1482,6 +1831,10 @@ mod macos {
                 }
             }
         }
+    }
+
+    fn fsid_is_absent(fsid: [i32; 2]) -> bool {
+        all_mounts().is_ok_and(|mounts| !mounts.iter().any(|entry| fsid_val(entry.f_fsid) == fsid))
     }
 
     pub(super) fn snapshot_fsids(canonical_path: &Path) -> io::Result<Vec<[i32; 2]>> {
@@ -1492,7 +1845,9 @@ mod macos {
                 let fstype = cstr_bytes(&entry.f_fstypename);
                 let is_fuse = fstype.starts_with(b"macfuse")
                     || fstype.starts_with(b"osxfuse")
-                    || fstype == b"fuse";
+                    || fstype == b"fuse"
+                    || fstype.starts_with(b"fuse.")
+                    || fstype.starts_with(b"fuse_");
                 is_fuse
                     && OsStr::from_bytes(cstr_bytes(&entry.f_mntonname))
                         == canonical_path.as_os_str()
@@ -1502,34 +1857,57 @@ mod macos {
     }
 
     fn all_mounts() -> io::Result<Vec<libc::statfs>> {
-        // SAFETY: `getfsstat(NULL, 0, MNT_NOWAIT)` queries the mount count without blocking on
-        // filesystem callbacks.
-        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let capacity = usize::try_from(count).unwrap_or(0).saturating_add(8);
-        // SAFETY: `libc::statfs` is a C POD struct where an all-zero bit pattern is valid.
-        let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
-        let byte_len = entries
-            .len()
-            .checked_mul(size_of::<libc::statfs>())
-            .and_then(|n| libc::c_int::try_from(n).ok())
-            .ok_or_else(|| io::Error::other("getfsstat buffer size overflow"))?;
+        const MAX_ATTEMPTS: usize = 3;
+        let mut extra = 8usize;
 
-        // SAFETY: `entries` has `byte_len` writable bytes of `libc::statfs`.
-        let n = unsafe { libc::getfsstat(entries.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        for _ in 0..MAX_ATTEMPTS {
+            let count = loop {
+                // SAFETY: `getfsstat(NULL, 0, MNT_NOWAIT)` queries the mount count without
+                // blocking on filesystem callbacks.
+                let res = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+                if res < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                break res;
+            };
+
+            let capacity = usize::try_from(count).unwrap_or(0).saturating_add(extra);
+            // SAFETY: `libc::statfs` is a C POD struct where an all-zero bit pattern is valid.
+            let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
+            let byte_len = entries
+                .len()
+                .checked_mul(size_of::<libc::statfs>())
+                .and_then(|n| libc::c_int::try_from(n).ok())
+                .ok_or_else(|| io::Error::other("getfsstat buffer size overflow"))?;
+
+            let n = loop {
+                // SAFETY: `entries` has `byte_len` writable bytes of `libc::statfs`.
+                let res =
+                    unsafe { libc::getfsstat(entries.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
+                if res < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                break res;
+            };
+            let n = usize::try_from(n).unwrap_or(0);
+            if n < entries.len() {
+                entries.truncate(n);
+                return Ok(entries);
+            }
+            extra = extra.saturating_mul(2);
         }
-        let n = usize::try_from(n).unwrap_or(0);
-        if n >= entries.len() {
-            return Err(io::Error::other(
-                "getfsstat buffer filled; mount list may be incomplete",
-            ));
-        }
-        entries.truncate(n);
-        Ok(entries)
+
+        Err(io::Error::other(
+            "getfsstat buffer filled; mount list may be incomplete",
+        ))
     }
 
     fn fsid_val(fsid: libc::fsid_t) -> [i32; 2] {
@@ -1555,11 +1933,11 @@ mod tests {
 
     use super::{
         FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, LinuxStatStrategy,
-        MacOsHelperFailureCheck, MountProbe, UnmountOutcome, capture_linux_with,
-        classify_fusermount3_failure, classify_macos_helper_failure, diff_unique_fsid,
-        parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id,
-        probe_linux_with, select_freebsd_fsid, select_linux_pre_mount_with,
-        try_unmount_freebsd_with,
+        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, UnmountOutcome, capture_freebsd_with,
+        capture_linux_with, classify_fusermount3_failure, classify_macos_helper_failure,
+        diff_unique_fsid, is_freebsd_fuse_fstype, parse_fdinfo_fuse_connection,
+        parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with, probe_macos_with,
+        select_freebsd_fsid, select_linux_pre_mount_with, try_unmount_freebsd_with,
     };
 
     #[test]
@@ -1634,7 +2012,7 @@ mod tests {
         assert!(matches!(
             probe,
             MountProbe::Unknown {
-                legacy_pollerr: false,
+                unverifiable_dead_conn: false,
                 ..
             }
         ));
@@ -1662,7 +2040,7 @@ mod tests {
         assert!(matches!(
             probe,
             MountProbe::Unknown {
-                legacy_pollerr: false,
+                unverifiable_dead_conn: false,
                 ..
             }
         ));
@@ -1690,7 +2068,7 @@ mod tests {
         assert!(matches!(
             probe,
             MountProbe::Unknown {
-                legacy_pollerr: true,
+                unverifiable_dead_conn: true,
                 ..
             }
         ));
@@ -1822,7 +2200,7 @@ mod tests {
         assert!(matches!(
             probe,
             MountProbe::Unknown {
-                legacy_pollerr: false,
+                unverifiable_dead_conn: false,
                 ..
             }
         ));
@@ -1832,7 +2210,7 @@ mod tests {
     fn linux_capture_binds_to_connection_and_rejects_early_pollerr() {
         let order = std::cell::RefCell::new(Vec::new());
         let ok = capture_linux_with(
-            Some((8, 1)),
+            (8, 1),
             || {
                 order.borrow_mut().push("stat_path");
                 Ok(LinuxPathStat {
@@ -1855,7 +2233,7 @@ mod tests {
         // Replacement race: A unmounted before capture, so POLLERR is set.
         assert!(
             capture_linux_with(
-                Some((8, 1)),
+                (8, 1),
                 || Ok(LinuxPathStat {
                     dev: (0, 99),
                     unique_mount_id: Some(1002),
@@ -1870,7 +2248,7 @@ mod tests {
         // Overmount mismatch caught by Linux 6.16 fdinfo `fuse_connection`.
         assert!(
             capture_linux_with(
-                Some((8, 1)),
+                (8, 1),
                 || Ok(LinuxPathStat {
                     dev: (0, 99),
                     unique_mount_id: Some(1002),
@@ -1885,7 +2263,7 @@ mod tests {
         // Pre-mount directory device unchanged.
         assert!(
             capture_linux_with(
-                Some((0, 42)),
+                (0, 42),
                 || Ok(LinuxPathStat {
                     dev: (0, 42),
                     unique_mount_id: Some(1001),
@@ -1900,7 +2278,7 @@ mod tests {
         // Neither STATX_MNT_ID_UNIQUE nor STATX_MNT_ID / fdinfo mnt_id available.
         assert!(
             capture_linux_with(
-                Some((8, 1)),
+                (8, 1),
                 || Ok(LinuxPathStat {
                     dev: (0, 42),
                     unique_mount_id: None,
@@ -1993,16 +2371,22 @@ mod tests {
     }
 
     #[test]
-    fn fdinfo_and_mountinfo_parsers_extract_ids_and_dev() {
-        let sample = "pos:\t0\nflags:\t02004002\nmnt_id:\t23\nfuse_connection:\t42\n";
+    fn fdinfo_and_mountinfo_parsers_extract_ids_and_dev_with_non_utf8_paths() {
+        let sample = b"pos:\t0\nflags:\t02004002\nmnt_id:\t23\nfuse_connection:\t42\n";
         assert_eq!(parse_fdinfo_fuse_connection(sample), Some(42));
         assert_eq!(parse_fdinfo_mnt_id(sample), Some(23));
-        assert_eq!(parse_fdinfo_fuse_connection("pos:\t0\nmnt_id:\t23\n"), None);
-        assert_eq!(parse_fdinfo_mnt_id("pos:\t0\nflags:\t02004002\n"), None);
+        assert_eq!(
+            parse_fdinfo_fuse_connection(b"pos:\t0\nmnt_id:\t23\n"),
+            None
+        );
+        assert_eq!(parse_fdinfo_mnt_id(b"pos:\t0\nflags:\t02004002\n"), None);
 
-        let mountinfo = "\
+        // Unrelated mount entry contains raw non-UTF-8 bytes in its mountpoint pathname.
+        let mountinfo: &[u8] = b"\
+21 1 8:0 / /mnt/non\xffutf8 rw,relatime - ext4 /dev/sda0 rw\n\
 22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
 23 22 0:42 / /tmp/my\\040mount rw,nosuid,nodev - fuse.infinidysk infinidysk rw\n";
+        assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 21), Some((8, 0)));
         assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 22), Some((8, 1)));
         assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 23), Some((0, 42)));
         assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 99), None);
@@ -2067,22 +2451,90 @@ mod tests {
     }
 
     #[test]
-    fn freebsd_capture_rejects_redacted_zero_fsid() {
+    fn freebsd_capture_rejects_redacted_or_dead_and_checks_order() {
         assert_eq!(select_freebsd_fsid(&[], &[[10, 20]]), Ok([10, 20]));
         assert!(select_freebsd_fsid(&[], &[[0, 0]]).is_err());
         assert!(select_freebsd_fsid(&[[1, 2]], &[[1, 2], [0, 0]]).is_err());
+
+        assert!(is_freebsd_fuse_fstype(b"fusefs"));
+        assert!(is_freebsd_fuse_fstype(b"fusefs.infinidysk"));
+        assert!(!is_freebsd_fuse_fstype(b"fusefs_other"));
+        assert!(!is_freebsd_fuse_fstype(b"ufs"));
+
+        let order = std::cell::RefCell::new(Vec::new());
+        let captured = capture_freebsd_with(
+            Ok(vec![[1, 2]]),
+            || {
+                order.borrow_mut().push("after");
+                Ok(vec![[1, 2], [10, 20]])
+            },
+            || {
+                order.borrow_mut().push("is_dead");
+                Ok(false)
+            },
+        )
+        .expect("live capture succeeds");
+        assert_eq!(captured, [10, 20]);
+        assert_eq!(*order.borrow(), ["after", "is_dead"]);
+
+        // Dead device during capture rejects the sample (prevents adopting replacement B).
+        assert!(capture_freebsd_with(Ok(vec![]), || Ok(vec![[10, 20]]), || Ok(true)).is_err());
     }
 
     #[test]
-    fn freebsd_unmount_verifies_authoritatively_and_rejects_reuse_or_redacted_fsid() {
-        // Redacted [0, 0] refuses without calling unmount(MNT_BYFSID).
+    fn freebsd_unmount_verifies_liveness_and_rejects_recycled_or_redacted_fsid() {
+        // Redacted [0, 0] refuses without calling getfsstat or unmount(MNT_BYFSID).
         let redacted = try_unmount_freebsd_with(
             Some([0, 0]),
             b"/mnt/a",
             || unreachable!("should fail before getfsstat"),
+            || unreachable!("should fail before kevent"),
+            || unreachable!("must never drop/unmount FSID:0:0"),
             |_| unreachable!("must never unmount FSID:0:0"),
         );
         assert!(matches!(redacted, UnmountOutcome::UnknownOwnership { .. }));
+
+        // Recycled 16-bit FSID at the EXACT original path with dead device MUST fail closed
+        // without calling unmount(MNT_BYFSID) so replacement mount B is never detached.
+        let recycled_at_same_path = try_unmount_freebsd_with(
+            Some([10, 20]),
+            b"/mnt/a",
+            || {
+                Ok(vec![FreeBsdMountEntry {
+                    fstype: b"fusefs".to_vec(),
+                    path: b"/mnt/a".to_vec(),
+                    fsid: [10, 20],
+                }])
+            },
+            || Ok(true),
+            || unreachable!("must never unmount recycled FSID after disconnect"),
+            |_| unreachable!("must never unmount recycled FSID after disconnect"),
+        );
+        assert!(matches!(
+            recycled_at_same_path,
+            UnmountOutcome::UnknownOwnership {
+                unverifiable_dead_conn: true,
+                ..
+            }
+        ));
+
+        // Dead device with absent MNT_NOWAIT entry also fails closed (cannot distinguish
+        // completed external unmount from an in-progress competing dounmount).
+        let dead_absent = try_unmount_freebsd_with(
+            Some([10, 20]),
+            b"/mnt/a",
+            || Ok(Vec::new()),
+            || Ok(true),
+            || unreachable!("must not unmount when device is dead"),
+            |_| unreachable!("must not unmount when device is dead"),
+        );
+        assert!(matches!(
+            dead_absent,
+            UnmountOutcome::UnknownOwnership {
+                unverifiable_dead_conn: true,
+                ..
+            }
+        ));
 
         // FSID reused at another path refuses without calling unmount(MNT_BYFSID).
         let reused = try_unmount_freebsd_with(
@@ -2095,16 +2547,20 @@ mod tests {
                     fsid: [10, 20],
                 }])
             },
+            || Ok(false),
+            || unreachable!("must never unmount reused FSID at another path"),
             |_| unreachable!("must never unmount reused FSID at another path"),
         );
         assert!(matches!(reused, UnmountOutcome::UnknownOwnership { .. }));
 
-        // Absent from MNT_NOWAIT (competing dounmount in progress): must still check MNT_BYFSID
-        // authoritatively and preserve EBUSY instead of reporting false ConfirmedExternalUnmount.
+        // Absent from MNT_NOWAIT while device is still alive (competing dounmount in progress):
+        // must still check MNT_BYFSID authoritatively and preserve EBUSY.
         let busy_in_progress = try_unmount_freebsd_with(
             Some([10, 20]),
             b"/mnt/a",
             || Ok(Vec::new()),
+            || Ok(false),
+            || {},
             |_| Err(io::Error::from_raw_os_error(libc::EBUSY)),
         );
         assert!(matches!(
@@ -2112,11 +2568,13 @@ mod tests {
             UnmountOutcome::Refused(err) if err.raw_os_error() == Some(libc::EBUSY)
         ));
 
-        // Absent from MNT_NOWAIT and authoritative ENOENT confirms external unmount.
+        // Absent from MNT_NOWAIT while alive, then authoritative ENOENT confirms external unmount.
         let confirmed = try_unmount_freebsd_with(
             Some([10, 20]),
             b"/mnt/a",
             || Ok(Vec::new()),
+            || Ok(false),
+            || {},
             |_| Err(io::Error::from_raw_os_error(libc::ENOENT)),
         );
         assert!(matches!(
@@ -2124,37 +2582,135 @@ mod tests {
             UnmountOutcome::ConfirmedExternalUnmount
         ));
 
-        // Matching entry at path unmounts cleanly.
+        // Live mount with `fusefs.<subtype>` verifies order: snapshot -> is_dead -> close fd -> unmount.
+        let order = std::cell::RefCell::new(Vec::new());
         let ok = try_unmount_freebsd_with(
             Some([10, 20]),
             b"/mnt/a",
             || {
+                order.borrow_mut().push("snapshot");
                 Ok(vec![FreeBsdMountEntry {
-                    fstype: b"fusefs".to_vec(),
+                    fstype: b"fusefs.infinidysk".to_vec(),
                     path: b"/mnt/a".to_vec(),
                     fsid: [10, 20],
                 }])
             },
+            || {
+                order.borrow_mut().push("is_dead");
+                Ok(false)
+            },
+            || order.borrow_mut().push("before_unmount"),
             |fsid| {
+                order.borrow_mut().push("unmount");
                 assert_eq!(fsid, [10, 20]);
                 Ok(())
             },
         );
         assert!(matches!(ok, UnmountOutcome::Unmounted));
+        assert_eq!(
+            *order.borrow(),
+            ["snapshot", "is_dead", "before_unmount", "unmount"]
+        );
     }
 
     #[test]
-    fn macos_helper_failure_preserves_helper_error_separately_from_ownership() {
-        let helper_err = io::Error::other("mount_macfuse exited with status 1");
-        assert_eq!(
-            classify_macos_helper_failure(&[[1, 2]], Ok(vec![[1, 2]]), &helper_err),
-            MacOsHelperFailureCheck::NotMounted {
-                helper_err: "mount_macfuse exited with status 1".into(),
-            }
+    fn macos_probe_verifies_liveness_and_rejects_recycled_fsid() {
+        // Absent FSID in XNU getfsstat(VFS_ITERATE_NOSKIP_UNMOUNT) confirms external unmount.
+        let absent = probe_macos_with(
+            [10, 20],
+            b"/Volumes/a",
+            || {
+                Ok(vec![MacOsMountEntry {
+                    path: b"/Volumes/a".to_vec(),
+                    fsid: [30, 40],
+                }])
+            },
+            || unreachable!("absent FSID confirms external unmount without device check"),
         );
+        assert_eq!(absent, MountProbe::ConfirmedExternalUnmount);
 
-        let new_mount =
-            classify_macos_helper_failure(&[[1, 2]], Ok(vec![[1, 2], [3, 4]]), &helper_err);
+        // Recycled 16-bit FSID at original path with dead device fails closed (never detaches B).
+        let recycled = probe_macos_with(
+            [10, 20],
+            b"/Volumes/a",
+            || {
+                Ok(vec![MacOsMountEntry {
+                    path: b"/Volumes/a".to_vec(),
+                    fsid: [10, 20],
+                }])
+            },
+            || Ok(true),
+        );
+        assert!(matches!(
+            recycled,
+            MountProbe::Unknown {
+                unverifiable_dead_conn: true,
+                ..
+            }
+        ));
+
+        // Live device checks snapshot before is_dead and verifies topmost mount at path.
+        let order = std::cell::RefCell::new(Vec::new());
+        let ours = probe_macos_with(
+            [10, 20],
+            b"/Volumes/a",
+            || {
+                order.borrow_mut().push("snapshot");
+                Ok(vec![MacOsMountEntry {
+                    path: b"/Volumes/a".to_vec(),
+                    fsid: [10, 20],
+                }])
+            },
+            || {
+                order.borrow_mut().push("is_dead");
+                Ok(false)
+            },
+        );
+        assert_eq!(ours, MountProbe::StillOurs);
+        assert_eq!(*order.borrow(), ["snapshot", "is_dead"]);
+
+        // Live mount covered by a newer overmount at the same path fails closed.
+        let overmounted = probe_macos_with(
+            [10, 20],
+            b"/Volumes/a",
+            || {
+                Ok(vec![
+                    MacOsMountEntry {
+                        path: b"/Volumes/a".to_vec(),
+                        fsid: [10, 20],
+                    },
+                    MacOsMountEntry {
+                        path: b"/Volumes/a".to_vec(),
+                        fsid: [30, 40],
+                    },
+                ])
+            },
+            || Ok(false),
+        );
+        assert!(matches!(
+            overmounted,
+            MountProbe::Unknown {
+                unverifiable_dead_conn: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn macos_helper_failure_preserves_original_io_error_separately_from_ownership() {
+        let wait_err = io::Error::from_raw_os_error(libc::ECHILD);
+        match classify_macos_helper_failure(&[[1, 2]], Ok(vec![[1, 2]]), wait_err) {
+            MacOsHelperFailureCheck::NotMounted { helper_err } => {
+                assert_eq!(helper_err.raw_os_error(), Some(libc::ECHILD));
+            }
+            other => panic!("expected NotMounted preserving raw errno, got {other:?}"),
+        }
+
+        let new_mount = classify_macos_helper_failure(
+            &[[1, 2]],
+            Ok(vec![[1, 2], [3, 4]]),
+            io::Error::other("mount_macfuse exited with status 1"),
+        );
         assert!(matches!(
             new_mount,
             MacOsHelperFailureCheck::Unknown(ref reason)
@@ -2164,7 +2720,7 @@ mod tests {
         let stat_err = classify_macos_helper_failure(
             &[[1, 2]],
             Err(io::Error::from_raw_os_error(libc::EIO)),
-            &helper_err,
+            io::Error::other("mount_macfuse exited with status 1"),
         );
         assert!(matches!(
             stat_err,
@@ -2175,7 +2731,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_wait_for_capture_resolves_delayed_identity_and_times_out_cleanly() {
+    fn macos_wait_for_capture_preserves_raw_helper_error_and_times_out_cleanly() {
         use std::path::PathBuf;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
@@ -2184,26 +2740,29 @@ mod tests {
         use crate::raw::connection::Slot;
 
         // Delayed capture finishes before the deadline and stores the resolved identity inside
-        // `wait_for_capture` itself (verified BEFORE joining the writer or calling resolve_identity).
+        // `wait_for_capture` itself (verified BEFORE joining the writer or calling resolve_identity),
+        // preserving the raw OS error on ConfirmedNotMounted.
         let slot = Arc::new(Slot::default());
         let slot_writer = slot.clone();
         let mount = MacOsMount::new(PathBuf::from("/tmp/nonexistent-fuse-test"), slot);
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             slot_writer.put(MacOsCapturedIdentity::ConfirmedNotMounted {
-                helper_err: "mount_macfuse exited with status 1".into(),
+                helper_err: io::Error::from_raw_os_error(libc::ECHILD),
             });
         });
         crate::raw::session::block_on(mount.wait_for_capture(Duration::from_secs(2)));
         assert!(
             mount.is_resolved(),
-            "wait_for_capture must populate MacOsIdentity::Resolved before returning"
+            "wait_for_capture must populate MacOsIdentity before returning"
         );
         handle.join().expect("writer thread");
-        assert_eq!(
-            mount.resolve_identity(),
-            MacOsResolution::HelperFailedNotMounted("mount_macfuse exited with status 1".into())
-        );
+        match mount.try_unmount(None) {
+            UnmountOutcome::Refused(err) => {
+                assert_eq!(err.raw_os_error(), Some(libc::ECHILD), "{err}");
+            }
+            other => panic!("expected Refused(ECHILD), got {other:?}"),
+        }
 
         // Unfilled capture waits until the bounded deadline and fails closed as Unknown.
         let never_filled = Arc::new(Slot::default());
@@ -2220,8 +2779,32 @@ mod tests {
             "timed-out wait_for_capture must leave identity pending"
         );
         assert!(matches!(
-            mount_timeout.resolve_identity(),
+            mount_timeout.resolve_identity(None),
             MacOsResolution::Probe(MountProbe::Unknown { .. })
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_device_dead_check_handles_char_device_and_socket() {
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        use super::macos::is_macos_device_dead;
+
+        // Character device (`/dev/null`, whose XNU `d_select` is `seltrue`) exercises the
+        // `select(exceptfds)` path and reports ready; `poll(events = 0)` would ignore it.
+        let dev_null = File::open("/dev/null").expect("open /dev/null");
+        assert!(is_macos_device_dead(dev_null.as_fd()).expect("select /dev/null"));
+
+        // Non-character descriptor exercises the `poll(POLLHUP)` path: unread data is still alive,
+        // closing the peer marks it dead.
+        let (ours, mut peer) = UnixStream::pair().expect("socketpair");
+        peer.write_all(b"ping").expect("write ping");
+        assert!(!is_macos_device_dead(ours.as_fd()).expect("poll alive socket"));
+        drop(peer);
+        assert!(is_macos_device_dead(ours.as_fd()).expect("poll closed socket"));
     }
 }

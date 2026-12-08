@@ -1365,7 +1365,6 @@ fn mount_handle_with(
         inner: Some(MountHandleInner {
             task: session.start(),
             mount_target: MountTarget::Mock(mount),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             connection: Arc::downgrade(&connection),
             destroy_notify: Arc::new(async_notify::Notify::new()),
             reads,
@@ -1469,7 +1468,7 @@ async fn confirmed_external_unmount_succeeds_without_error() {
 async fn unknown_ownership_reports_cleanup_error() {
     let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
         err: std::io::Error::other("ownership unknown"),
-        legacy_pollerr: false,
+        unverifiable_dead_conn: false,
     });
     let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;

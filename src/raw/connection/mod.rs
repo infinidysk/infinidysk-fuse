@@ -1,11 +1,18 @@
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::panic::AssertUnwindSafe;
+#[cfg(target_os = "macos")]
+use std::pin::pin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+use futures_util::future::{self, Either};
 
 #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
 pub use async_io::FuseConnection;
@@ -142,6 +149,74 @@ impl<T> Slot<T> {
     }
 }
 
+/// How long macOS descriptor-handoff error handling waits for `mount_macfuse` to exit.
+#[cfg(target_os = "macos")]
+const MACOS_HELPER_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Awaits a value from `slot` up to `limit` without depending on a runtime timer.
+///
+/// The deadline thread wakes and exits as soon as `slot` resolves or the future is dropped.
+#[cfg(target_os = "macos")]
+pub(crate) async fn wait_slot_timeout<T>(slot: &Slot<T>, limit: Duration) -> Option<T> {
+    if let Some(value) = slot.try_take() {
+        return Some(value);
+    }
+
+    let expired = Arc::new(async_notify::Notify::new());
+    let notify = expired.clone();
+    let (cancel_tx, cancel_rx) = mpsc::sync_channel::<()>(0);
+    let Ok(_) = std::thread::Builder::new()
+        .name("fuse-slot-deadline".into())
+        .spawn(move || {
+            if matches!(
+                cancel_rx.recv_timeout(limit),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                notify.notify();
+            }
+        })
+    else {
+        return slot.try_take();
+    };
+
+    let take = pin!(slot.take());
+    let deadline = pin!(expired.notified());
+    let value = match future::select(take, deadline).await {
+        Either::Left((value, _)) => Some(value),
+        Either::Right(_) => slot.try_take(),
+    };
+    drop(cancel_tx);
+    value
+}
+
+/// Preserves `mount_macfuse`'s exit status or wait error alongside a failed descriptor handoff.
+#[cfg(target_os = "macos")]
+async fn combine_macos_handoff_error(
+    recv_err: io::Error,
+    helper_done: &Slot<io::Result<()>>,
+) -> io::Error {
+    combine_macos_handoff_error_with(recv_err, helper_done, MACOS_HELPER_EXIT_WAIT).await
+}
+
+#[cfg(target_os = "macos")]
+async fn combine_macos_handoff_error_with(
+    recv_err: io::Error,
+    helper_done: &Slot<io::Result<()>>,
+    wait: Duration,
+) -> io::Error {
+    match wait_slot_timeout(helper_done, wait).await {
+        Some(Err(helper_err)) => {
+            let kind = if helper_err.kind() != io::ErrorKind::Other {
+                helper_err.kind()
+            } else {
+                recv_err.kind()
+            };
+            io::Error::new(kind, format!("{recv_err} ({helper_err})"))
+        }
+        Some(Ok(())) | None => recv_err,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -238,5 +313,96 @@ pub(crate) mod test_util {
             Either::Left((output, _)) => Some(output),
             Either::Right(_) => None,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use std::io;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{Slot, combine_macos_handoff_error_with, wait_slot_timeout};
+
+    #[test]
+    fn combine_macos_handoff_error_preserves_helper_status_and_bounds_wait() {
+        // Immediate helper failure is attached without waiting.
+        let slot = Slot::default();
+        slot.put(Err(io::Error::other("mount_macfuse exited with status 1")));
+        let combined = crate::raw::session::block_on(combine_macos_handoff_error_with(
+            io::Error::other("mount helper sent no fuse fd"),
+            &slot,
+            Duration::from_secs(2),
+        ));
+        assert!(
+            combined
+                .to_string()
+                .contains("mount helper sent no fuse fd")
+        );
+        assert!(
+            combined
+                .to_string()
+                .contains("mount_macfuse exited with status 1")
+        );
+
+        // Delayed helper failure with non-Other ErrorKind preserves ErrorKind and both messages.
+        let delayed = Arc::new(Slot::default());
+        let writer = delayed.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            writer.put(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "wait failed",
+            )));
+        });
+        let combined = crate::raw::session::block_on(combine_macos_handoff_error_with(
+            io::Error::other("mount helper sent no fuse fd"),
+            &delayed,
+            Duration::from_secs(2),
+        ));
+        handle.join().expect("writer thread");
+        assert_eq!(combined.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            combined
+                .to_string()
+                .contains("mount helper sent no fuse fd")
+        );
+        assert!(combined.to_string().contains("wait failed"));
+
+        // Helper Ok(()) keeps the original handoff error unchanged.
+        let ok_slot = Slot::default();
+        ok_slot.put(Ok(()));
+        let original = crate::raw::session::block_on(combine_macos_handoff_error_with(
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+            &ok_slot,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(original.raw_os_error(), Some(libc::ECONNRESET));
+
+        // Unfilled slot times out within the bound and keeps the original handoff error.
+        let pending = Slot::default();
+        let started = Instant::now();
+        let timed_out = crate::raw::session::block_on(combine_macos_handoff_error_with(
+            io::Error::other("mount helper sent no fuse fd"),
+            &pending,
+            Duration::from_millis(40),
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert_eq!(timed_out.to_string(), "mount helper sent no fuse fd");
+    }
+
+    #[test]
+    fn wait_slot_timeout_returns_promptly_when_filled() {
+        let slot = Arc::new(Slot::default());
+        let writer = slot.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            writer.put(42u32);
+        });
+        let started = Instant::now();
+        let value = crate::raw::session::block_on(wait_slot_timeout(&slot, Duration::from_secs(5)));
+        handle.join().expect("writer thread");
+        assert_eq!(value, Some(42));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

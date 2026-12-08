@@ -63,8 +63,6 @@ use tracing::debug;
 use crate::MountOptions;
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
 use crate::find_fusermount3;
-#[cfg(target_os = "macos")]
-use crate::raw::connection::Slot;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
@@ -73,6 +71,8 @@ use crate::raw::connection::handoff;
 use crate::raw::connection::{BlockingReads, CompleteIoResult};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::raw::connection::{Reader, shut_down_error};
+#[cfg(target_os = "macos")]
+use crate::raw::connection::{Slot, combine_macos_handoff_error};
 #[derive(Debug)]
 pub struct FuseConnection {
     unmount_notify: Arc<Notify>,
@@ -164,12 +164,15 @@ impl FuseConnection {
     }
 
     /// Returns the underlying device descriptor, or `None` for the in-memory test connection.
-    #[cfg(target_os = "linux")]
     pub(crate) fn as_fd_opt(&self) -> Option<BorrowedFd<'_>> {
         match &self.mode {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ConnectionMode::Block(connection) => Some(connection.file.as_fd()),
 
-            #[cfg(feature = "unprivileged")]
+            #[cfg(any(
+                all(target_os = "linux", feature = "unprivileged"),
+                target_os = "freebsd"
+            ))]
             ConnectionMode::NonBlock(connection) => Some(connection.fd.as_fd()),
 
             #[cfg(test)]
@@ -355,11 +358,17 @@ impl BlockFuseConnection {
         })
         .detach();
 
-        let fd = async_global_executor::spawn_blocking(move || {
+        let fd = match async_global_executor::spawn_blocking(move || {
             debug!("wait_thread start");
             handoff::recv_fd(our_end)
         })
-        .await?;
+        .await
+        {
+            Ok(fd) => fd,
+            Err(recv_err) => {
+                return Err(combine_macos_handoff_error(recv_err, &helper_done).await);
+            }
+        };
 
         let mut connection = Self::from_file(File::from(fd))?;
         connection.helper_done = helper_done;

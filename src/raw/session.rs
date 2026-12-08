@@ -16,7 +16,6 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SendError;
@@ -74,10 +73,22 @@ impl MountHandle {
     /// unmount succeeds.
     pub async fn unmount(mut self) -> IoResult<()> {
         let inner = self.inner.take().expect("unmount call twice");
-        match spawn_teardown(inner, false) {
+        let live_connection = inner.connection.upgrade();
+        match spawn_teardown(
+            TeardownPayload {
+                inner,
+                live_connection,
+            },
+            false,
+        ) {
             Ok(teardown) => teardown.take().await,
             // ponytail: with no thread to spare, a cancelled waiter abandons teardown; retry the spawn if this shows up.
-            Err(inner) => inner.inner_unmount(false).await,
+            Err(payload) => {
+                payload
+                    .inner
+                    .inner_unmount(payload.live_connection, false)
+                    .await
+            }
         }
     }
 }
@@ -87,15 +98,28 @@ impl Drop for MountHandle {
         let Some(inner) = self.inner.take() else {
             return;
         };
-        let Err(inner) = spawn_teardown(inner, true) else {
+        // Upgrade synchronously before returning from `Drop` so an immediate `drop(runtime)`
+        // cannot drop the last `Arc<FuseConnection>` before the teardown thread starts probing.
+        let live_connection = inner.connection.upgrade();
+        let Err(payload) = spawn_teardown(
+            TeardownPayload {
+                inner,
+                live_connection,
+            },
+            true,
+        ) else {
             return;
         };
 
         #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
-        let runtime = inner.task.runtime.clone();
+        let runtime = payload.inner.task.runtime.clone();
 
         let cleanup = async move {
-            if let Err(err) = inner.inner_unmount(true).await {
+            if let Err(err) = payload
+                .inner
+                .inner_unmount(payload.live_connection, true)
+                .await
+            {
                 warn!(%err, "unmount on drop failed");
             }
         };
@@ -453,23 +477,33 @@ const READER_EXIT: Duration = Duration::from_secs(10);
 #[cfg(target_os = "macos")]
 const MACOS_CAPTURE_WAIT: Duration = Duration::from_secs(5);
 
-/// Starts teardown on its own thread, so neither a cancelled waiter nor a stopping runtime can
-/// abandon it before the unmount releases the device read. Gives `inner` back if no thread starts.
-fn spawn_teardown(
+struct TeardownPayload {
     inner: MountHandleInner,
+    live_connection: Option<Arc<FuseConnection>>,
+}
+
+/// Starts teardown on its own thread, so neither a cancelled waiter nor a stopping runtime can
+/// abandon it before the unmount releases the device read. Gives `payload` back if no thread
+/// starts.
+fn spawn_teardown(
+    payload: TeardownPayload,
     on_drop: bool,
-) -> Result<Arc<Slot<IoResult<()>>>, MountHandleInner> {
+) -> Result<Arc<Slot<IoResult<()>>>, TeardownPayload> {
     let slot = Arc::new(Slot::default());
     let result = slot.clone();
-    let (handoff, received) = std::sync::mpsc::sync_channel::<MountHandleInner>(0);
+    let (handoff, received) = std::sync::mpsc::sync_channel::<TeardownPayload>(0);
     let spawned = std::thread::Builder::new()
         .name("fuse-teardown".into())
         .spawn(move || {
-            let Ok(inner) = received.recv() else {
+            let Ok(payload) = received.recv() else {
                 return;
             };
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                block_on(inner.inner_unmount(on_drop))
+                block_on(
+                    payload
+                        .inner
+                        .inner_unmount(payload.live_connection, on_drop),
+                )
             }))
             .unwrap_or_else(|_| Err(IoError::other("fuse teardown panicked")));
             if on_drop && let Err(err) = &outcome {
@@ -479,9 +513,11 @@ fn spawn_teardown(
         });
     if let Err(err) = spawned {
         warn!(%err, "no teardown thread, tearing down on the runtime");
-        return Err(inner);
+        return Err(payload);
     }
-    handoff.send(inner).map_err(|SendError(inner)| inner)?;
+    handoff
+        .send(payload)
+        .map_err(|SendError(payload)| payload)?;
     Ok(slot)
 }
 
@@ -524,14 +560,12 @@ async fn reader_deadline(limit: Duration) -> IoResult<()> {
 struct MountHandleInner {
     task: SessionTask,
     mount_target: MountTarget,
-    /// Weak handle to the Linux or macOS device connection. Holding `Weak` (not `Arc`) ensures
-    /// that if the session fails or panics while the caller retains [`MountHandle`], the last
-    /// device descriptor closes immediately and wakes pending kernel waiters. During teardown of a
-    /// still-live session, `inner_unmount` temporarily upgrades this: on Linux across `try_unmount`
-    /// so the healthy `!POLLERR` probe path works without `statmount`, and on macOS across
-    /// `wait_for_capture` so eager identity capture sees a live connection before teardown drops
-    /// it and runs `unmount(2)`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Weak handle to the device connection. Holding `Weak` (not `Arc`) ensures that if the
+    /// session fails or panics while the caller retains [`MountHandle`], the last device
+    /// descriptor closes immediately and wakes pending kernel waiters. When `unmount()` or `Drop`
+    /// begins, it upgrades this synchronously into `live_connection` so a live session's device
+    /// stays reachable for ownership verification even if the caller immediately drops the
+    /// runtime; each platform drops `live_connection` at the right point inside `try_unmount`.
     connection: Weak<FuseConnection>,
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
@@ -540,21 +574,13 @@ struct MountHandleInner {
 impl MountHandleInner {
     /// Ends the session, verifies mount ownership before unmounting, and waits for blocking reads.
     /// A session error wins over an unmount error.
-    async fn inner_unmount(mut self, on_drop: bool) -> IoResult<()> {
-        // If the session is still live, temporarily keep the connection reachable:
-        // - Linux: across `try_unmount` so the healthy `!POLLERR` check succeeds without
-        //   `statmount`, then drop it right after.
-        // - macOS: across `wait_for_capture` so eager identity capture sees a live device, then
-        //   drop it before stopping the session and invoking `unmount(2)`.
-        // If the session already failed or exited, `upgrade()` returns `None` immediately.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let live_connection = self.connection.upgrade();
-
+    async fn inner_unmount(
+        mut self,
+        live_connection: Option<Arc<FuseConnection>>,
+        on_drop: bool,
+    ) -> IoResult<()> {
         #[cfg(target_os = "macos")]
-        {
-            self.mount_target.wait_for_capture(MACOS_CAPTURE_WAIT).await;
-            drop(live_connection);
-        }
+        self.mount_target.wait_for_capture(MACOS_CAPTURE_WAIT).await;
 
         self.reads.close();
         self.destroy_notify.notify();
@@ -567,16 +593,7 @@ impl MountHandleInner {
         let session_failed = self.task.failed || session.is_err();
 
         // Only the unmount releases a blocked read, so wait for reads after it, never before.
-        #[cfg(target_os = "linux")]
-        let outcome = self.mount_target.try_unmount(
-            live_connection
-                .as_deref()
-                .and_then(FuseConnection::as_fd_opt),
-        );
-        #[cfg(target_os = "linux")]
-        drop(live_connection);
-        #[cfg(not(target_os = "linux"))]
-        let outcome = self.mount_target.try_unmount();
+        let outcome = self.mount_target.try_unmount(live_connection);
 
         let unmounted = match outcome {
             UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount => {
@@ -584,15 +601,15 @@ impl MountHandleInner {
             }
             UnmountOutcome::UnknownOwnership {
                 err,
-                legacy_pollerr,
-            } if on_drop && legacy_pollerr => {
+                unverifiable_dead_conn,
+            } if on_drop && unverifiable_dead_conn => {
                 if session_failed {
                     warn!(
                         %err,
-                        "session failed; leaving mount attached on drop because ownership cannot be verified without unique mount ID"
+                        "session failed; leaving mount attached on drop because ownership cannot be verified after device disconnect"
                     );
                 } else {
-                    debug!(%err, "skipping unmount on drop after POLLERR without unique mount ID");
+                    debug!(%err, "skipping unmount on drop after device disconnect without non-recyclable mount ID");
                 }
                 Ok(())
             }
@@ -953,9 +970,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_freebsd(
             canonical_path.clone(),
             before_fsids,
+            fuse_connection.as_fd(),
         )));
         let reads = fuse_connection.blocking_reads();
-        self.fuse_connection.replace(Arc::new(fuse_connection));
+        let connection = Arc::new(fuse_connection);
+        let connection_weak = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
 
         self.filesystem.replace(Arc::new(fs));
 
@@ -965,6 +985,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             inner: Some(MountHandleInner {
                 task: self.start(),
                 mount_target,
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
             }),
