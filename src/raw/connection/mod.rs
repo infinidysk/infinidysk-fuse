@@ -3,7 +3,7 @@ use std::io;
 use std::panic::AssertUnwindSafe;
 #[cfg(target_os = "macos")]
 use std::pin::pin;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc;
