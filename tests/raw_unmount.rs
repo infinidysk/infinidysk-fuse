@@ -189,18 +189,46 @@ fn escape_mountinfo_path(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn is_mounted(canonical_path: &Path) -> bool {
-    let mountinfo = std::fs::read("/proc/self/mountinfo").unwrap();
+fn try_is_mounted(canonical_path: &Path) -> std::io::Result<bool> {
+    let mountinfo = std::fs::read("/proc/self/mountinfo")?;
     let expected = escape_mountinfo_path(canonical_path.as_os_str().as_bytes());
-    mountinfo
+    Ok(mountinfo
         .split(|&b| b == b'\n')
-        .any(|line| line.split(|&b| b == b' ').nth(4) == Some(expected.as_slice()))
+        .any(|line| line.split(|&b| b == b' ').nth(4) == Some(expected.as_slice())))
 }
 
-fn temp_mount_dir() -> (tempfile::TempDir, PathBuf) {
-    let directory = tempfile::tempdir().unwrap();
-    let canonical = std::fs::canonicalize(directory.path()).unwrap();
-    (directory, canonical)
+fn is_mounted(canonical_path: &Path) -> bool {
+    try_is_mounted(canonical_path).expect("read /proc/self/mountinfo")
+}
+
+/// Guard around [`tempfile::TempDir`] that leaves the directory in place on drop when its
+/// canonical path is still mounted, so unwinding after a wedged-mount timeout never hangs inside
+/// `remove_dir_all`.
+struct MountedTempDir {
+    dir: Option<tempfile::TempDir>,
+    canonical: PathBuf,
+}
+
+impl Drop for MountedTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take()
+            && try_is_mounted(&self.canonical).unwrap_or(true)
+        {
+            let _ = dir.keep();
+        }
+    }
+}
+
+fn temp_mount_dir() -> (MountedTempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(dir.path()).unwrap();
+    (
+        MountedTempDir {
+            dir: Some(dir),
+            canonical: canonical.clone(),
+        },
+        canonical,
+    )
 }
 
 /// Calls `std::fs::metadata(path)` on a standalone OS thread (outside Tokio's blocking pool)
