@@ -825,27 +825,14 @@ mod tokio_matrix {
 
         for row in &rows {
             match row.shape {
-                "0 / M (control)" | "1 / M non-driver worker + external stat" => {
-                    assert!(
-                        matches!(row.outcome, ProbeOutcome::Completed(_)),
-                        "expected completion for {} (M={}), got {:?}",
-                        row.shape,
-                        row.workers,
-                        row.outcome
-                    );
-                }
-                "1 / M driver-holder self-mount"
+                "0 / M (control)"
+                | "1 / M non-driver worker + external stat"
+                | "1 / M driver-holder self-mount"
                 | "1 / M driver-holder non-FUSE + external stat"
                 | "(M - 1) / M driver-holder last + external stat" => {
                     assert!(
-                        matches!(
-                            row.outcome,
-                            ProbeOutcome::Stalled {
-                                cleared_by_poke: true,
-                                recovery: "poke",
-                            }
-                        ),
-                        "expected AsyncFd driver stall cleared by poke for {} (M={}), got {:?}",
+                        matches!(row.outcome, ProbeOutcome::Completed(_)),
+                        "expected completion for {} (M={}), got {:?}",
                         row.shape,
                         row.workers,
                         row.outcome

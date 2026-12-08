@@ -75,13 +75,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # Fail if none of the mounted tests ran.
-      # Note: `raw_reader_progress` and the ignored `nonblock_read_stalls_*` lib test assert the
-      # issue #66 baseline stall behavior on AsyncFd; flip those assertions when a transport fix lands.
       - name: Mounted tests (tokio-runtime)
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke -- --ignored 2>&1 | tee nonblock-stall.log
-          grep -qE 'test result: ok\. [1-9][0-9]* passed' nonblock-stall.log
           cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --features=tokio-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted.log
 

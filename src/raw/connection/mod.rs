@@ -33,6 +33,12 @@ mod async_io;
 mod handoff;
 #[cfg(test)]
 mod memory;
+#[cfg(all(
+    target_os = "linux",
+    feature = "unprivileged",
+    feature = "tokio-runtime"
+))]
+mod rescue;
 #[cfg(feature = "tokio-runtime")]
 mod tokio;
 
@@ -46,10 +52,20 @@ pub(crate) struct BlockingReads {
     exited: async_notify::Notify,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ReadsState {
     running: usize,
     closed: bool,
+    on_close: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ReadsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadsState")
+            .field("running", &self.running)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BlockingReads {
@@ -69,8 +85,37 @@ impl BlockingReads {
         Some(ReadGuard(self.clone()))
     }
 
+    /// Registers a callback to run when [`Self::close`] is called, or runs it immediately if
+    /// already closed.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "unprivileged",
+        feature = "tokio-runtime"
+    ))]
+    fn on_close(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let already_closed = {
+            let mut state = self.state();
+            if state.closed {
+                true
+            } else {
+                state.on_close = Some(Box::new(hook));
+                return;
+            }
+        };
+        if already_closed {
+            hook();
+        }
+    }
+
     pub(crate) fn close(&self) {
-        self.state().closed = true;
+        let hook = {
+            let mut state = self.state();
+            state.closed = true;
+            state.on_close.take()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn idle(&self) -> bool {

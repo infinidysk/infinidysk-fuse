@@ -17,6 +17,8 @@ use std::ops::DerefMut;
 ))]
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+use std::os::fd::{AsRawFd, RawFd};
 #[cfg(target_os = "freebsd")]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(
@@ -67,7 +69,10 @@ use tokio::task;
     target_os = "macos"
 ))]
 use tracing::debug;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd"
+))]
 use tracing::warn;
 
 #[cfg(any(
@@ -75,6 +80,8 @@ use tracing::warn;
     target_os = "macos"
 ))]
 use super::handoff;
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+use super::rescue::DriverRescue;
 use super::{BlockingReads, CompleteIoResult};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::{Reader, shut_down_error};
@@ -127,12 +134,14 @@ impl FuseConnection {
         mount_path: impl AsRef<Path>,
         unmount_notify: Arc<Notify>,
     ) -> io::Result<Self> {
+        let reads = Arc::default();
         let connection =
-            NonBlockFuseConnection::new_with_unprivileged(mount_options, mount_path).await?;
+            NonBlockFuseConnection::new_with_unprivileged(mount_options, mount_path, &reads)
+                .await?;
 
         Ok(Self {
             unmount_notify,
-            reads: Arc::default(),
+            reads,
             mode: ConnectionMode::NonBlock(connection),
         })
     }
@@ -437,13 +446,37 @@ impl BlockFuseConnection {
     }
 }
 
+/// Shared ownership of the Linux `/dev/fuse` descriptor between `AsyncFd` and `DriverRescue`.
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+#[derive(Debug)]
+struct SharedFd(Arc<OwnedFd>);
+
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+impl AsRawFd for SharedFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+impl AsFd for SharedFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "freebsd",
 ))]
 #[derive(Debug)]
 struct NonBlockFuseConnection {
+    #[cfg(target_os = "freebsd")]
     fd: AsyncFd<OwnedFd>,
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    fd: AsyncFd<SharedFd>,
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    rescue: DriverRescue,
     read: Mutex<()>,
     #[cfg(target_os = "freebsd")]
     write: Mutex<()>,
@@ -484,6 +517,7 @@ impl NonBlockFuseConnection {
     async fn new_with_unprivileged(
         mount_options: MountOptions,
         mount_path: impl AsRef<Path>,
+        reads: &Arc<BlockingReads>,
     ) -> io::Result<Self> {
         let (helper_end, our_end) = handoff::comm_pair(SockType::SeqPacket)?;
 
@@ -507,36 +541,70 @@ impl NonBlockFuseConnection {
             return Err(io::Error::other("fusermount run failed"));
         }
 
-        let fd = task::spawn_blocking(move || {
-            handoff::recv_fd(our_end).inspect_err(|_| {
-                handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
+        let fd = {
+            let binary_path = binary_path.clone();
+            let mount_path = mount_path.clone();
+            task::spawn_blocking(move || {
+                handoff::recv_fd(our_end).inspect_err(|_| {
+                    handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
+                })
             })
+            .await
+            .map_err(io::Error::other)??
+        };
+
+        Self::from_fd_or_unmount(fd, reads, move || {
+            handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
         })
         .await
-        .map_err(io::Error::other)??;
+    }
 
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    async fn from_fd_or_unmount(
+        fd: OwnedFd,
+        reads: &Arc<BlockingReads>,
+        unmount: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        match Self::from_fd(fd, reads) {
+            Ok(connection) => Ok(connection),
+            Err(err) => {
+                // `fd` was moved into `from_fd` and dropped on error, so the device is closed
+                // before unmounting the helper's mount.
+                if let Err(join_err) = task::spawn_blocking(unmount).await {
+                    warn!(%join_err, "unmount task after failed connection setup failed");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    fn from_fd(fd: OwnedFd, reads: &Arc<BlockingReads>) -> io::Result<Self> {
         Self::set_fd_non_blocking(fd.as_fd())?;
+        let shared = Arc::new(fd);
+        let async_fd = Self::register(SharedFd(shared.clone()))?;
+        let rescue = DriverRescue::new(shared, tokio::runtime::Handle::current(), reads)?;
 
         Ok(Self {
-            fd: Self::register(fd)?,
+            fd: async_fd,
+            rescue,
             read: Mutex::new(()),
         })
     }
 
-    #[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
-    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
-        Self::set_fd_non_blocking(fd.as_fd())?;
-
-        Ok(Self {
-            fd: Self::register(fd)?,
-            read: Mutex::new(()),
-        })
-    }
-
+    #[cfg(target_os = "freebsd")]
     fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
         // SAFETY: `AsyncFd` takes ownership of `fd`, so the descriptor stays open and refers to
         // the same file description until the `AsyncFd` drops it. `OwnedFd::as_raw_fd` always
         // returns that same descriptor.
+        Ok(unsafe { AsyncFd::register(fd) }?)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    fn register(fd: SharedFd) -> io::Result<AsyncFd<SharedFd>> {
+        // SAFETY: `AsyncFd` owns a `SharedFd` holding an `Arc<OwnedFd>`, so the descriptor stays
+        // open and refers to the same file description until the `AsyncFd` drops it.
+        // `SharedFd::as_raw_fd` always returns that same descriptor.
         Ok(unsafe { AsyncFd::register(fd) }?)
     }
 
@@ -578,6 +646,8 @@ impl NonBlockFuseConnection {
                 )
                 .map_err(io::Error::from)
             }) {
+                #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+                self.rescue.mark_progress();
                 return ((header_buf, data_buf), result);
             } else {
                 continue;
@@ -728,15 +798,12 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     #[test]
-    #[ignore = "reproduces Tokio AsyncFd driver starvation (#66); flip and un-ignore when the transport fix lands"]
-    fn nonblock_read_stalls_when_driver_holder_blocks_and_recovers_on_poke() {
+    fn nonblock_read_progresses_when_driver_holder_blocks() {
         use std::future::Future;
         use std::os::fd::OwnedFd;
         use std::sync::Mutex as StdMutex;
 
         use super::NonBlockFuseConnection;
-
-        const STALL_WINDOW: Duration = Duration::from_millis(300);
 
         #[derive(Default)]
         struct ParkState {
@@ -789,6 +856,7 @@ mod tests {
             .expect("build runtime");
 
         let (ours, mut peer) = pair();
+        let reads = Arc::new(BlockingReads::default());
         let (read_done_tx, read_done_rx) = mpsc::channel();
         let (reader_pending_tx, reader_pending_rx) = mpsc::channel();
         let (blocker_entered_tx, blocker_entered_rx) = mpsc::channel();
@@ -800,7 +868,7 @@ mod tests {
 
         let connection = {
             let _guard = runtime.enter();
-            NonBlockFuseConnection::from_fd(OwnedFd::from(ours)).expect("register socket")
+            NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register socket")
         };
 
         runtime.spawn(async move {
@@ -849,22 +917,107 @@ mod tests {
 
         peer.write_all(b"request").expect("write request");
 
-        // With the driver holder blocked and no remote wake, the second worker stays parked.
-        assert_eq!(
-            read_done_rx.recv_timeout(STALL_WINDOW).unwrap_err(),
-            mpsc::RecvTimeoutError::Timeout,
-            "AsyncFd read unexpectedly completed while the driver holder was blocked"
-        );
-
-        // An external spawn wakes the idle second worker, which picks up the I/O driver.
-        runtime.spawn(async {});
-
+        // DriverRescue unparks the idle second worker without any external poke.
         let bytes = read_done_rx
             .recv_timeout(LIMIT)
-            .expect("poke wakes the idle worker and completes the read")
+            .expect("read completes while one worker stays free")
             .expect("read succeeds");
         assert_eq!(bytes, b"request".len());
 
         drop(blocker_release_tx);
+        reads.close();
+        runtime.block_on(async {
+            assert!(within(LIMIT, reads.exited()).await.is_some());
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[test]
+    fn nonblock_rescue_exits_on_reads_close_while_connection_is_held() {
+        use std::os::fd::OwnedFd;
+
+        use super::NonBlockFuseConnection;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (ours, _peer) = pair();
+            let reads = Arc::new(BlockingReads::default());
+            let _connection =
+                NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register");
+
+            assert!(!reads.idle(), "rescue thread holds a read guard");
+            reads.close();
+            assert!(
+                within(LIMIT, reads.exited()).await.is_some(),
+                "closing reads must stop the rescue thread even while the connection stays alive"
+            );
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[test]
+    fn nonblock_from_fd_or_unmount_cleans_up_on_error_only() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::NonBlockFuseConnection;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (ours, _peer) = pair();
+            let reads = Arc::new(BlockingReads::default());
+            let unmounted = Arc::new(AtomicBool::new(false));
+            let unmounted_flag = unmounted.clone();
+            let connection = NonBlockFuseConnection::from_fd_or_unmount(
+                OwnedFd::from(ours),
+                &reads,
+                move || {
+                    unmounted_flag.store(true, Ordering::Release);
+                },
+            )
+            .await
+            .expect("from_fd succeeds on open reads");
+            assert!(
+                !unmounted.load(Ordering::Acquire),
+                "successful setup must not unmount"
+            );
+            reads.close();
+            drop(connection);
+            assert!(within(LIMIT, reads.exited()).await.is_some());
+
+            let (ours, mut peer) = pair();
+            let closed_reads = Arc::new(BlockingReads::default());
+            closed_reads.close();
+            let saw_closed_before_unmount = Arc::new(AtomicBool::new(false));
+            let saw_closed_flag = saw_closed_before_unmount.clone();
+            let err = NonBlockFuseConnection::from_fd_or_unmount(
+                OwnedFd::from(ours),
+                &closed_reads,
+                move || {
+                    peer.set_nonblocking(true).expect("set nonblocking");
+                    let mut buf = [0u8; 1];
+                    let closed = matches!(peer.read(&mut buf), Ok(0));
+                    saw_closed_flag.store(closed, Ordering::Release);
+                },
+            )
+            .await
+            .expect_err("from_fd fails on closed reads");
+            assert_eq!(err.raw_os_error(), Some(libc::ENODEV));
+            assert!(
+                saw_closed_before_unmount.load(Ordering::Acquire),
+                "device descriptor must be closed before unmount runs"
+            );
+        });
     }
 }
