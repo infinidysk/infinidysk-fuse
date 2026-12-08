@@ -2351,9 +2351,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .serve(&fuse_connection, fs.clone(), header_buffer, data_buffer)
             .await;
 
-        // Reject new notification submissions from retained `Notify` clones before settling
-        // callbacks, then wait for in-flight notification workers to finish before `destroy`.
+        // Reject new submissions from retained `Notify` clones and drain accepted notification
+        // workers before starting callback grace, so in-flight request handlers can still send
+        // replies that release kernel locks held against pending notifications.
         self.response_sender().notifications.close();
+        self.response_sender().notifications.drain().await;
 
         let tasks = self
             .tasks
@@ -2362,8 +2364,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         if tasks.settle(self.callback_grace).await && result.is_ok() {
             result = Err(IoError::other("request handler panicked"));
         }
-
-        self.response_sender().notifications.drain().await;
 
         fs.destroy(destroy_request).await;
         debug!("fuse destroyed");

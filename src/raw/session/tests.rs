@@ -2564,19 +2564,36 @@ async fn mount_options_callback_grace_cancels_slow_callbacks_before_destroy() {
     assert_eq!(fs.events(), vec!["getattr", "getattr ended", "destroy"]);
 }
 
+async fn wait_ready_notify(kernel: &mut KernelSide, fs: &TestFs) -> Notify {
+    // Dispatch starts serving requests only after `Filesystem::ready` finishes, so awaiting one
+    // lookup reply guarantees `fs.notify` is populated even when dispatch runs on another executor.
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_LOOKUP as u32,
+            2,
+            ROOT,
+            b"hello\0",
+        )))
+        .expect("send lookup after init");
+    timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("lookup reply within timeout")
+        .expect("lookup reply received");
+    fs.notify
+        .lock()
+        .expect("no test panics while holding notify lock")
+        .clone()
+        .expect("ready stores Notify")
+}
+
 #[tokio::test]
 async fn retained_notifier_rejects_new_submissions_after_shutdown_and_drains_in_flight_before_destroy()
  {
     let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
     let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
-
-    let notify = fs
-        .notify
-        .lock()
-        .expect("no test panics while holding notify lock")
-        .clone()
-        .expect("ready stores Notify");
+    let notify = wait_ready_notify(&mut kernel, &fs).await;
 
     #[cfg(target_os = "linux")]
     let mut gate = kernel.gate_next_write();
@@ -2634,13 +2651,7 @@ async fn cancelled_in_flight_notification_worker_still_drains_before_destroy() {
     let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
     let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
-
-    let notify = fs
-        .notify
-        .lock()
-        .expect("no test panics while holding notify lock")
-        .clone()
-        .expect("ready stores Notify");
+    let notify = wait_ready_notify(&mut kernel, &fs).await;
 
     let mut gate = kernel.gate_next_write();
     let in_flight = tokio::spawn(notify.clone().invalid_entry(ROOT, "hello".into()));

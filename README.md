@@ -147,11 +147,11 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
   cleanly. Call `handle.unmount().await` before shutting down the runtime when
   you need confirmed detach or error reporting.
 - **Callback grace period**: During committed shutdown, new submissions from
-  retained `Notify` clones are rejected with `ENODEV`, in-flight request
-  handlers are given `MountOptions::callback_grace` (10 seconds by default)
-  before remaining handlers are cancelled and joined, and in-flight
-  notification writes finish before `destroy` runs. The grace period applies
-  only to filesystem callbacks, not total shutdown time.
+  retained `Notify` clones are rejected with `ENODEV`, in-flight notification
+  writes drain first, and then in-flight request handlers are given
+  `MountOptions::callback_grace` (10 seconds by default) before remaining
+  handlers are cancelled and joined ahead of `destroy`. The grace period
+  applies only to filesystem callbacks, not total shutdown time.
 
 ## Layers
 
