@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -172,12 +173,55 @@ impl Filesystem for FailingInit {
     }
 }
 
-fn is_mounted(path: &Path) -> bool {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    let path = path.to_str().unwrap();
+/// Escapes a path the way Linux `fs/seq_file.c` (`seq_path` / `mangle_path`) formats mountpoint
+/// fields in `/proc/self/mountinfo`.
+fn escape_mountinfo_path(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b' ' => out.extend_from_slice(b"\\040"),
+            b'\t' => out.extend_from_slice(b"\\011"),
+            b'\n' => out.extend_from_slice(b"\\012"),
+            b'\\' => out.extend_from_slice(b"\\134"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_mounted(canonical_path: &Path) -> bool {
+    let mountinfo = std::fs::read("/proc/self/mountinfo").unwrap();
+    let expected = escape_mountinfo_path(canonical_path.as_os_str().as_bytes());
     mountinfo
-        .lines()
-        .any(|line| line.split(' ').nth(4) == Some(path))
+        .split(|&b| b == b'\n')
+        .any(|line| line.split(|&b| b == b' ').nth(4) == Some(expected.as_slice()))
+}
+
+fn temp_mount_dir() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(directory.path()).unwrap();
+    (directory, canonical)
+}
+
+/// Calls `std::fs::metadata(path)` on a standalone OS thread (outside Tokio's blocking pool)
+/// with an async timeout, so a wedged mount neither starves the test runtime nor hangs runtime
+/// shutdown on failure.
+async fn bounded_metadata(
+    path: PathBuf,
+    wait: Duration,
+    context: &str,
+) -> std::io::Result<std::fs::Metadata> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("fuse-probe-metadata".into())
+        .spawn(move || {
+            let _ = tx.send(std::fs::metadata(path));
+        })
+        .expect("spawn metadata probe thread");
+    timeout(wait, rx)
+        .await
+        .unwrap_or_else(|_| panic!("{context} timed out after {wait:?}"))
+        .expect("metadata probe thread exited without sending")
 }
 
 /// Mounts [`FailingInit`] and returns once INIT reached it.
@@ -199,9 +243,9 @@ async fn mount_failing(path: &Path) -> MountHandle {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn unmount_after_a_session_error_unmounts() {
-    let directory = tempfile::tempdir().unwrap();
-    let has_statmount = supports_unique_mount_id_and_statmount(directory.path());
-    let handle = mount_failing(directory.path()).await;
+    let (_directory, path) = temp_mount_dir();
+    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let handle = mount_failing(&path).await;
 
     let err = timeout(WAIT, handle.unmount())
         .await
@@ -209,23 +253,22 @@ async fn unmount_after_a_session_error_unmounts() {
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
     if has_statmount {
-        assert!(!is_mounted(directory.path()));
-    } else if is_mounted(directory.path()) {
+        assert!(!is_mounted(&path));
+    } else if is_mounted(&path) {
         // On Linux < 6.8, whether teardown raced before or after the session closed `/dev/fuse`
         // determines whether the mount detached or failed closed; clean up if still mounted.
-        let path_for_unmount = directory.path().to_path_buf();
+        let path_for_unmount = path.clone();
         tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
             .await
             .unwrap();
-        assert!(!is_mounted(directory.path()));
+        assert!(!is_mounted(&path));
     }
 }
 
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn unmount_after_polled_session_error_handles_closed_descriptor() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().to_path_buf();
+    let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
     let mut handle = mount_failing(&path).await;
 
@@ -258,8 +301,7 @@ async fn unmount_after_polled_session_error_handles_closed_descriptor() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn dropping_the_handle_after_a_session_error_unmounts() {
-    let directory = tempfile::tempdir().unwrap();
-    let canonical_path = std::fs::canonicalize(directory.path()).unwrap();
+    let (_directory, canonical_path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&canonical_path);
     let _ = installed_drop_teardown_tracker();
     let mut handle = mount_failing(&canonical_path).await;
@@ -547,7 +589,7 @@ async fn mount_identity_capture_does_not_block_before_init() {
     if std::env::var_os(PRE_INIT_CHILD_ENV).is_none() {
         // Run the mount attempt in a child process behind an independent OS-level watchdog so
         // a synchronous deadlock during pre-INIT capture cannot hang this test runner.
-        let directory = tempfile::tempdir().unwrap();
+        let (_directory, canonical_path) = temp_mount_dir();
         let exe = std::env::current_exe().expect("locate current test binary");
         let mut child = std::process::Command::new(exe)
             .args([
@@ -557,7 +599,7 @@ async fn mount_identity_capture_does_not_block_before_init() {
                 "--nocapture",
             ])
             .env(PRE_INIT_CHILD_ENV, "1")
-            .env(PRE_INIT_DIR_ENV, directory.path())
+            .env(PRE_INIT_DIR_ENV, &canonical_path)
             .spawn()
             .expect("spawn pre-INIT watchdog child");
 
@@ -583,14 +625,14 @@ async fn mount_identity_capture_does_not_block_before_init() {
         };
 
         let Some(status) = status else {
-            cleanup_if_mounted(directory.path());
+            cleanup_if_mounted(&canonical_path);
             panic!("mount and identity capture deadlocked before INIT");
         };
         if !status.success() {
-            cleanup_if_mounted(directory.path());
+            cleanup_if_mounted(&canonical_path);
             panic!("pre-INIT child test failed: {status}");
         }
-        assert!(!is_mounted(directory.path()));
+        assert!(!is_mounted(&canonical_path));
         return;
     }
 
@@ -629,8 +671,7 @@ async fn mount_identity_capture_does_not_block_before_init() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().to_path_buf();
+    let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
 
     let fs_a = ProbeFs::default();
@@ -675,11 +716,13 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
     }
 
     assert!(is_mounted(&path), "replacement mount B was detached");
-    let probe_path = path.join("probe");
-    let meta = tokio::task::spawn_blocking(move || std::fs::metadata(probe_path))
-        .await
-        .unwrap()
-        .expect("B must still serve requests");
+    let meta = bounded_metadata(
+        path.join("probe"),
+        WAIT,
+        "replacement mount B liveness probe",
+    )
+    .await
+    .expect("B must still serve requests");
     assert!(meta.is_file());
     assert!(lookups_b.load(Ordering::SeqCst) >= 1);
 
@@ -693,8 +736,7 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = std::fs::canonicalize(directory.path()).unwrap();
+    let (_directory, path) = temp_mount_dir();
     let _ = installed_drop_teardown_tracker();
 
     let mut handle_a = mount_failing(&path).await;
@@ -733,11 +775,13 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
         is_mounted(&path),
         "replacement mount B was detached on drop"
     );
-    let probe_path = path.join("probe");
-    let meta = tokio::task::spawn_blocking(move || std::fs::metadata(probe_path))
-        .await
-        .unwrap()
-        .expect("B must still serve requests after A dropped");
+    let meta = bounded_metadata(
+        path.join("probe"),
+        WAIT,
+        "replacement mount B liveness probe after drop",
+    )
+    .await
+    .expect("B must still serve requests after A dropped");
     assert!(meta.is_file());
     assert!(lookups_b.load(Ordering::SeqCst) >= 1);
 
@@ -751,8 +795,7 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().to_path_buf();
+    let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
 
     let init_called = Arc::new(Notify::new());
@@ -774,19 +817,13 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
     assert!(is_mounted(&path));
 
     // Even while `handle` is still retained, the session has closed `/dev/fuse` so mount access
-    // must fail promptly instead of hanging. Run on a standalone thread (not the Tokio blocking
-    // pool) so a regression reports within `WAIT` instead of hanging runtime drop.
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let probe_path = path.join("probe");
-    std::thread::Builder::new()
-        .name("fuse-probe-access".into())
-        .spawn(move || {
-            let _ = tx.send(std::fs::metadata(probe_path));
-        })
-        .expect("spawn probe thread");
-    let access = rx
-        .recv_timeout(WAIT)
-        .expect("accessing mount after init panic must not hang while handle is retained");
+    // must fail promptly instead of hanging.
+    let access = bounded_metadata(
+        path.join("probe"),
+        WAIT,
+        "accessing mount after init panic while handle is retained",
+    )
+    .await;
     assert!(
         access.is_err(),
         "accessing an aborted mount must fail promptly"
