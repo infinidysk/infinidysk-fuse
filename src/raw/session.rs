@@ -1,5 +1,3 @@
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
@@ -15,9 +13,10 @@ use std::os::unix::ffi::OsStringExt;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::unix::io::AsRawFd;
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SendError;
 use std::task::Context;
@@ -32,9 +31,8 @@ use async_fs::read_dir;
 use async_global_executor::{self as task, Task as JoinHandle};
 use futures_util::future::{self, Either, FutureExt};
 use futures_util::stream::StreamExt;
+#[cfg(target_os = "linux")]
 use nix::mount;
-#[cfg(any(target_os = "freebsd", target_os = "macos"))]
-use nix::mount::MntFlags;
 #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
 use tokio::task::JoinHandle;
 #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
@@ -43,8 +41,6 @@ use tracing::{Instrument, Span, debug, debug_span, error, instrument, warn};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::MountOptions;
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
-use crate::find_fusermount3;
 use crate::helper::*;
 use crate::notify::Notify;
 use crate::raw::abi::*;
@@ -52,6 +48,13 @@ use crate::raw::abi::*;
 use crate::raw::connection::FuseConnection;
 use crate::raw::connection::{BlockingReads, Slot};
 use crate::raw::filesystem::Filesystem;
+#[cfg(target_os = "freebsd")]
+use crate::raw::mount_ownership::snapshot_freebsd_fsids;
+#[cfg(target_os = "linux")]
+use crate::raw::mount_ownership::snapshot_linux_pre_mount;
+use crate::raw::mount_ownership::{MountTarget, OsMount, UnmountOutcome, canonicalize_mount_path};
+#[cfg(target_os = "macos")]
+use crate::raw::mount_ownership::{capture_macos_after_helper, snapshot_macos_fsids};
 use crate::raw::reply::ReplyXAttr;
 use crate::raw::request::Request;
 use crate::{Errno, Inode, SetAttr};
@@ -70,10 +73,22 @@ impl MountHandle {
     /// unmount succeeds.
     pub async fn unmount(mut self) -> IoResult<()> {
         let inner = self.inner.take().expect("unmount call twice");
-        match spawn_teardown(inner, false) {
+        let live_connection = inner.connection.upgrade();
+        match spawn_teardown(
+            TeardownPayload {
+                inner,
+                live_connection,
+            },
+            false,
+        ) {
             Ok(teardown) => teardown.take().await,
             // ponytail: with no thread to spare, a cancelled waiter abandons teardown; retry the spawn if this shows up.
-            Err(inner) => inner.inner_unmount(false).await,
+            Err(payload) => {
+                payload
+                    .inner
+                    .inner_unmount(payload.live_connection, false)
+                    .await
+            }
         }
     }
 }
@@ -83,15 +98,28 @@ impl Drop for MountHandle {
         let Some(inner) = self.inner.take() else {
             return;
         };
-        let Err(inner) = spawn_teardown(inner, true) else {
+        // Upgrade synchronously before returning from `Drop` so an immediate `drop(runtime)`
+        // cannot drop the last `Arc<FuseConnection>` before the teardown thread starts probing.
+        let live_connection = inner.connection.upgrade();
+        let Err(payload) = spawn_teardown(
+            TeardownPayload {
+                inner,
+                live_connection,
+            },
+            true,
+        ) else {
             return;
         };
 
         #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
-        let runtime = inner.task.runtime.clone();
+        let runtime = payload.inner.task.runtime.clone();
 
         let cleanup = async move {
-            if let Err(err) = inner.inner_unmount(true).await {
+            if let Err(err) = payload
+                .inner
+                .inner_unmount(payload.live_connection, true)
+                .await
+            {
                 warn!(%err, "unmount on drop failed");
             }
         };
@@ -425,8 +453,9 @@ async fn grace_expired(grace: Duration) {
 struct SessionTask {
     /// `None` once the [`MountHandle`] future has returned the session result.
     handle: Option<JoinHandle<IoResult<()>>>,
-    /// Whether the session ended without an error, once the [`MountHandle`] future returned.
-    ended_ok: Option<bool>,
+    /// `true` once [`MountHandle::poll`] returned a session error, so a later drop knows the
+    /// session ended in failure even after `handle` was consumed.
+    failed: bool,
     #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
     runtime: tokio::runtime::Handle,
 }
@@ -444,23 +473,37 @@ fn session_result(result: Result<IoResult<()>, task::JoinError>) -> IoResult<()>
 /// How long teardown waits, after the unmount, for blocking reads to return.
 const READER_EXIT: Duration = Duration::from_secs(10);
 
-/// Starts teardown on its own thread, so neither a cancelled waiter nor a stopping runtime can
-/// abandon it before the unmount releases the device read. Gives `inner` back if no thread starts.
-fn spawn_teardown(
+/// How long macOS teardown waits for the eager mount-identity capture task to finish.
+#[cfg(target_os = "macos")]
+const MACOS_CAPTURE_WAIT: Duration = Duration::from_secs(5);
+
+struct TeardownPayload {
     inner: MountHandleInner,
+    live_connection: Option<Arc<FuseConnection>>,
+}
+
+/// Starts teardown on its own thread, so neither a cancelled waiter nor a stopping runtime can
+/// abandon it before the unmount releases the device read. Gives `payload` back if no thread
+/// starts.
+fn spawn_teardown(
+    payload: TeardownPayload,
     on_drop: bool,
-) -> Result<Arc<Slot<IoResult<()>>>, MountHandleInner> {
+) -> Result<Arc<Slot<IoResult<()>>>, TeardownPayload> {
     let slot = Arc::new(Slot::default());
     let result = slot.clone();
-    let (handoff, received) = std::sync::mpsc::sync_channel::<MountHandleInner>(1);
+    let (handoff, received) = std::sync::mpsc::sync_channel::<TeardownPayload>(0);
     let spawned = std::thread::Builder::new()
         .name("fuse-teardown".into())
         .spawn(move || {
-            let Ok(inner) = received.recv() else {
+            let Ok(payload) = received.recv() else {
                 return;
             };
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                block_on(inner.inner_unmount(on_drop))
+                block_on(
+                    payload
+                        .inner
+                        .inner_unmount(payload.live_connection, on_drop),
+                )
             }))
             .unwrap_or_else(|_| Err(IoError::other("fuse teardown panicked")));
             if on_drop && let Err(err) = &outcome {
@@ -470,14 +513,16 @@ fn spawn_teardown(
         });
     if let Err(err) = spawned {
         warn!(%err, "no teardown thread, tearing down on the runtime");
-        return Err(inner);
+        return Err(payload);
     }
-    handoff.send(inner).map_err(|SendError(inner)| inner)?;
+    handoff
+        .send(payload)
+        .map_err(|SendError(payload)| payload)?;
     Ok(slot)
 }
 
 /// Drives `fut` on the calling thread, without a runtime.
-fn block_on<F: Future>(fut: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     struct Unpark(std::thread::Thread);
 
     impl std::task::Wake for Unpark {
@@ -514,26 +559,29 @@ async fn reader_deadline(limit: Duration) -> IoResult<()> {
 #[derive(Debug)]
 struct MountHandleInner {
     task: SessionTask,
-    mount_path: PathBuf,
+    mount_target: MountTarget,
+    /// Weak handle to the device connection. Holding `Weak` (not `Arc`) ensures that if the
+    /// session fails or panics while the caller retains [`MountHandle`], the last device
+    /// descriptor closes immediately and wakes pending kernel waiters. When `unmount()` or `Drop`
+    /// begins, it upgrades this synchronously into `live_connection` so a live session's device
+    /// stays reachable for ownership verification even if the caller immediately drops the
+    /// runtime; each platform drops `live_connection` at the right point inside `try_unmount`.
+    connection: Weak<FuseConnection>,
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
-    #[cfg(any(
-        all(target_os = "linux", feature = "unprivileged"),
-        target_os = "macos"
-    ))]
-    unprivileged: bool,
 }
 
 impl MountHandleInner {
-    /// Ends the session, then unmounts, then waits for blocking reads. A session error wins over
-    /// an unmount error. With `keep_if_ended_ok`, a session that had already ended without an
-    /// error is not unmounted.
-    async fn inner_unmount(mut self, keep_if_ended_ok: bool) -> IoResult<()> {
-        let ended = self
-            .task
-            .handle
-            .as_ref()
-            .is_none_or(|handle| handle.is_finished());
+    /// Ends the session, verifies mount ownership before unmounting, and waits for blocking reads.
+    /// A session error wins over an unmount error.
+    async fn inner_unmount(
+        mut self,
+        live_connection: Option<Arc<FuseConnection>>,
+        on_drop: bool,
+    ) -> IoResult<()> {
+        #[cfg(target_os = "macos")]
+        self.mount_target.wait_for_capture(MACOS_CAPTURE_WAIT).await;
+
         self.reads.close();
         self.destroy_notify.notify();
 
@@ -542,18 +590,32 @@ impl MountHandleInner {
             // The MountHandle future already returned the session result.
             None => Ok(()),
         };
-        let ended_ok = self.task.ended_ok.unwrap_or(session.is_ok());
-        if keep_if_ended_ok && ended && ended_ok {
-            // The kernel ended the session, so it has already released any blocking read.
-            return self.reads_exited().await;
-        }
+        let session_failed = self.task.failed || session.is_err();
 
         // Only the unmount releases a blocked read, so wait for reads after it, never before.
-        let unmounted = match self.os_unmount() {
-            Ok(()) => self.reads_exited().await,
-            Err(err) => Err(err),
+        let outcome = self.mount_target.try_unmount(live_connection);
+
+        let unmounted = match outcome {
+            UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount => {
+                self.reads_exited().await
+            }
+            UnmountOutcome::UnknownOwnership {
+                err,
+                unverifiable_dead_conn,
+            } if on_drop && unverifiable_dead_conn => {
+                if session_failed {
+                    warn!(
+                        %err,
+                        "session failed; leaving mount attached on drop because ownership cannot be verified after device disconnect"
+                    );
+                } else {
+                    debug!(%err, "skipping unmount on drop after device disconnect without non-recyclable mount ID");
+                }
+                Ok(())
+            }
+            UnmountOutcome::Refused(err) | UnmountOutcome::UnknownOwnership { err, .. } => Err(err),
         };
-        match session {
+        let result = match session {
             Err(err) => {
                 if let Err(unmount_err) = unmounted {
                     error!(%unmount_err, "unmount after a session error failed");
@@ -561,7 +623,16 @@ impl MountHandleInner {
                 Err(err)
             }
             Ok(()) => unmounted,
+        };
+        if let Some(path) = self.mount_target.path() {
+            debug!(
+                path = %path.display(),
+                on_drop,
+                ok = result.is_ok(),
+                "mount teardown finished"
+            );
         }
+        result
     }
 
     /// Waits up to [`READER_EXIT`] until no blocking read runs.
@@ -582,32 +653,6 @@ impl MountHandleInner {
             }
         }
     }
-
-    /// Blocks the calling thread; teardown runs it on its own thread.
-    fn os_unmount(&self) -> IoResult<()> {
-        // TODO: freebsd mount is unprivileged, then unmount is unprivileged too?
-        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-        mount::unmount(&self.mount_path, MntFlags::MNT_SYNCHRONOUS)?;
-
-        #[cfg(target_os = "linux")]
-        {
-            #[cfg(feature = "unprivileged")]
-            if self.unprivileged {
-                let status = std::process::Command::new(find_fusermount3()?)
-                    .args([OsStr::new("-u"), self.mount_path.as_os_str()])
-                    .status()?;
-                if !status.success() {
-                    return Err(IoError::other("call fusermount3 -u to unmount failed"));
-                }
-
-                return Ok(());
-            }
-
-            mount::umount(&self.mount_path)?;
-        }
-
-        Ok(())
-    }
 }
 
 impl Future for MountHandle {
@@ -623,7 +668,7 @@ impl Future for MountHandle {
 
         let result = session_result(ready!(Pin::new(handle).poll(cx)));
         task.handle = None;
-        task.ended_ok = Some(result.is_ok());
+        task.failed = result.is_err();
 
         Poll::Ready(result)
     }
@@ -733,29 +778,54 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
+        let canonical_path = canonicalize_mount_path(mount_path)?;
+        let before_fsids = snapshot_macos_fsids(&canonical_path);
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new_with_unprivileged(
             self.mount_options.clone(),
-            mount_path,
+            &canonical_path,
             notify.clone(),
         )
         .await?;
 
         let reads = fuse_connection.blocking_reads();
-        self.fuse_connection.replace(Arc::new(fuse_connection));
+        let helper_done = fuse_connection.macos_helper_done();
+        let connection = Arc::new(fuse_connection);
+        let connection_weak: Weak<FuseConnection> = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
+
+        // Capture FSID eagerly when `mount_macfuse` exits instead of deferring the pathname diff
+        // to teardown, when a replacement mount could already occupy the path.
+        let captured = Arc::new(Slot::default());
+        let captured_slot = captured.clone();
+        let capture_path = canonical_path.clone();
+        let capture_connection = connection_weak.clone();
+        spawn_task(async move {
+            let helper_result = helper_done.take().await;
+            let identity = capture_macos_after_helper(
+                &capture_path,
+                before_fsids,
+                helper_result,
+                &capture_connection,
+            );
+            captured_slot.put(identity);
+        });
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", mount_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: self.start(),
-                mount_path: mount_path.to_path_buf(),
+                mount_target: MountTarget::Os(Box::new(OsMount::new_macos(
+                    canonical_path,
+                    captured,
+                ))),
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
-                unprivileged: true,
             }),
         })
     }
@@ -770,29 +840,39 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
+        let canonical_path = canonicalize_mount_path(mount_path)?;
+        let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new_with_unprivileged(
             self.mount_options.clone(),
-            mount_path,
+            &canonical_path,
             notify.clone(),
         )
         .await?;
 
+        let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
+            canonical_path.clone(),
+            pre_mount,
+            fuse_connection.as_fd(),
+            true,
+        )));
         let reads = fuse_connection.blocking_reads();
-        self.fuse_connection.replace(Arc::new(fuse_connection));
+        let connection = Arc::new(fuse_connection);
+        let connection_weak = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", mount_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: self.start(),
-                mount_path: mount_path.to_path_buf(),
+                mount_target,
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
-                unprivileged: true,
             }),
         })
     }
@@ -803,6 +883,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
+        let canonical_path = canonicalize_mount_path(mount_path)?;
+        let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new(notify.clone())?;
@@ -821,31 +903,38 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         if let Err(err) = mount::mount(
             fs_name,
-            mount_path,
+            &canonical_path,
             Some("fuse"),
             self.mount_options.flags(),
             Some(options.as_os_str()),
         ) {
-            error!("mount {:?} failed", mount_path);
+            error!(path = %canonical_path.display(), %err, "mount failed");
 
             return Err(err.into());
         }
 
+        let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
+            canonical_path.clone(),
+            pre_mount,
+            fuse_connection.as_fd(),
+            false,
+        )));
         let reads = fuse_connection.blocking_reads();
-        self.fuse_connection.replace(Arc::new(fuse_connection));
+        let connection = Arc::new(fuse_connection);
+        let connection_weak = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", mount_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: self.start(),
-                mount_path: mount_path.to_path_buf(),
+                mount_target,
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
-                #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-                unprivileged: false,
             }),
         })
     }
@@ -856,6 +945,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
+        let canonical_path = canonicalize_mount_path(mount_path)?;
+        let before_fsids = snapshot_freebsd_fsids(&canonical_path);
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new(notify.clone())?;
@@ -865,28 +956,36 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         {
             let mut nmount = self.mount_options.build();
             nmount
-                .str_opt_owned(c"fspath", mount_path)
+                .str_opt_owned(c"fspath", &canonical_path)
                 .str_opt_owned(c"fd", format!("{fd}").as_str());
             debug!("mount options {:?}", &nmount);
 
             if let Err(err) = nmount.nmount(self.mount_options.flags()) {
-                error!("mount {} failed: {}", mount_path.display(), err);
+                error!(path = %canonical_path.display(), %err, "mount failed");
 
                 return Err(std::io::Error::from(err));
             }
         }
 
+        let mount_target = MountTarget::Os(Box::new(OsMount::capture_freebsd(
+            canonical_path.clone(),
+            before_fsids,
+            fuse_connection.as_fd(),
+        )));
         let reads = fuse_connection.blocking_reads();
-        self.fuse_connection.replace(Arc::new(fuse_connection));
+        let connection = Arc::new(fuse_connection);
+        let connection_weak = Arc::downgrade(&connection);
+        self.fuse_connection.replace(connection);
 
         self.filesystem.replace(Arc::new(fs));
 
-        debug!("mount {:?} success", mount_path);
+        debug!(path = %canonical_path.display(), "mount success");
 
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: self.start(),
-                mount_path: mount_path.to_path_buf(),
+                mount_target,
+                connection: connection_weak,
                 destroy_notify: notify,
                 reads,
             }),
@@ -919,7 +1018,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         SessionTask {
             handle: Some(handle),
-            ended_ok: None,
+            failed: false,
             #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
             runtime,
         }

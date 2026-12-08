@@ -3,10 +3,9 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Result as IoResult};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify as Signal;
@@ -19,6 +18,7 @@ use crate::notify::Notify;
 use crate::raw::abi::*;
 use crate::raw::connection::{FuseConnection, KernelSide};
 use crate::raw::filesystem::Filesystem;
+use crate::raw::mount_ownership::{MockMountOps, MountTarget, UnmountOutcome};
 #[cfg(feature = "file-lock")]
 use crate::raw::reply::ReplyLock;
 use crate::raw::reply::{
@@ -1320,34 +1320,68 @@ async fn ready_panic_runs_destroy() {
     assert!(fs.destroyed.load(Ordering::SeqCst));
 }
 
-/// Nothing is mounted here, so the OS unmount fails.
-const NOT_MOUNTED: &str = "/nonexistent/infinidysk-fuse-test";
+/// Mock mount target returning a scripted outcome while counting invocations.
+#[derive(Debug)]
+struct ScriptedMount {
+    calls: AtomicUsize,
+    outcome: fn() -> UnmountOutcome,
+}
 
-/// A [`MountHandle`] for a session on the in-memory connection at [`NOT_MOUNTED`].
-fn mount_handle(fs: TestFs) -> (MountHandle, KernelSide, Arc<TestFs>) {
+impl ScriptedMount {
+    fn new(outcome: fn() -> UnmountOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            outcome,
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl MockMountOps for ScriptedMount {
+    fn try_unmount(&self) -> UnmountOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        (self.outcome)()
+    }
+}
+
+/// A [`MountHandle`] for a session on the in-memory connection backed by `mount`.
+fn mount_handle_with(
+    fs: TestFs,
+    mount: Arc<dyn MockMountOps>,
+) -> (MountHandle, KernelSide, Arc<TestFs>) {
     let (connection, kernel) = FuseConnection::memory();
     let fs = Arc::new(fs);
 
     let reads = connection.blocking_reads();
+    let connection = Arc::new(connection);
     let mut session = Session::new(MountOptions::default());
-    session.fuse_connection = Some(Arc::new(connection));
+    session.fuse_connection = Some(connection.clone());
     session.filesystem = Some(fs.clone());
 
     let handle = MountHandle {
         inner: Some(MountHandleInner {
             task: session.start(),
-            mount_path: PathBuf::from(NOT_MOUNTED),
+            mount_target: MountTarget::Mock(mount),
+            connection: Arc::downgrade(&connection),
             destroy_notify: Arc::new(async_notify::Notify::new()),
             reads,
-            #[cfg(any(
-                all(target_os = "linux", feature = "unprivileged"),
-                target_os = "macos"
-            ))]
-            unprivileged: false,
         }),
     };
 
     (handle, kernel, fs)
+}
+
+/// A [`MountHandle`] for a session whose unmount fails with `ENOENT`.
+fn mount_handle(fs: TestFs) -> (MountHandle, KernelSide, Arc<TestFs>) {
+    mount_handle_with(
+        fs,
+        ScriptedMount::new(|| {
+            UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::ENOENT))
+        }),
+    )
 }
 
 fn send_init(kernel: &KernelSide) {
@@ -1414,6 +1448,87 @@ async fn dropping_the_handle_off_the_runtime_does_not_panic() {
     std::thread::spawn(move || drop(handle))
         .join()
         .expect("dropping the handle does not panic");
+}
+
+#[tokio::test]
+async fn confirmed_external_unmount_succeeds_without_error() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::ConfirmedExternalUnmount);
+    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    drop(kernel.requests);
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount within the timeout")
+        .expect("confirmed external unmount succeeds");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn unknown_ownership_reports_cleanup_error() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other("ownership unknown"),
+        unverifiable_dead_conn: false,
+    });
+    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    drop(kernel.requests);
+
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount within the timeout")
+        .expect_err("unknown ownership returns a cleanup error");
+    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn busy_unmount_preserves_ebusy() {
+    let mount = ScriptedMount::new(|| {
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY))
+    });
+    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    drop(kernel.requests);
+
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount within the timeout")
+        .expect_err("busy mount returns EBUSY");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[derive(Debug)]
+struct SignalingMount {
+    unmount_done: Arc<Signal>,
+    calls: AtomicUsize,
+}
+
+impl MockMountOps for SignalingMount {
+    fn try_unmount(&self) -> UnmountOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.unmount_done.notify_one();
+        UnmountOutcome::ConfirmedExternalUnmount
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_handle_runs_mount_cleanup() {
+    let unmount_done = Arc::new(Signal::new());
+    let mount = Arc::new(SignalingMount {
+        unmount_done: unmount_done.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    drop(kernel.requests);
+
+    drop(handle);
+    timeout(WAIT, unmount_done.notified())
+        .await
+        .expect("drop runs mount cleanup within the timeout");
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
 }
 
 mod request_spans {
