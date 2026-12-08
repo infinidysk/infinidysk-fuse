@@ -143,7 +143,7 @@ fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
 
     watchdog("mount and unmount", || {
         runtime.block_on(async {
-            let handle = mount_idle(Idle::default(), directory.path()).await;
+            let mut handle = mount_idle(Idle::default(), directory.path()).await;
             handle.unmount().await.expect("unmount");
         })
     });
@@ -216,12 +216,14 @@ fn cancelled_unmount_still_unmounts() {
     let runtime = one_blocking_thread();
     let hold = Arc::new(Notify::new());
 
+    let fs = Idle {
+        hold: Some(hold.clone()),
+    };
+    let mut handle = watchdog("mount", || {
+        runtime.block_on(mount_idle(fs, directory.path()))
+    });
     watchdog("cancel the unmount, then release destroy", || {
         runtime.block_on(async {
-            let fs = Idle {
-                hold: Some(hold.clone()),
-            };
-            let handle = mount_idle(fs, directory.path()).await;
             timeout(Duration::from_millis(200), handle.unmount())
                 .await
                 .expect_err("destroy is held, so the unmount cannot finish yet");
@@ -229,5 +231,14 @@ fn cancelled_unmount_still_unmounts() {
         })
     });
     watchdog("unmount after cancel", || wait_unmounted(directory.path()));
+    watchdog("owner publishes shutdown after cancel", || {
+        runtime.block_on(async {
+            timeout(Duration::from_secs(5), &mut handle)
+                .await
+                .expect("handle resolves after cancelled unmount finishes")
+                .expect("cancelled unmount completes cleanly");
+        })
+    });
+    drop(handle);
     watchdog("runtime drop", || drop(runtime));
 }

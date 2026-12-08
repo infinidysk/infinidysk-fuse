@@ -75,7 +75,7 @@ async fn children_do_not_inherit_the_fuse_device() {
     let mut options = MountOptions::default();
     options.fs_name("infinidysk-fuse-fd-inherit-test");
     let init_called = Arc::new(Notify::new());
-    let handle = Session::new(options)
+    let mut handle = Session::new(options)
         .mount_with_unprivileged(Empty(init_called.clone()), directory.path())
         .await
         .expect("explicitly requested kernel test requires working FUSE");

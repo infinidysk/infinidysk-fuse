@@ -268,7 +268,7 @@ async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'st
     });
     let mut options = MountOptions::default();
     options.fs_name("fuse3-notifier-test").write_back(false);
-    let mount = Session::new(options)
+    let mut mount = Session::new(options)
         .mount_with_unprivileged(Probe(state.clone()), directory.path())
         .await
         .expect("explicitly requested kernel test requires working FUSE");

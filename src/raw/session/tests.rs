@@ -1,11 +1,12 @@
 //! Dispatcher tests over the in-memory connection. No mount, no `/dev/fuse`.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Debug;
 use std::io::{ErrorKind, Result as IoResult};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use tokio::sync::Notify as Signal;
@@ -13,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use zerocopy::IntoBytes;
 
-use super::{MountHandle, MountHandleInner, Session, parse_batch_forget_entries};
+use super::{MountHandle, Session, parse_batch_forget_entries};
 use crate::notify::Notify;
 use crate::raw::abi::*;
 use crate::raw::connection::{FuseConnection, KernelSide};
@@ -56,6 +57,7 @@ struct TestFs {
     mkdir_calls: Mutex<Vec<(Inode, OsString, u32, u32)>>,
     batch_forgets: Mutex<Vec<Vec<(Inode, u64)>>>,
     batch_forget_done: Signal,
+    destroy_done: Signal,
 }
 
 impl TestFs {
@@ -113,6 +115,7 @@ impl Filesystem for TestFs {
     async fn destroy(&self, _req: Request) {
         self.record("destroy");
         self.destroyed.store(true, Ordering::SeqCst);
+        self.destroy_done.notify_waiters();
     }
 
     async fn getattr(
@@ -1356,20 +1359,19 @@ fn mount_handle_with(
     let fs = Arc::new(fs);
 
     let reads = connection.blocking_reads();
+    let destroy_notify = connection.unmount_notify();
     let connection = Arc::new(connection);
+    let connection_weak = Arc::downgrade(&connection);
     let mut session = Session::new(MountOptions::default());
-    session.fuse_connection = Some(connection.clone());
+    session.fuse_connection = Some(connection);
     session.filesystem = Some(fs.clone());
 
-    let handle = MountHandle {
-        inner: Some(MountHandleInner {
-            task: session.start(),
-            mount_target: MountTarget::Mock(mount),
-            connection: Arc::downgrade(&connection),
-            destroy_notify: Arc::new(async_notify::Notify::new()),
-            reads,
-        }),
-    };
+    let handle = session.start_handle(
+        MountTarget::Mock(mount),
+        connection_weak,
+        destroy_notify,
+        reads,
+    );
 
     (handle, kernel, fs)
 }
@@ -1382,6 +1384,86 @@ fn mount_handle(fs: TestFs) -> (MountHandle, KernelSide, Arc<TestFs>) {
             UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::ENOENT))
         }),
     )
+}
+
+/// Mock mount target returning a scripted sequence of outcomes.
+#[derive(Debug)]
+struct SequenceMount {
+    calls: AtomicUsize,
+    outcomes: Mutex<VecDeque<UnmountOutcome>>,
+}
+
+impl SequenceMount {
+    fn new(outcomes: impl IntoIterator<Item = UnmountOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            outcomes: Mutex::new(outcomes.into_iter().collect()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl MockMountOps for SequenceMount {
+    fn try_unmount(&self) -> UnmountOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.outcomes
+            .lock()
+            .expect("no test panics while holding sequence mount lock")
+            .pop_front()
+            .expect("unexpected extra try_unmount call")
+    }
+}
+
+/// Mock mount target whose first `try_unmount` blocks until `release` is sent, allowing tests
+/// to cancel or drop `MountHandle` while an OS attempt is genuinely in flight.
+#[derive(Debug)]
+struct GatedMount {
+    calls: AtomicUsize,
+    entered: Signal,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    outcomes: Mutex<VecDeque<UnmountOutcome>>,
+}
+
+impl GatedMount {
+    fn new(outcomes: impl IntoIterator<Item = UnmountOutcome>) -> (Arc<Self>, mpsc::Sender<()>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                entered: Signal::new(),
+                release: Mutex::new(Some(rx)),
+                outcomes: Mutex::new(outcomes.into_iter().collect()),
+            }),
+            tx,
+        )
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl MockMountOps for GatedMount {
+    fn try_unmount(&self) -> UnmountOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(rx) = self
+            .release
+            .lock()
+            .expect("no test panics while holding gated mount lock")
+            .take()
+        {
+            self.entered.notify_waiters();
+            let _ = rx.recv_timeout(WAIT);
+        }
+        self.outcomes
+            .lock()
+            .expect("no test panics while holding gated mount lock")
+            .pop_front()
+            .expect("unexpected extra try_unmount call")
+    }
 }
 
 fn send_init(kernel: &KernelSide) {
@@ -1404,17 +1486,60 @@ async fn init_reply(kernel: &mut KernelSide) -> Vec<u8> {
         .expect("the session holds the reply sender until it ends")
 }
 
+async fn lookup_hello(kernel: &mut KernelSide, unique: u64) -> Vec<u8> {
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_LOOKUP as u32,
+            unique,
+            ROOT,
+            b"hello\0",
+        )))
+        .expect("the session holds the request receiver until it ends");
+    timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("reply within the timeout")
+        .expect("the session holds the reply sender until it ends")
+}
+
+async fn wait_destroyed(fs: &TestFs) {
+    loop {
+        let notified = fs.destroy_done.notified();
+        if fs.destroyed.load(Ordering::SeqCst) {
+            return;
+        }
+        timeout(WAIT, notified)
+            .await
+            .expect("destroy runs within the timeout");
+    }
+}
+
 async fn failed_mount_handle() -> (MountHandle, KernelSide) {
     let fs = TestFs::default();
     fs.fail_init.store(true, Ordering::SeqCst);
     let (handle, mut kernel, _fs) = mount_handle(fs);
     init_reply(&mut kernel).await;
+    // Wait until the failing session drops its connection (closing the reply channel) so the
+    // session task has finished before tests invoke `unmount()` or `&mut handle`.
+    assert!(
+        timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("session closes replies within timeout")
+            .is_none(),
+        "failed init must end the session without extra replies"
+    );
     (handle, kernel)
+}
+
+#[test]
+fn mount_handle_is_send_sync_unpin_and_debug() {
+    fn assert_traits<T: Send + Sync + Unpin + Debug>() {}
+    assert_traits::<MountHandle>();
 }
 
 #[tokio::test]
 async fn unmount_returns_the_session_error_over_the_unmount_error() {
-    let (handle, _kernel) = failed_mount_handle().await;
+    let (mut handle, _kernel) = failed_mount_handle().await;
 
     let err = timeout(WAIT, handle.unmount())
         .await
@@ -1442,18 +1567,19 @@ async fn unmount_after_the_handle_returned_still_unmounts() {
 
 #[tokio::test]
 async fn dropping_the_handle_off_the_runtime_does_not_panic() {
-    let (handle, mut kernel, _fs) = mount_handle(TestFs::default());
+    let (handle, mut kernel, fs) = mount_handle(TestFs::default());
     init_reply(&mut kernel).await;
 
     std::thread::spawn(move || drop(handle))
         .join()
         .expect("dropping the handle does not panic");
+    wait_destroyed(&fs).await;
 }
 
 #[tokio::test]
 async fn confirmed_external_unmount_succeeds_without_error() {
     let mount = ScriptedMount::new(|| UnmountOutcome::ConfirmedExternalUnmount);
-    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
     drop(kernel.requests);
 
@@ -1470,9 +1596,8 @@ async fn unknown_ownership_reports_cleanup_error() {
         err: std::io::Error::other("ownership unknown"),
         unverifiable_dead_conn: false,
     });
-    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
-    drop(kernel.requests);
 
     let err = timeout(WAIT, handle.unmount())
         .await
@@ -1480,6 +1605,10 @@ async fn unknown_ownership_reports_cleanup_error() {
         .expect_err("unknown ownership returns a cleanup error");
     assert_eq!(err.kind(), ErrorKind::Other, "{err}");
     assert_eq!(mount.calls(), 1);
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "unknown ownership while live must not call destroy"
+    );
 }
 
 #[tokio::test]
@@ -1487,9 +1616,8 @@ async fn busy_unmount_preserves_ebusy() {
     let mount = ScriptedMount::new(|| {
         UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY))
     });
-    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
-    drop(kernel.requests);
 
     let err = timeout(WAIT, handle.unmount())
         .await
@@ -1497,19 +1625,790 @@ async fn busy_unmount_preserves_ebusy() {
         .expect_err("busy mount returns EBUSY");
     assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
     assert_eq!(mount.calls(), 1);
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "busy refusal must not call destroy"
+    );
+}
+
+#[tokio::test]
+async fn busy_refusal_keeps_dispatch_and_notifications_live_and_retries_on_same_handle() {
+    let mount = SequenceMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    // Complete one lookup so `ready` has stored `Notify`.
+    let reply = lookup_hello(&mut kernel, 2).await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 2));
+    let notify = fs
+        .notify
+        .lock()
+        .expect("no test panics while holding notify lock")
+        .clone()
+        .expect("ready stores the notifier");
+
+    // First unmount hits EBUSY; dispatch and notifications stay live and `destroy` does not run.
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("busy unmount returns within timeout")
+        .expect_err("busy mount returns EBUSY");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+    assert_eq!(mount.calls(), 1);
+    assert!(!fs.destroyed.load(Ordering::SeqCst));
+
+    // A fresh lookup and a notification both succeed while the session stays live.
+    let reply = lookup_hello(&mut kernel, 3).await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 3));
+    timeout(WAIT, notify.clone().invalid_inode(HELLO, 0, 0))
+        .await
+        .expect("notification finishes within timeout")
+        .expect("notification succeeds after EBUSY");
+    let frame = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("notification frame arrives within timeout")
+        .expect("reply channel open");
+    assert_eq!(
+        out_header(&frame),
+        (
+            FUSE_OUT_HEADER_SIZE + FUSE_NOTIFY_INVAL_INODE_OUT_SIZE,
+            fuse_notify_code::FUSE_NOTIFY_INVAL_INODE as i32,
+            0
+        )
+    );
+
+    // Retry on the same handle succeeds, commits shutdown, and calls `destroy` once.
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("retry unmount within timeout")
+        .expect("retry unmount succeeds");
+    assert_eq!(mount.calls(), 2);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(
+        fs.events().iter().filter(|&&e| e == "destroy").count(),
+        1,
+        "destroy must run exactly once"
+    );
+
+    // Calling unmount again after detach is idempotent and does not invoke the OS again.
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount within timeout")
+        .expect("idempotent unmount succeeds");
+    assert_eq!(mount.calls(), 2);
+}
+
+#[tokio::test]
+async fn unknown_ownership_while_live_keeps_serving_and_retries() {
+    let mount = SequenceMount::new([
+        UnmountOutcome::UnknownOwnership {
+            err: std::io::Error::other("ownership temporarily unknown"),
+            unverifiable_dead_conn: false,
+        },
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("first unmount within timeout")
+        .expect_err("unknown ownership returns error");
+    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+    assert!(!fs.destroyed.load(Ordering::SeqCst));
+
+    let reply = lookup_hello(&mut kernel, 2).await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 2));
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("retry unmount within timeout")
+        .expect("retry succeeds once ownership resolves");
+    assert_eq!(mount.calls(), 2);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn cancelling_unmount_joins_in_flight_attempt_without_duplicating() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::Unmounted]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Start the first unmount and cancel its future once the OS attempt has entered.
+    {
+        let entered = mount.entered.notified();
+        let unmount = handle.unmount();
+        tokio::pin!(entered);
+        tokio::pin!(unmount);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+    assert_eq!(mount.calls(), 1);
+
+    // Call `unmount()` again while attempt 1 is still in flight; it must join without duplicating.
+    let second_unmount = handle.unmount();
+    tokio::pin!(second_unmount);
+    assert!(
+        timeout(Duration::from_millis(30), &mut second_unmount)
+            .await
+            .is_err(),
+        "second unmount must wait on the in-flight attempt"
+    );
+    assert_eq!(mount.calls(), 1, "must not start a second OS unmount");
+
+    release.send(()).expect("release gated unmount");
+    timeout(WAIT, second_unmount)
+        .await
+        .expect("joined unmount finishes within timeout")
+        .expect("joined unmount succeeds");
+    assert_eq!(mount.calls(), 1);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn cancelling_unmount_that_completes_while_unawaited_commits_and_reuses_result() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::Unmounted]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    {
+        let entered = mount.entered.notified();
+        let unmount = handle.unmount();
+        tokio::pin!(entered);
+        tokio::pin!(unmount);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+
+    // Release the OS attempt with no active `unmount()` waiter; shutdown must still commit.
+    release.send(()).expect("release gated unmount");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after committed shutdown")
+        .expect("committed shutdown succeeds");
+    assert_eq!(mount.calls(), 1);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+
+    // A later `unmount()` returns Ok without invoking the OS a second time.
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("post-commit unmount within timeout")
+        .expect("post-commit unmount succeeds");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_unmount_that_fails_busy_starts_fresh_attempt_on_next_call() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    {
+        let entered = mount.entered.notified();
+        let unmount = handle.unmount();
+        tokio::pin!(entered);
+        tokio::pin!(unmount);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+
+    // Attempt 1 completes with EBUSY while unawaited; session remains live.
+    release.send(()).expect("release gated EBUSY");
+    timeout(WAIT, handle.wait_completed_generation(1))
+        .await
+        .expect("owner processes cancelled EBUSY within timeout");
+    let reply = lookup_hello(&mut kernel, 2).await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 2));
+    assert!(!fs.destroyed.load(Ordering::SeqCst));
+
+    // Calling `unmount()` now starts attempt 2 rather than returning attempt 1's stale EBUSY.
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("fresh retry within timeout")
+        .expect("fresh retry succeeds");
+    assert_eq!(mount.calls(), 2);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+async fn wait_owner_committed(control: &Arc<super::OwnerControl>, min_generation: u64) {
+    timeout(WAIT, async {
+        loop {
+            {
+                let state = control.lock_state();
+                if state.committed && state.completed_generation >= min_generation {
+                    assert!(
+                        !state.owner_abandoned,
+                        "owner was abandoned before committing drop cleanup"
+                    );
+                    return;
+                }
+            }
+            control.wake_handle.notified().await;
+        }
+    })
+    .await
+    .expect("session owner committed within timeout");
+}
+
+#[tokio::test]
+async fn dropping_handle_while_unmount_in_flight_retries_once_on_explicit_busy_and_does_not_duplicate_on_detach()
+ {
+    // 1. If an in-flight explicit attempt detaches after Drop, no second OS unmount runs.
+    let (mount, release) = GatedMount::new([UnmountOutcome::Unmounted]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    {
+        let entered = mount.entered.notified();
+        let unmount = handle.unmount();
+        tokio::pin!(entered);
+        tokio::pin!(unmount);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+
+    drop(handle);
+    release.send(()).expect("release gated Unmounted");
+
+    wait_owner_committed(&control, 1).await;
+    wait_destroyed(&fs).await;
+    assert_eq!(
+        mount.calls(),
+        1,
+        "drop must not start a duplicate OS unmount when the in-flight attempt detached"
+    );
+    assert_eq!(
+        fs.events().iter().filter(|&&e| e == "destroy").count(),
+        1,
+        "destroy must run exactly once"
+    );
+
+    // 2. If an in-flight explicit attempt returns EBUSY and Drop is pending, the owner must not
+    // reclassify that earlier refusal as the Drop attempt; it runs one Drop attempt instead.
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    {
+        let entered = mount.entered.notified();
+        let unmount = handle.unmount();
+        tokio::pin!(entered);
+        tokio::pin!(unmount);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+
+    drop(handle);
+    release.send(()).expect("release gated EBUSY");
+
+    wait_owner_committed(&control, 2).await;
+    wait_destroyed(&fs).await;
+    assert!(
+        control.lock_state().detached,
+        "Drop attempt after earlier explicit EBUSY must detach the now-idle mount"
+    );
+    assert_eq!(
+        mount.calls(),
+        2,
+        "owner must run one Drop attempt after an earlier explicit refusal"
+    );
+    assert_eq!(
+        fs.events().iter().filter(|&&e| e == "destroy").count(),
+        1,
+        "destroy must run exactly once"
+    );
+}
+
+#[tokio::test]
+async fn dropping_handle_on_busy_refusal_commits_shutdown_and_runs_destroy_once() {
+    let unmount_done = Arc::new(Signal::new());
+    let mount = Arc::new(SignalingMount {
+        unmount_done: unmount_done.clone(),
+        calls: AtomicUsize::new(0),
+        outcome: || UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+    });
+    let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    drop(handle);
+    timeout(WAIT, unmount_done.notified())
+        .await
+        .expect("drop invokes unmount within timeout");
+    wait_owner_committed(&control, 1).await;
+    wait_destroyed(&fs).await;
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs.events().iter().filter(|&&e| e == "destroy").count(),
+        1,
+        "destroy must run exactly once on drop refusal"
+    );
+}
+
+#[tokio::test]
+async fn awaiting_handle_waits_for_automatic_cleanup_on_external_unmount() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::ConfirmedExternalUnmount]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    let entered = mount.entered.notified();
+    drop(kernel.requests);
+    timeout(WAIT, entered)
+        .await
+        .expect("automatic cleanup starts after dispatch exits");
+
+    // `&mut handle` must not resolve before automatic OS cleanup finishes.
+    assert!(
+        timeout(Duration::from_millis(30), &mut handle)
+            .await
+            .is_err(),
+        "MountHandle future resolved before automatic cleanup completed"
+    );
+
+    release.send(()).expect("release automatic cleanup");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after cleanup")
+        .expect("external unmount succeeds");
+    assert_eq!(mount.calls(), 1);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount after await")
+        .expect("idempotent unmount succeeds");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn awaiting_handle_after_external_unmount_reports_cleanup_error_and_allows_retry() {
+    let mount = SequenceMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    drop(kernel.requests);
+
+    let err = timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves with automatic cleanup error")
+        .expect_err("cleanup refusal is reported");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+    assert_eq!(mount.calls(), 1);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("retry unmount after failed automatic cleanup")
+        .expect("retry detaches mount");
+    assert_eq!(mount.calls(), 2);
+}
+
+#[tokio::test]
+async fn retained_notify_does_not_keep_connection_alive_after_session_ends() {
+    let mut harness = Harness::start();
+    let notify = ready_notify(&mut harness).await;
+    let Harness {
+        mut kernel,
+        session,
+        ..
+    } = harness;
+
+    // Close only the request sender while keeping `kernel.replies` AND `notify` alive.
+    drop(kernel.requests);
+    timeout(WAIT, session)
+        .await
+        .expect("session ends within timeout")
+        .expect("session does not panic")
+        .expect("session ends cleanly");
+
+    // If `Notify` held a strong `ResponseSender`/`FuseConnection`, the reply sender would stay
+    // open here. Seeing `None` proves the connection dropped while `notify` is still retained.
+    assert!(
+        timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("reply channel closes within timeout")
+            .is_none(),
+        "retained Notify kept FuseConnection alive after session ended"
+    );
+
+    let err = notify
+        .invalid_inode(HELLO, 0, 0)
+        .await
+        .expect_err("retained Notify fails once session has ended");
+    assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+    drop(kernel.replies);
+}
+
+#[tokio::test]
+async fn kernel_fuse_destroy_confirms_external_unmount_when_dead_conn_unverifiable() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other("cannot verify 16-bit fsid after disconnect"),
+        unverifiable_dead_conn: true,
+    });
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            2,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after FUSE_DESTROY")
+        .expect("FUSE_DESTROY confirms clean external unmount");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(mount.calls(), 1);
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("post-destroy unmount within timeout")
+        .expect("post-destroy unmount is an idempotent no-op");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn clean_disconnect_without_unique_id_resolves_handle_await_but_fails_explicit_unmount() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other("cannot verify without unique mount ID"),
+        unverifiable_dead_conn: true,
+    });
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Clean ENODEV/ECONNABORTED disconnect without FUSE_DESTROY (Linux < 6.8 external umount).
+    drop(kernel.requests);
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after clean disconnect")
+        .expect("handle.await succeeds on clean disconnect without unique mount ID");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(mount.calls(), 1);
+
+    // Explicit `unmount()` still fails closed without claiming detach.
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("explicit unmount within timeout")
+        .expect_err("explicit unmount fails closed without unique mount ID");
+    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+    assert_eq!(mount.calls(), 2);
+}
+
+#[tokio::test]
+async fn retry_after_reader_exit_timeout_does_not_repeat_unmount_or_report_ok_while_read_active() {
+    let mount = SequenceMount::new([UnmountOutcome::Unmounted]);
+    let (connection, mut kernel) = FuseConnection::memory();
+    let fs = Arc::new(TestFs::default());
+    let reads = connection.blocking_reads();
+    let destroy_notify = connection.unmount_notify();
+    let connection = Arc::new(connection);
+    let connection_weak = Arc::downgrade(&connection);
+    let mut session = Session::new(MountOptions::default());
+    session.fuse_connection = Some(connection);
+    session.filesystem = Some(fs.clone());
+
+    let mut handle = session.start_handle_with_reader_timeout(
+        MountTarget::Mock(mount.clone()),
+        connection_weak,
+        destroy_notify,
+        reads.clone(),
+        Duration::from_millis(30),
+    );
+    init_reply(&mut kernel).await;
+
+    // Hold a synthetic blocking read across unmount so reader_exit_timeout expires.
+    let active_read = reads.enter_test_read();
+
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("first unmount finishes after reader timeout")
+        .expect_err("active blocking read must report timeout error");
+    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+    assert_eq!(mount.calls(), 1);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+
+    // Retrying while the read is still active must NOT repeat OS unmount and must NOT return Ok.
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("second unmount finishes after reader timeout")
+        .expect_err("retry must still fail while blocking read runs");
+    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
+    assert_eq!(
+        mount.calls(),
+        1,
+        "retry must not repeat the OS unmount syscall after OS detach"
+    );
+
+    // Once the blocking read exits, retry succeeds without repeating OS unmount.
+    drop(active_read);
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("third unmount finishes once read exits")
+        .expect("retry succeeds once blocking read has exited");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn refused_explicit_unmount_followed_by_refused_automatic_cleanup_never_returns_ok() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EPERM)),
+    ]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    // Keep the generation-1 unmount future alive without polling it after attempt 1 enters.
+    let mut unmount_fut = Box::pin(handle.unmount());
+    {
+        let entered = mount.entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount_fut => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+    }
+
+    // Let generation 1 finish with EBUSY while dispatch is still live.
+    release.send(()).expect("release generation 1 EBUSY");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while control.lock_state().completed_generation < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "generation 1 did not complete within timeout"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // Now end dispatch cleanly so automatic generation 2 runs and also fails with EBUSY before
+    // the generation-1 waiter polls again.
+    drop(kernel.requests);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while control.lock_state().completed_generation < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "automatic generation 2 did not complete within timeout"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(mount.calls(), 2);
+
+    let err = timeout(WAIT, unmount_fut)
+        .await
+        .expect("generation-1 waiter resolves within timeout")
+        .expect_err("refused unmount must never return Ok when neither attempt detached");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+}
+
+#[tokio::test]
+async fn clean_fuse_destroy_confirms_external_unmount_without_captured_fsid() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other("FreeBSD mount fsid was not captured"),
+        unverifiable_dead_conn: false,
+    });
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Kernel sends FUSE_DESTROY (past vflush on FreeBSD) and closes the device.
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            2,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+    drop(kernel.requests);
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after FUSE_DESTROY")
+        .expect("clean FUSE_DESTROY confirms external unmount even without a captured FSID");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(mount.calls(), 1);
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount after confirmed FUSE_DESTROY")
+        .expect("confirmed external unmount is idempotent");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn explicit_ebusy_survives_automatic_clean_disconnect_without_unique_mount_id() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::UnknownOwnership {
+            err: std::io::Error::other(
+                "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)",
+            ),
+            unverifiable_dead_conn: true,
+        },
+    ]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    let control = handle.control.clone();
+    let mut unmount_fut = Box::pin(handle.unmount());
+    {
+        let entered = mount.entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount_fut => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt 1 did not start within timeout"),
+        }
+    }
+    release.send(()).expect("release EBUSY for attempt 1");
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while control.lock_state().completed_generation < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "generation 1 did not complete within timeout"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // End dispatch cleanly before the generation-1 waiter resumes so automatic generation 2 runs
+    // and skips unmount on a host without unique mount IDs.
+    drop(kernel.requests);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while control.lock_state().completed_generation < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "automatic generation 2 did not complete within timeout"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    let err = timeout(WAIT, unmount_fut)
+        .await
+        .expect("generation-1 waiter resolves within timeout")
+        .expect_err("explicit EBUSY must be preserved for its waiter");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+}
+
+#[tokio::test]
+async fn awaiting_handle_after_cancelling_post_commit_retry_waits_for_retry() {
+    #[derive(Debug)]
+    struct GateSecondMount {
+        calls: AtomicUsize,
+        second_entered: Signal,
+        release_second: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl MockMountOps for GateSecondMount {
+        fn try_unmount(&self) -> UnmountOutcome {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                return UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            if let Some(rx) = self
+                .release_second
+                .lock()
+                .expect("no test panics while holding gate lock")
+                .take()
+            {
+                self.second_entered.notify_waiters();
+                let _ = rx.recv_timeout(WAIT);
+            }
+            UnmountOutcome::Unmounted
+        }
+    }
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let mount = Arc::new(GateSecondMount {
+        calls: AtomicUsize::new(0),
+        second_entered: Signal::new(),
+        release_second: Mutex::new(Some(release_rx)),
+    });
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Dispatch exits cleanly; automatic cleanup (generation 1) runs and returns EBUSY (committed).
+    drop(kernel.requests);
+    timeout(WAIT, handle.wait_completed_generation(1))
+        .await
+        .expect("automatic attempt 1 completes");
+
+    // Start an explicit retry (generation 2), then cancel its future while attempt 2 is in flight.
+    {
+        let entered2 = mount.second_entered.notified();
+        let retry = handle.unmount();
+        tokio::pin!(entered2);
+        tokio::pin!(retry);
+        tokio::select! {
+            _ = &mut entered2 => {}
+            res = &mut retry => panic!("gated retry finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("retry attempt 2 did not start within timeout"),
+        }
+    }
+
+    // Awaiting the handle must wait for in-flight generation 2 instead of failing immediately.
+    assert!(
+        timeout(Duration::from_millis(30), &mut handle)
+            .await
+            .is_err(),
+        "MountHandle resolved while retry generation 2 was still in flight"
+    );
+
+    release_tx
+        .send(())
+        .expect("release Unmounted for attempt 2");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves once retry generation 2 finishes")
+        .expect("retry generation 2 detached cleanly");
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 2);
 }
 
 #[derive(Debug)]
 struct SignalingMount {
     unmount_done: Arc<Signal>,
     calls: AtomicUsize,
+    outcome: fn() -> UnmountOutcome,
 }
 
 impl MockMountOps for SignalingMount {
     fn try_unmount(&self) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.unmount_done.notify_one();
-        UnmountOutcome::ConfirmedExternalUnmount
+        (self.outcome)()
     }
 }
 
@@ -1519,16 +2418,104 @@ async fn dropping_the_handle_runs_mount_cleanup() {
     let mount = Arc::new(SignalingMount {
         unmount_done: unmount_done.clone(),
         calls: AtomicUsize::new(0),
+        outcome: || UnmountOutcome::ConfirmedExternalUnmount,
     });
-    let (handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
     init_reply(&mut kernel).await;
-    drop(kernel.requests);
+    let control = handle.control.clone();
 
+    // Keep `kernel.requests` open so dispatch is still live and cleanup is driven by Drop.
     drop(handle);
     timeout(WAIT, unmount_done.notified())
         .await
         .expect("drop runs mount cleanup within the timeout");
+    wait_owner_committed(&control, 1).await;
+    wait_destroyed(&fs).await;
     assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
+    drop(kernel.requests);
+}
+
+#[tokio::test]
+async fn drop_unmount_stops_dispatch_and_runs_destroy_before_os_unmount() {
+    #[derive(Debug)]
+    struct ObserveDestroyMount {
+        fs: std::sync::OnceLock<Arc<TestFs>>,
+        saw_destroyed: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl MockMountOps for ObserveDestroyMount {
+        fn try_unmount(&self) -> UnmountOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let destroyed = self
+                .fs
+                .get()
+                .expect("fs stored before drop")
+                .destroyed
+                .load(Ordering::SeqCst);
+            self.saw_destroyed.store(destroyed, Ordering::SeqCst);
+            UnmountOutcome::Unmounted
+        }
+    }
+
+    let mount = Arc::new(ObserveDestroyMount {
+        fs: std::sync::OnceLock::new(),
+        saw_destroyed: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    });
+    let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    mount.fs.set(fs).expect("store fs once");
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+
+    drop(handle);
+    wait_owner_committed(&control, 1).await;
+    assert_eq!(mount.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        mount.saw_destroyed.load(Ordering::SeqCst),
+        "drop-triggered unmount must stop dispatch and run destroy before OS unmount"
+    );
+    drop(kernel.requests);
+}
+
+#[tokio::test]
+async fn joining_automatic_cleanup_during_probe_and_cancelling_still_lets_handle_await_succeed() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other(
+            "cannot verify mount ownership after POLLERR without unique mount ID (Linux < 6.8)",
+        ),
+        unverifiable_dead_conn: true,
+    }]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    // Clean disconnect starts automatic generation 1; gate its ownership probe.
+    let entered = mount.entered.notified();
+    drop(kernel.requests);
+    timeout(WAIT, entered)
+        .await
+        .expect("automatic cleanup probe starts");
+
+    // Join generation 1 with `unmount()` while the probe is still running, then cancel it.
+    {
+        let unmount = handle.unmount();
+        tokio::pin!(unmount);
+        let _ = timeout(Duration::from_millis(20), &mut unmount).await;
+    }
+
+    release
+        .send(())
+        .expect("release automatic UnknownOwnership probe");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after clean automatic cleanup")
+        .expect(
+            "handle.await succeeds after clean disconnect even if unmount() joined and cancelled",
+        );
+    assert!(
+        !handle.control.lock_state().detached,
+        "detached must remain false so explicit unmount() still fails closed"
+    );
 }
 
 mod request_spans {

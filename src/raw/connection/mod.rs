@@ -3,7 +3,7 @@ use std::io;
 use std::panic::AssertUnwindSafe;
 #[cfg(target_os = "macos")]
 use std::pin::pin;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc;
@@ -129,6 +129,31 @@ impl BlockingReads {
             self.exited.notified().await;
         }
     }
+
+    /// Registers a synthetic blocking read in unit tests, regardless of platform.
+    #[cfg(test)]
+    pub(crate) fn enter_test_read(self: &Arc<Self>) -> TestReadGuard {
+        self.state().running += 1;
+        TestReadGuard(self.clone())
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct TestReadGuard(Arc<BlockingReads>);
+
+#[cfg(test)]
+impl Drop for TestReadGuard {
+    fn drop(&mut self) {
+        let exited = {
+            let mut state = self.0.state();
+            state.running -= 1;
+            state.closed && state.running == 0
+        };
+        if exited {
+            self.0.exited.notify();
+        }
+    }
 }
 
 /// Owned by a blocking read closure; dropping it ends the read's registration.
@@ -152,12 +177,14 @@ impl Drop for ReadGuard {
 }
 
 /// A value one thread hands to one async waiter.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub(crate) struct Slot<T> {
     value: Mutex<Option<T>>,
     filled: async_notify::Notify,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T> Default for Slot<T> {
     fn default() -> Self {
         Self {
@@ -167,6 +194,7 @@ impl<T> Default for Slot<T> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<T> Slot<T> {
     pub(crate) fn put(&self, value: T) {
         *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
