@@ -62,12 +62,17 @@ pub(crate) enum UnmountOutcome {
 /// Connection handle supplied to one [`MountTarget::try_unmount`] attempt.
 #[derive(Debug)]
 pub(crate) enum UnmountConnection {
-    /// Live session unmount: upgrades the weak handle only across the brief ownership probe and
-    /// drops the temporary `Arc` before calling the OS unmount syscall. That keeps `Session` as
-    /// the sole strong owner of `/dev/fuse`, so a busy refusal leaves dispatch live and a
-    /// successful unmount closes `/dev/fuse` right after `destroy` (waking FreeBSD and macOS
-    /// `FUSE_DESTROY` waiters without hanging until `daemon_timeout`).
-    Live(Weak<FuseConnection>),
+    /// Live session unmount: carries a strong handle captured when starting the attempt so a
+    /// concurrent runtime drop cannot close `/dev/fuse` before the ownership probe runs, then
+    /// releases that handle right after the initial probe (before the OS unmount syscall). That
+    /// keeps `Session` as the sole strong owner of `/dev/fuse` during the syscall so a busy
+    /// refusal leaves dispatch live and a successful unmount closes `/dev/fuse` right after
+    /// `destroy` (waking FreeBSD and macOS `FUSE_DESTROY` waiters without waiting for
+    /// `daemon_timeout`).
+    Live {
+        probe: Option<Arc<FuseConnection>>,
+        weak: Weak<FuseConnection>,
+    },
     /// Drop or runtime-shutdown fallback: holds a strong handle across the ownership probe so a
     /// stopping runtime cannot close `/dev/fuse` prematurely, then drops it at the
     /// platform-appropriate point before or after the OS unmount syscall.
@@ -75,9 +80,19 @@ pub(crate) enum UnmountConnection {
 }
 
 impl UnmountConnection {
-    fn upgrade_for_probe(&self) -> Option<Arc<FuseConnection>> {
+    /// Returns a connection handle for the initial ownership probe, consuming any one-shot
+    /// `Live::probe` strong reference so it drops before the OS unmount syscall.
+    fn take_for_probe(&mut self) -> Option<Arc<FuseConnection>> {
         match self {
-            Self::Live(weak) => weak.upgrade(),
+            Self::Live { probe, weak } => probe.take().or_else(|| weak.upgrade()),
+            Self::Owned(arc) => arc.clone(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn upgrade_for_reprobe(&self) -> Option<Arc<FuseConnection>> {
+        match self {
+            Self::Live { probe, weak } => probe.clone().or_else(|| weak.upgrade()),
             Self::Owned(arc) => arc.clone(),
         }
     }
@@ -960,14 +975,20 @@ mod linux {
             )
         }
 
-        fn probe_with_conn(&self, conn: &UnmountConnection) -> MountProbe {
-            let live = conn.upgrade_for_probe();
+        fn probe_initial(&self, conn: &mut UnmountConnection) -> MountProbe {
+            let live = conn.take_for_probe();
             let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
             self.probe(fuse_fd)
         }
 
-        pub(super) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
-            match self.probe_with_conn(&conn) {
+        fn probe_with_conn(&self, conn: &UnmountConnection) -> MountProbe {
+            let live = conn.upgrade_for_reprobe();
+            let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
+            self.probe(fuse_fd)
+        }
+
+        pub(super) fn try_unmount(&self, mut conn: UnmountConnection) -> UnmountOutcome {
+            match self.probe_initial(&mut conn) {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
@@ -1315,9 +1336,9 @@ mod freebsd {
             }
         }
 
-        pub(super) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+        pub(super) fn try_unmount(&self, mut conn: UnmountConnection) -> UnmountOutcome {
             let fsid = {
-                let live = conn.upgrade_for_probe();
+                let live = conn.take_for_probe();
                 match probe_freebsd_with(
                     self.fsid,
                     self.path.as_os_str().as_bytes(),
@@ -1903,9 +1924,9 @@ mod macos {
             }
         }
 
-        pub(super) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+        pub(super) fn try_unmount(&self, mut conn: UnmountConnection) -> UnmountOutcome {
             let fsid = {
-                let live = conn.upgrade_for_probe();
+                let live = conn.take_for_probe();
                 let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
                 match self.resolve_identity(fuse_fd) {
                     MacOsResolution::HelperFailedNotMounted(helper_err) => {

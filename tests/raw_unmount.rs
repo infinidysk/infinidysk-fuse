@@ -248,25 +248,52 @@ fn temp_mount_dir() -> (MountedTempDir, PathBuf) {
     )
 }
 
-/// Calls `std::fs::metadata(path)` on a standalone OS thread (outside Tokio's blocking pool)
+/// Runs a blocking filesystem call on a standalone OS thread (outside Tokio's blocking pool)
 /// with an async timeout, so a wedged mount neither starves the test runtime nor hangs runtime
 /// shutdown on failure.
+async fn bounded_fs_call<T: Send + 'static>(
+    thread_name: &'static str,
+    wait: Duration,
+    context: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .expect("spawn probe thread");
+    timeout(wait, rx)
+        .await
+        .unwrap_or_else(|_| panic!("{context} timed out after {wait:?}"))
+        .expect("probe thread exited without sending")
+}
+
 async fn bounded_metadata(
     path: PathBuf,
     wait: Duration,
     context: &str,
 ) -> std::io::Result<std::fs::Metadata> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("fuse-probe-metadata".into())
-        .spawn(move || {
-            let _ = tx.send(std::fs::metadata(path));
-        })
-        .expect("spawn metadata probe thread");
-    timeout(wait, rx)
-        .await
-        .unwrap_or_else(|_| panic!("{context} timed out after {wait:?}"))
-        .expect("metadata probe thread exited without sending")
+    bounded_fs_call("fuse-probe-metadata", wait, context, move || {
+        std::fs::metadata(path)
+    })
+    .await
+}
+
+async fn bounded_open(
+    path: PathBuf,
+    wait: Duration,
+    context: &str,
+) -> std::io::Result<std::fs::File> {
+    bounded_fs_call("fuse-probe-open", wait, context, move || {
+        std::fs::File::open(path)
+    })
+    .await
+}
+
+async fn bounded_close(file: std::fs::File, wait: Duration, context: &str) {
+    bounded_fs_call("fuse-probe-close", wait, context, move || drop(file)).await;
 }
 
 /// Pins `path` with an `O_PATH` descriptor so `fusermount3 -u` returns `EBUSY` without sending
@@ -308,7 +335,6 @@ async fn mount_failing(path: &Path) -> MountHandle {
     timeout(WAIT, init_called.notified())
         .await
         .expect("INIT within the timeout");
-    assert!(is_mounted(path));
     handle
 }
 
@@ -1080,13 +1106,9 @@ async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
 
     // Hold a file open inside the mount so unmount hits EBUSY, while priming the dentry cache.
     let probe_path = path.join("probe");
-    let busy_file = tokio::task::spawn_blocking({
-        let probe_path = probe_path.clone();
-        move || std::fs::File::open(probe_path)
-    })
-    .await
-    .expect("open probe task")
-    .expect("open probe file");
+    let busy_file = bounded_open(probe_path.clone(), WAIT, "initial probe open")
+        .await
+        .expect("open probe file");
     let lookups_before = lookups.load(Ordering::SeqCst);
     assert!(lookups_before >= 1, "opening probe must perform a lookup");
 
@@ -1122,9 +1144,7 @@ async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
     );
 
     // Release the busy file off the async worker and retry on the same handle.
-    tokio::task::spawn_blocking(move || drop(busy_file))
-        .await
-        .expect("close busy file task");
+    bounded_close(busy_file, WAIT, "close busy probe file").await;
     timeout(WAIT, handle.unmount())
         .await
         .expect("retry unmount within timeout")

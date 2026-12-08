@@ -129,6 +129,31 @@ impl BlockingReads {
             self.exited.notified().await;
         }
     }
+
+    /// Registers a synthetic blocking read in unit tests, regardless of platform.
+    #[cfg(test)]
+    pub(crate) fn enter_test_read(self: &Arc<Self>) -> TestReadGuard {
+        self.state().running += 1;
+        TestReadGuard(self.clone())
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct TestReadGuard(Arc<BlockingReads>);
+
+#[cfg(test)]
+impl Drop for TestReadGuard {
+    fn drop(&mut self) {
+        let exited = {
+            let mut state = self.0.state();
+            state.running -= 1;
+            state.closed && state.running == 0
+        };
+        if exited {
+            self.0.exited.notify();
+        }
+    }
 }
 
 /// Owned by a blocking read closure; dropping it ends the read's registration.
