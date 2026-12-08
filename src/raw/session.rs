@@ -949,9 +949,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             runtime: tokio::runtime::Handle::current(),
         });
         self.response_sender.replace(sender.clone());
-        self.tasks.replace(RequestTasks::new(connection));
+        self.tasks.replace(RequestTasks::new(connection.clone()));
 
         let result = self.dispatch().await;
+        connection.shut_down();
 
         if sender.failed.load(Ordering::SeqCst) {
             return Err(IoError::other("send response failed"));
