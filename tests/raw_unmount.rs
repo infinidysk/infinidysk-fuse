@@ -29,6 +29,16 @@ const WAIT: Duration = Duration::from_secs(10);
 const PRE_INIT_CHILD_ENV: &str = "INFINIDYSK_PRE_INIT_CHILD";
 const PRE_INIT_DIR_ENV: &str = "INFINIDYSK_PRE_INIT_DIR";
 
+/// Serializes mounted tests within this test binary. Concurrent tests calling `fusermount3`
+/// (`fork` + `exec`) can otherwise briefly inherit another test's `O_CLOEXEC` busy descriptor
+/// across `close()`, causing transient `EBUSY` on unmount.
+async fn mount_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 struct DropTeardownTracker {
     next_id: AtomicU64,
     completed: Mutex<HashSet<String>>,
@@ -329,6 +339,7 @@ async fn mount_failing_gated(path: &Path) -> (MountHandle, Arc<Notify>) {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn unmount_after_a_session_error_unmounts() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
     let mut handle = mount_failing(&path).await;
@@ -354,6 +365,7 @@ async fn unmount_after_a_session_error_unmounts() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn awaiting_handle_after_session_error_detaches_automatically() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
     let mut handle = mount_failing(&path).await;
@@ -391,6 +403,7 @@ async fn awaiting_handle_after_session_error_detaches_automatically() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn unmount_after_polled_session_error_handles_closed_descriptor() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
     let (mut handle, gate) = mount_failing_gated(&path).await;
@@ -429,6 +442,7 @@ async fn unmount_after_polled_session_error_handles_closed_descriptor() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn dropping_the_handle_after_a_session_error_unmounts() {
+    let _guard = mount_test_guard().await;
     let (_directory, canonical_path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&canonical_path);
     let _ = installed_drop_teardown_tracker();
@@ -611,11 +625,16 @@ impl Filesystem for ProbeFs {
 }
 
 fn external_unmount(path: &Path) {
-    let status = std::process::Command::new("fusermount3")
+    let output = std::process::Command::new("fusermount3")
         .args([OsStr::new("-u"), OsStr::new("--"), path.as_os_str()])
-        .status()
+        .output()
         .expect("run fusermount3 -u");
-    assert!(status.success(), "external fusermount3 -u failed: {status}");
+    assert!(
+        output.status.success(),
+        "external fusermount3 -u failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 }
 
 #[cfg(any(
@@ -752,6 +771,7 @@ impl Filesystem for PanickingInit {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn mount_identity_capture_does_not_block_before_init() {
+    let _guard = mount_test_guard().await;
     if std::env::var_os(PRE_INIT_CHILD_ENV).is_none() {
         // Run the mount attempt in a child process behind an independent OS-level watchdog so
         // a synchronous deadlock during pre-INIT capture cannot hang this test runner.
@@ -837,6 +857,7 @@ async fn mount_identity_capture_does_not_block_before_init() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
 
@@ -902,6 +923,7 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let _ = installed_drop_teardown_tracker();
 
@@ -966,6 +988,7 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let has_statmount = supports_unique_mount_id_and_statmount(&path);
 
@@ -1031,6 +1054,7 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
+    let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let fs = ProbeFs {
         entry_ttl: Duration::from_secs(60),

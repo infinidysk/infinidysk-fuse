@@ -850,6 +850,8 @@ struct SessionOwner {
 impl SessionOwner {
     async fn run(mut self) {
         loop {
+            self.poll_dispatch_if_ready().await;
+
             if let Some((mount_target, outcome)) = self.take_in_flight_result() {
                 self.mount_target = Some(mount_target);
                 let generation = self.in_flight_gen.take().unwrap_or(0);
@@ -939,6 +941,26 @@ impl SessionOwner {
             self.control.lock_state().session_failed = true;
         }
         self.session_outcome = Some(result);
+    }
+
+    /// Polls `dispatch` once with the owner's real task waker so an already-finished session is
+    /// observed immediately before deciding whether a refusal happened on a live session.
+    async fn poll_dispatch_if_ready(&mut self) {
+        let finished = future::poll_fn(|cx| {
+            let Some(dispatch) = self.dispatch.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match Pin::new(dispatch).poll(cx) {
+                Poll::Ready(res) => Poll::Ready(Some(session_result(res))),
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await;
+
+        if let Some(res) = finished {
+            self.dispatch = None;
+            self.record_dispatch_result(res);
+        }
     }
 
     async fn wait_for_event(&mut self) {
@@ -1170,6 +1192,17 @@ impl SessionOwner {
                 );
             }
             return true;
+        }
+
+        self.poll_dispatch_if_ready().await;
+        if self.dispatch.is_some() && self.connection.upgrade().is_none() {
+            // `Session::inner_mount` has already dropped the last `Arc<FuseConnection>` and is
+            // completing its `JoinHandle`; await its result so a refusal right as the session
+            // fails still reports the session error instead of treating a dead session as live.
+            if let Some(dispatch) = self.dispatch.take() {
+                let res = session_result(dispatch.await);
+                self.record_dispatch_result(res);
+            }
         }
 
         if self.dispatch.is_some() {

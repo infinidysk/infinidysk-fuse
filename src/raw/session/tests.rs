@@ -1519,6 +1519,15 @@ async fn failed_mount_handle() -> (MountHandle, KernelSide) {
     fs.fail_init.store(true, Ordering::SeqCst);
     let (handle, mut kernel, _fs) = mount_handle(fs);
     init_reply(&mut kernel).await;
+    // Wait until the failing session drops its connection (closing the reply channel) so the
+    // session task has finished before tests invoke `unmount()` or `&mut handle`.
+    assert!(
+        timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("session closes replies within timeout")
+            .is_none(),
+        "failed init must end the session without extra replies"
+    );
     (handle, kernel)
 }
 
