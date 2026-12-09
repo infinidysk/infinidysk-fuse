@@ -1256,15 +1256,16 @@ struct AbortOnPanic(PathBuf);
 impl Drop for AbortOnPanic {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            let Ok(mountinfo) = std::fs::read("/proc/self/mountinfo") else {
                 return;
             };
-            let Some(path) = self.0.to_str() else {
-                return;
-            };
-            let Some(device) = mountinfo.lines().find_map(|line| {
-                let fields = line.split(' ').collect::<Vec<_>>();
-                (fields.get(4) == Some(&path)).then(|| fields[2].to_owned())
+            let expected = escape_mountinfo_path(self.0.as_os_str().as_bytes());
+            let Some(device) = mountinfo.split(|&b| b == b'\n').find_map(|line| {
+                let mut fields = line.split(|&b| b == b' ');
+                let device = fields.nth(2)?;
+                let mount_point = fields.nth(1)?;
+                (mount_point == expected.as_slice())
+                    .then(|| String::from_utf8_lossy(device).into_owned())
             }) else {
                 return;
             };

@@ -241,17 +241,20 @@ impl NotificationGate {
     }
 
     async fn drain_within(&self, limit: Duration) -> IoResult<()> {
-        #[cfg(test)]
-        self.drain_entered.notify();
         if self.lock_state().in_flight == 0 {
             return Ok(());
         }
+        #[cfg(test)]
+        self.drain_entered.notify();
         let drained = pin!(self.drain());
         let expired = pin!(notification_drain_deadline(limit));
         match future::select(drained, expired).await {
             Either::Left(_) => Ok(()),
             Either::Right((deadline, _)) => {
                 deadline?;
+                if self.lock_state().in_flight == 0 {
+                    return Ok(());
+                }
                 Err(IoError::other(
                     "an in-flight fuse notification did not finish before destroy",
                 ))
@@ -260,18 +263,30 @@ impl NotificationGate {
     }
 }
 
-/// Completes after `limit` on a standalone thread so notification drain cannot hang shutdown.
-async fn notification_drain_deadline(limit: Duration) -> IoResult<()> {
+/// Completes after `limit` on a standalone thread, cancelling the sleep immediately if dropped
+/// before `limit` expires so long deadlines do not accumulate sleeping threads.
+async fn cancellable_thread_deadline(name: &'static str, limit: Duration) -> IoResult<()> {
     let expired = Arc::new(async_notify::Notify::new());
     let notify = expired.clone();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
-        .name("fuse-notify-drain".into())
+        .name(name.into())
         .spawn(move || {
-            std::thread::sleep(limit);
-            notify.notify();
+            if matches!(
+                cancel_rx.recv_timeout(limit),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                notify.notify();
+            }
         })?;
     expired.notified().await;
+    drop(cancel_tx);
     Ok(())
+}
+
+/// Completes after `limit` on a standalone thread so notification drain cannot hang shutdown.
+async fn notification_drain_deadline(limit: Duration) -> IoResult<()> {
+    cancellable_thread_deadline("fuse-notify-drain", limit).await
 }
 
 #[derive(Debug)]
@@ -501,7 +516,7 @@ const REAP_AT: usize = 64;
 /// The request handlers a session spawned, so shutdown can settle them before `destroy`.
 #[derive(Debug)]
 struct RequestTasks {
-    running: Vec<(JoinHandle<()>, Option<u64>)>,
+    running: Vec<(JoinHandle<()>, Option<(u64, Arc<AtomicBool>)>)>,
     /// Reap when `running` reaches this length; doubling keeps reaping amortized O(1) per spawn.
     reap_at: usize,
     shared: Arc<RequestTasksShared>,
@@ -541,10 +556,19 @@ impl RequestTasks {
         }
 
         let shared = self.shared.clone();
+        let reply_state = reply_unique.map(|unique| (unique, Arc::new(AtomicBool::new(false))));
+        let task_reply_state = reply_state.clone();
         let fut = async move {
-            if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
+            let outcome = AssertUnwindSafe(fut).catch_unwind().await;
+            if let Some((_, ref done)) = task_reply_state {
+                // Mark complete before any post-panic await so `cancel_all` never sends a second
+                // `-EINTR` frame for a handler that already finished or panicked.
+                done.store(true, Ordering::SeqCst);
+            }
+            if outcome.is_err() {
                 error!("request handler panicked, ending the session");
-                if let Some(unique) = reply_unique {
+                shared.panicked.store(true, Ordering::SeqCst);
+                if let Some((unique, _)) = task_reply_state {
                     let header = fuse_out_header {
                         len: FUSE_OUT_HEADER_SIZE as u32,
                         error: -libc::EIO,
@@ -555,13 +579,12 @@ impl RequestTasks {
                         .write_vectored(&[IoSlice::new(header.as_bytes())])
                         .await;
                 }
-                shared.panicked.store(true, Ordering::SeqCst);
                 shared.connection.shut_down();
             }
         }
         .instrument(span);
 
-        self.running.push((task::spawn(fut), reply_unique));
+        self.running.push((task::spawn(fut), reply_state));
     }
 
     async fn join_all(&mut self) {
@@ -580,9 +603,11 @@ impl RequestTasks {
             task.abort();
         }
         let mut cancelled_uniques = Vec::new();
-        while let Some((task, unique)) = self.running.pop() {
-            let cancelled = matches!(task.await, Err(err) if err.is_cancelled());
-            if cancelled && let Some(unique) = unique {
+        while let Some((task, reply_state)) = self.running.pop() {
+            let _ = task.await;
+            if let Some((unique, done)) = reply_state
+                && !done.load(Ordering::SeqCst)
+            {
                 cancelled_uniques.push(unique);
             }
         }
@@ -594,9 +619,10 @@ impl RequestTasks {
     #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
     async fn cancel_all(&mut self) {
         let mut cancelled_uniques = Vec::new();
-        for (task, unique) in self.running.drain(..) {
-            if task.cancel().await.is_none()
-                && let Some(unique) = unique
+        for (task, reply_state) in self.running.drain(..) {
+            let _ = task.cancel().await;
+            if let Some((unique, done)) = reply_state
+                && !done.load(Ordering::SeqCst)
             {
                 cancelled_uniques.push(unique);
             }
@@ -653,23 +679,12 @@ impl RequestTasks {
     }
 }
 
-/// Completes after `grace`. A thread, not a runtime timer, because the runtime may have timers disabled.
+/// Completes after `grace`. A cancellable thread, not a runtime timer, because the runtime may
+/// have timers disabled.
 async fn grace_expired(grace: Duration) {
-    let expired = Arc::new(async_notify::Notify::new());
-    let notify = expired.clone();
-    let spawned = std::thread::Builder::new()
-        .name("fuse-shutdown-grace".into())
-        .spawn(move || {
-            std::thread::sleep(grace);
-            notify.notify();
-        });
-
-    match spawned {
-        Ok(_) => expired.notified().await,
-        Err(err) => {
-            warn!(%err, "no shutdown timer, waiting for request handlers without a deadline");
-            future::pending().await
-        }
+    if let Err(err) = cancellable_thread_deadline("fuse-shutdown-grace", grace).await {
+        warn!(%err, "no shutdown timer, waiting for request handlers without a deadline");
+        future::pending().await
     }
 }
 
