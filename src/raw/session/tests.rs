@@ -2728,6 +2728,108 @@ async fn dispatch_panic_preserves_session_error_and_runs_cleanup() {
 }
 
 #[tokio::test]
+async fn dispatch_panic_after_init_runs_destroy_and_preserves_session_error() {
+    let (connection, mut kernel) = FuseConnection::memory();
+    let fs = Arc::new(TestFs::default());
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let reads = connection.blocking_reads();
+    let destroy_notify = connection.unmount_notify();
+    let connection = Arc::new(connection);
+    let connection_weak = Arc::downgrade(&connection);
+    let mut session = Session::new(MountOptions::default());
+    session.fuse_connection = Some(connection);
+    session.filesystem = Some(fs.clone());
+    session.panic_in_serve = true;
+
+    let mut handle = session.start_handle(
+        MountTarget::Mock(mount.clone()),
+        connection_weak,
+        destroy_notify,
+        reads,
+    );
+
+    init_reply(&mut kernel).await;
+    let err = timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after post-init dispatch panic")
+        .expect_err("post-init dispatch panic must surface as session error");
+    assert!(
+        err.to_string().contains("fuse session panicked"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        mount.calls(),
+        1,
+        "cleanup must run after post-init dispatch panic"
+    );
+    assert_eq!(
+        fs.events().iter().filter(|&&e| e == "destroy").count(),
+        1,
+        "destroy must run exactly once when dispatch panics after init succeeded"
+    );
+}
+
+#[tokio::test]
+async fn stuck_notification_drain_times_out_and_still_runs_destroy() {
+    let (connection, mut kernel) = FuseConnection::memory();
+    let fs = Arc::new(TestFs::default());
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let reads = connection.blocking_reads();
+    let destroy_notify = connection.unmount_notify();
+    let connection = Arc::new(connection);
+    let connection_weak = Arc::downgrade(&connection);
+    let mut options = MountOptions::default();
+    options.callback_grace(Duration::ZERO);
+    let mut session = Session::new(options);
+    session.fuse_connection = Some(connection);
+    session.filesystem = Some(fs.clone());
+    session.notification_drain_timeout = Duration::from_millis(50);
+
+    let mut handle = session.start_handle(
+        MountTarget::Mock(mount.clone()),
+        connection_weak,
+        destroy_notify,
+        reads,
+    );
+
+    init_reply(&mut kernel).await;
+    let notify = wait_ready_notify(&mut kernel, &fs).await;
+
+    #[cfg(target_os = "linux")]
+    let mut gate = kernel.gate_next_write();
+    #[cfg(not(target_os = "linux"))]
+    let mut gate = kernel.gate_next_async_write();
+
+    let stuck_notify = tokio::spawn(notify.clone().invalid_entry(ROOT, "hello".into()));
+    timeout(WAIT, &mut gate.entered)
+        .await
+        .expect("notification write enters gate")
+        .expect("gate sender alive");
+
+    // Unmount must not hang even though the notification write never finishes during shutdown.
+    let err = timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount finishes after bounded notification drain")
+        .expect_err("drain timeout must be reported as an error");
+    assert!(
+        err.to_string().contains("did not finish before destroy"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        fs.destroyed.load(Ordering::SeqCst),
+        "destroy must still run after bounded notification drain times out"
+    );
+    assert_eq!(mount.calls(), 1);
+
+    // Release the gate so the background task cleans up cleanly.
+    #[cfg(target_os = "linux")]
+    let _ = gate.release();
+    #[cfg(not(target_os = "linux"))]
+    gate.release();
+    let _ = timeout(WAIT, stuck_notify).await;
+}
+
+#[tokio::test]
 async fn dropping_handle_from_non_runtime_thread_runs_cleanup() {
     let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
     let (handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());

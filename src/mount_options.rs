@@ -119,8 +119,10 @@ impl MountOptions {
     /// Set how long committed shutdown waits for in-flight request handlers before cancelling and
     /// joining them ahead of `destroy`. Defaults to 10 seconds.
     ///
+    /// Passing [`Duration::ZERO`] cancels remaining handlers immediately without waiting.
+    ///
     /// This is a grace period for filesystem callbacks, not a deadline for total shutdown:
-    /// in-flight notifications, OS unmount, and blocking-reader teardown still finish after it
+    /// bounded notification drain, OS unmount, and blocking-reader teardown still run after it
     /// expires.
     pub fn callback_grace(&mut self, grace: Duration) -> &mut Self {
         self.callback_grace = Some(grace);

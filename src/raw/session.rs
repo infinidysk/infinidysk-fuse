@@ -237,6 +237,37 @@ impl NotificationGate {
             self.drained.notified().await;
         }
     }
+
+    async fn drain_within(&self, limit: Duration) -> IoResult<()> {
+        if self.lock_state().in_flight == 0 {
+            return Ok(());
+        }
+        let drained = pin!(self.drain());
+        let expired = pin!(notification_drain_deadline(limit));
+        match future::select(drained, expired).await {
+            Either::Left(_) => Ok(()),
+            Either::Right((deadline, _)) => {
+                deadline?;
+                Err(IoError::other(
+                    "an in-flight fuse notification did not finish before destroy",
+                ))
+            }
+        }
+    }
+}
+
+/// Completes after `limit` on a standalone thread so notification drain cannot hang shutdown.
+async fn notification_drain_deadline(limit: Duration) -> IoResult<()> {
+    let expired = Arc::new(async_notify::Notify::new());
+    let notify = expired.clone();
+    std::thread::Builder::new()
+        .name("fuse-notify-drain".into())
+        .spawn(move || {
+            std::thread::sleep(limit);
+            notify.notify();
+        })?;
+    expired.notified().await;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -457,6 +488,9 @@ fn notification_rejected_locally(err: &IoError) -> bool {
 /// Default time shutdown waits for request handlers before cancelling them.
 const CALLBACK_GRACE: Duration = Duration::from_secs(10);
 
+/// How long committed shutdown waits after callback grace for in-flight notifications to finish.
+const NOTIFICATION_DRAIN: Duration = Duration::from_secs(10);
+
 /// Spawned handlers are kept until this many are tracked, then finished ones are dropped.
 const REAP_AT: usize = 64;
 
@@ -545,6 +579,15 @@ impl RequestTasks {
     async fn settle(&mut self, grace: Duration) -> bool {
         self.running.retain(|task| !task.is_finished());
         if self.running.is_empty() {
+            return self.panicked();
+        }
+
+        if grace.is_zero() {
+            warn!(
+                remaining = self.running.len(),
+                "request handlers cancelled immediately because callback grace is zero"
+            );
+            self.cancel_all().await;
             return self.panicked();
         }
 
@@ -1705,6 +1748,9 @@ pub struct Session<FS> {
     response_sender: Option<Arc<ResponseSender>>,
     tasks: Option<RequestTasks>,
     callback_grace: Duration,
+    notification_drain_timeout: Duration,
+    #[cfg(test)]
+    panic_in_serve: bool,
     /// Set once `Filesystem::init` succeeded, so a later failure still runs `destroy`.
     fs_initialized: bool,
     /// Set when the kernel delivered `FUSE_DESTROY`, proving irreversible kernel-initiated unmount.
@@ -1744,6 +1790,9 @@ impl<FS> Session<FS> {
             response_sender: None,
             tasks: None,
             callback_grace,
+            notification_drain_timeout: NOTIFICATION_DRAIN,
+            #[cfg(test)]
+            panic_in_serve: false,
             fs_initialized: false,
             kernel_destroyed: false,
             mount_options,
@@ -2325,21 +2374,57 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let fuse_connection = self.fuse_connection.take().unwrap();
         let fs = self.filesystem.take().expect("filesystem not init");
 
-        let max_write = match self.init_filesystem(&fs, &fuse_connection).await {
-            Ok(Some(max_write)) => max_write.get() as usize,
-            Ok(None) => {
+        let init_result = AssertUnwindSafe(self.init_filesystem(&fs, &fuse_connection))
+            .catch_unwind()
+            .await;
+
+        let max_write = match init_result {
+            Ok(Ok(Some(max_write))) => max_write.get() as usize,
+            Ok(Ok(None)) => {
                 self.response_sender().notifications.close();
-                self.response_sender().notifications.drain().await;
+                if let Err(drain_err) = self
+                    .response_sender()
+                    .notifications
+                    .drain_within(self.notification_drain_timeout)
+                    .await
+                {
+                    warn!(%drain_err, "notification drain timed out before pre-init shutdown");
+                    return Err(drain_err);
+                }
                 return Ok(());
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.response_sender().notifications.close();
-                self.response_sender().notifications.drain().await;
+                if let Err(drain_err) = self
+                    .response_sender()
+                    .notifications
+                    .drain_within(self.notification_drain_timeout)
+                    .await
+                {
+                    warn!(%drain_err, "notification drain timed out after init failure");
+                }
                 if self.fs_initialized {
                     fs.destroy(Request::default()).await;
                     debug!("fuse destroyed");
                 }
                 return Err(err);
+            }
+            Err(_) => {
+                error!("fuse session panicked");
+                self.response_sender().notifications.close();
+                if let Err(drain_err) = self
+                    .response_sender()
+                    .notifications
+                    .drain_within(self.notification_drain_timeout)
+                    .await
+                {
+                    warn!(%drain_err, "notification drain timed out after init panic");
+                }
+                if self.fs_initialized {
+                    fs.destroy(Request::default()).await;
+                    debug!("fuse destroyed");
+                }
+                return Err(IoError::other("fuse session panicked"));
             }
         };
         let buffer_size = (max_write + FUSE_WRITE_IN_SIZE).max(FUSE_MIN_READ_BUFFER_SIZE);
@@ -2347,15 +2432,29 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let header_buffer = vec![0; FUSE_IN_HEADER_SIZE];
         let data_buffer = vec![0; buffer_size];
 
-        let (destroy_request, mut result) = self
-            .serve(&fuse_connection, fs.clone(), header_buffer, data_buffer)
-            .await;
+        let (destroy_request, mut result) = match AssertUnwindSafe(self.serve(
+            &fuse_connection,
+            fs.clone(),
+            header_buffer,
+            data_buffer,
+        ))
+        .catch_unwind()
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                error!("fuse session panicked");
+                (
+                    Request::default(),
+                    Err(IoError::other("fuse session panicked")),
+                )
+            }
+        };
 
-        // Reject new submissions from retained `Notify` clones and drain accepted notification
-        // workers before starting callback grace, so in-flight request handlers can still send
-        // replies that release kernel locks held against pending notifications.
+        // Stop accepting new submissions from retained `Notify` clones, then settle request
+        // handlers while in-flight notifications keep making progress, then bound any remaining
+        // notification wait before calling `destroy`.
         self.response_sender().notifications.close();
-        self.response_sender().notifications.drain().await;
 
         let tasks = self
             .tasks
@@ -2363,6 +2462,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .expect("inner_mount creates the request tasks before dispatch");
         if tasks.settle(self.callback_grace).await && result.is_ok() {
             result = Err(IoError::other("request handler panicked"));
+        }
+
+        if let Err(drain_err) = self
+            .response_sender()
+            .notifications
+            .drain_within(self.notification_drain_timeout)
+            .await
+        {
+            warn!(%drain_err, "notification drain timed out before destroy");
+            if result.is_ok() {
+                result = Err(drain_err);
+            }
         }
 
         fs.destroy(destroy_request).await;
@@ -2380,6 +2491,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         mut header_buffer: Vec<u8>,
         mut data_buffer: Vec<u8>,
     ) -> (Request, IoResult<()>) {
+        #[cfg(test)]
+        if self.panic_in_serve {
+            panic!("simulated dispatch panic after init");
+        }
+
         loop {
             let in_header = match self
                 .read_fuse_request(fuse_connection, header_buffer, data_buffer)
