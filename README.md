@@ -132,6 +132,29 @@ mkdir -p /tmp/mnt
 cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
 ```
 
+## Session lifecycle and migration
+
+- **Mutable handle and retryable unmount**: `MountHandle` is `#[must_use]` and
+  `MountHandle::unmount(&mut self)` borrows the handle instead of consuming it.
+  If the OS refuses an unmount (for example with `EBUSY` while a file is open),
+  dispatch and notifications stay live, `destroy` does not run, and you can
+  retry `handle.unmount().await` on the same handle after closing the file.
+  Cancelling a pending `unmount()` future does not abandon or duplicate an OS
+  unmount attempt that has already started; calling `unmount()` again joins it.
+- **Explicit unmount before executor shutdown**: Dropping `MountHandle` only
+  signals the session owner to unmount on a best-effort basis without blocking
+  the dropping thread, and requires the owning executor to stay alive to finish
+  cleanly. Call `handle.unmount().await` before shutting down the runtime when
+  you need confirmed detach or error reporting.
+- **Callback grace period**: During committed shutdown, new submissions from
+  retained `Notify` clones are rejected with `ENODEV`. In-flight request
+  handlers are given `MountOptions::callback_grace` (10 seconds by default;
+  `Duration::ZERO` cancels immediately) while accepted notifications keep
+  making progress, then remaining handlers are cancelled and joined, and any
+  still-running notifications are waited on with a bounded drain before
+  `destroy` runs. The grace period applies only to filesystem callbacks, not
+  total shutdown time.
+
 ## Layers
 
 - **`raw`** is close to the kernel protocol. Requests carry inode numbers, and

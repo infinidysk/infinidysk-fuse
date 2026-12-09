@@ -197,6 +197,114 @@ impl Drop for MountHandle {
     }
 }
 
+/// Tracks in-flight kernel notifications so committed shutdown rejects new submissions from
+/// retained [`Notify`] clones and waits for active notification workers to finish before `destroy`.
+#[derive(Debug, Default)]
+struct NotificationGate {
+    state: Mutex<NotificationGateState>,
+    drained: async_notify::Notify,
+    #[cfg(test)]
+    drain_entered: async_notify::Notify,
+}
+
+#[derive(Debug, Default)]
+struct NotificationGateState {
+    closed: bool,
+    in_flight: usize,
+}
+
+impl NotificationGate {
+    fn lock_state(&self) -> MutexGuard<'_, NotificationGateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(self: &Arc<Self>) -> Option<NotificationGuard> {
+        let mut state = self.lock_state();
+        if state.closed {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(NotificationGuard(self.clone()))
+    }
+
+    fn close(&self) {
+        self.lock_state().closed = true;
+    }
+
+    async fn drain(&self) {
+        loop {
+            if self.lock_state().in_flight == 0 {
+                return;
+            }
+            self.drained.notified().await;
+        }
+    }
+
+    async fn drain_within(&self, limit: Duration) -> IoResult<()> {
+        if self.lock_state().in_flight == 0 {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.drain_entered.notify();
+        let drained = pin!(self.drain());
+        let expired = pin!(notification_drain_deadline(limit));
+        match future::select(drained, expired).await {
+            Either::Left(_) => Ok(()),
+            Either::Right((deadline, _)) => {
+                deadline?;
+                if self.lock_state().in_flight == 0 {
+                    return Ok(());
+                }
+                Err(IoError::other(
+                    "an in-flight fuse notification did not finish before destroy",
+                ))
+            }
+        }
+    }
+}
+
+/// Completes after `limit` on a standalone thread, cancelling the sleep immediately if dropped
+/// before `limit` expires so long deadlines do not accumulate sleeping threads.
+async fn cancellable_thread_deadline(name: &'static str, limit: Duration) -> IoResult<()> {
+    let expired = Arc::new(async_notify::Notify::new());
+    let notify = expired.clone();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            if matches!(
+                cancel_rx.recv_timeout(limit),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                notify.notify();
+            }
+        })?;
+    expired.notified().await;
+    drop(cancel_tx);
+    Ok(())
+}
+
+/// Completes after `limit` on a standalone thread so notification drain cannot hang shutdown.
+async fn notification_drain_deadline(limit: Duration) -> IoResult<()> {
+    cancellable_thread_deadline("fuse-notify-drain", limit).await
+}
+
+#[derive(Debug)]
+struct NotificationGuard(Arc<NotificationGate>);
+
+impl Drop for NotificationGuard {
+    fn drop(&mut self) {
+        let notify = {
+            let mut state = self.0.lock_state();
+            state.in_flight -= 1;
+            state.closed && state.in_flight == 0
+        };
+        if notify {
+            self.0.drained.notify();
+        }
+    }
+}
+
 /// A sender for sending response to kernel, it will send response immediately when call send method, and end the session when send failed.
 #[derive(Debug)]
 pub(crate) struct ResponseSender {
@@ -204,6 +312,8 @@ pub(crate) struct ResponseSender {
     failed: AtomicBool,
     /// connection to write response
     connection: Arc<FuseConnection>,
+    /// Rejects new notifications and drains in-flight notification workers before `destroy`.
+    notifications: Arc<NotificationGate>,
     /// Runs notification writes, which may be polled outside the runtime.
     #[cfg(all(
         target_os = "linux",
@@ -310,10 +420,18 @@ impl ResponseSender {
     /// Send a notification in a single write. An error the kernel scopes to this notification
     /// is returned without ending the session; any other error also signals teardown.
     pub(crate) async fn send_notification(&self, bufs: &[IoSlice<'_>]) -> IoResult<()> {
+        let Some(guard) = self.notifications.enter() else {
+            return Err(IoError::from_raw_os_error(libc::ENODEV));
+        };
+
         #[cfg(target_os = "linux")]
-        let result = self.write_notification(bufs).await;
+        let result = self.write_notification(bufs, guard).await;
         #[cfg(not(target_os = "linux"))]
-        let result = self.connection.write_vectored(bufs).await;
+        let result = {
+            let res = self.connection.write_vectored(bufs).await;
+            drop(guard);
+            res
+        };
 
         let err = match result {
             Ok(written) if written == bufs.iter().map(|buf| buf.len()).sum::<usize>() => {
@@ -335,13 +453,20 @@ impl ResponseSender {
     /// Linux v6.12 fuse_reverse_inval_entry waits for a parent inode lock that a pending lookup holds
     /// until its reply is written, so the write must not block an executor worker.
     #[cfg(target_os = "linux")]
-    async fn write_notification(&self, bufs: &[IoSlice<'_>]) -> IoResult<usize> {
+    async fn write_notification(
+        &self,
+        bufs: &[IoSlice<'_>],
+        guard: NotificationGuard,
+    ) -> IoResult<usize> {
         let mut message = Vec::with_capacity(bufs.iter().map(|buf| buf.len()).sum());
         for buf in bufs {
             message.extend_from_slice(buf);
         }
         let connection = self.connection.clone();
-        let write = move || connection.write_vectored_blocking(&[IoSlice::new(&message)]);
+        let write = move || {
+            let _guard = guard;
+            connection.write_vectored_blocking(&[IoSlice::new(&message)])
+        };
 
         #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
         return self
@@ -379,9 +504,11 @@ fn notification_rejected_locally(err: &IoError) -> bool {
         .is_some_and(|errno| LOCAL.contains(&errno))
 }
 
-/// How long shutdown waits for request handlers before cancelling them.
-// ponytail: fixed until 0.11 can make it a mount option.
+/// Default time shutdown waits for request handlers before cancelling them.
 const CALLBACK_GRACE: Duration = Duration::from_secs(10);
+
+/// How long committed shutdown waits after callback grace for in-flight notifications to finish.
+const NOTIFICATION_DRAIN: Duration = Duration::from_secs(10);
 
 /// Spawned handlers are kept until this many are tracked, then finished ones are dropped.
 const REAP_AT: usize = 64;
@@ -389,7 +516,7 @@ const REAP_AT: usize = 64;
 /// The request handlers a session spawned, so shutdown can settle them before `destroy`.
 #[derive(Debug)]
 struct RequestTasks {
-    running: Vec<JoinHandle<()>>,
+    running: Vec<(JoinHandle<()>, Option<(u64, Arc<AtomicBool>)>)>,
     /// Reap when `running` reaches this length; doubling keeps reaping amortized O(1) per spawn.
     reap_at: usize,
     shared: Arc<RequestTasksShared>,
@@ -417,60 +544,120 @@ impl RequestTasks {
         self.shared.panicked.load(Ordering::SeqCst)
     }
 
-    /// A panic ends the session, because the handler's request never gets a reply.
-    fn spawn<F>(&mut self, span: Span, fut: F)
+    /// A panic ends the session. If `reply_unique` is `Some`, sends a header-only `EIO` reply so
+    /// the kernel releases any locks held by the abandoned request.
+    fn spawn<F>(&mut self, reply_unique: Option<u64>, span: Span, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         if self.running.len() >= self.reap_at {
-            self.running.retain(|task| !task.is_finished());
+            self.running.retain(|(task, _)| !task.is_finished());
             self.reap_at = (self.running.len() * 2).max(REAP_AT);
         }
 
         let shared = self.shared.clone();
-        let fut = AssertUnwindSafe(fut)
-            .catch_unwind()
-            .map(move |res| {
-                if res.is_err() {
-                    error!("request handler panicked, ending the session");
-                    shared.panicked.store(true, Ordering::SeqCst);
-                    shared.connection.shut_down();
+        let reply_state = reply_unique.map(|unique| (unique, Arc::new(AtomicBool::new(false))));
+        let task_reply_state = reply_state.clone();
+        let fut = async move {
+            let outcome = AssertUnwindSafe(fut).catch_unwind().await;
+            if outcome.is_ok() {
+                if let Some((_, ref done)) = task_reply_state {
+                    done.store(true, Ordering::SeqCst);
                 }
-            })
-            .instrument(span);
+            } else {
+                error!("request handler panicked, ending the session");
+                shared.panicked.store(true, Ordering::SeqCst);
+                if let Some((unique, ref done)) = task_reply_state {
+                    let header = fuse_out_header {
+                        len: FUSE_OUT_HEADER_SIZE as u32,
+                        error: -libc::EIO,
+                        unique,
+                    };
+                    let _ = shared
+                        .connection
+                        .write_vectored(&[IoSlice::new(header.as_bytes())])
+                        .await;
+                    done.store(true, Ordering::SeqCst);
+                }
+                shared.connection.shut_down();
+            }
+        }
+        .instrument(span);
 
-        self.running.push(task::spawn(fut));
+        self.running.push((task::spawn(fut), reply_state));
     }
 
     async fn join_all(&mut self) {
-        while let Some(task) = self.running.last_mut() {
+        while let Some((task, _)) = self.running.last_mut() {
             // The handler catches its own panic, so the join has nothing to report.
             let _ = task.await;
             self.running.pop();
         }
     }
 
-    /// Awaits cancellation, so a cancelled handler no longer runs when this returns.
+    /// Awaits cancellation, so a cancelled handler no longer runs when this returns, then replies
+    /// `EINTR` to any cancelled request that expected a reply so the kernel releases its locks.
     #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
     async fn cancel_all(&mut self) {
-        for task in &self.running {
+        for (task, _) in &self.running {
             task.abort();
         }
-        self.join_all().await;
+        let mut cancelled_uniques = Vec::new();
+        while let Some((task, reply_state)) = self.running.pop() {
+            let _ = task.await;
+            if let Some((unique, done)) = reply_state
+                && !done.load(Ordering::SeqCst)
+            {
+                cancelled_uniques.push(unique);
+            }
+        }
+        self.reply_eintr(&cancelled_uniques).await;
     }
 
-    /// Awaits cancellation, so a cancelled handler no longer runs when this returns.
+    /// Awaits cancellation, so a cancelled handler no longer runs when this returns, then replies
+    /// `EINTR` to any cancelled request that expected a reply so the kernel releases its locks.
     #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
     async fn cancel_all(&mut self) {
-        for task in self.running.drain(..) {
-            task.cancel().await;
+        let mut cancelled_uniques = Vec::new();
+        for (task, reply_state) in self.running.drain(..) {
+            let _ = task.cancel().await;
+            if let Some((unique, done)) = reply_state
+                && !done.load(Ordering::SeqCst)
+            {
+                cancelled_uniques.push(unique);
+            }
+        }
+        self.reply_eintr(&cancelled_uniques).await;
+    }
+
+    async fn reply_eintr(&self, uniques: &[u64]) {
+        for &unique in uniques {
+            let header = fuse_out_header {
+                len: FUSE_OUT_HEADER_SIZE as u32,
+                error: -libc::EINTR,
+                unique,
+            };
+            let _ = self
+                .shared
+                .connection
+                .write_vectored(&[IoSlice::new(header.as_bytes())])
+                .await;
         }
     }
 
     /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether any panicked.
     async fn settle(&mut self, grace: Duration) -> bool {
-        self.running.retain(|task| !task.is_finished());
+        self.running.retain(|(task, _)| !task.is_finished());
         if self.running.is_empty() {
+            return self.panicked();
+        }
+
+        if grace.is_zero() {
+            warn!(
+                remaining = self.running.len(),
+                "request handlers cancelled immediately because callback grace is zero"
+            );
+            self.cancel_all().await;
             return self.panicked();
         }
 
@@ -492,23 +679,12 @@ impl RequestTasks {
     }
 }
 
-/// Completes after `grace`. A thread, not a runtime timer, because the runtime may have timers disabled.
+/// Completes after `grace`. A cancellable thread, not a runtime timer, because the runtime may
+/// have timers disabled.
 async fn grace_expired(grace: Duration) {
-    let expired = Arc::new(async_notify::Notify::new());
-    let notify = expired.clone();
-    let spawned = std::thread::Builder::new()
-        .name("fuse-shutdown-grace".into())
-        .spawn(move || {
-            std::thread::sleep(grace);
-            notify.notify();
-        });
-
-    match spawned {
-        Ok(_) => expired.notified().await,
-        Err(err) => {
-            warn!(%err, "no shutdown timer, waiting for request handlers without a deadline");
-            future::pending().await
-        }
+    if let Err(err) = cancellable_thread_deadline("fuse-shutdown-grace", grace).await {
+        warn!(%err, "no shutdown timer, waiting for request handlers without a deadline");
+        future::pending().await
     }
 }
 
@@ -1631,6 +1807,11 @@ pub struct Session<FS> {
     response_sender: Option<Arc<ResponseSender>>,
     tasks: Option<RequestTasks>,
     callback_grace: Duration,
+    notification_drain_timeout: Duration,
+    #[cfg(test)]
+    notifications_gate: Arc<NotificationGate>,
+    #[cfg(test)]
+    panic_in_serve: bool,
     /// Set once `Filesystem::init` succeeded, so a later failure still runs `destroy`.
     fs_initialized: bool,
     /// Set when the kernel delivered `FUSE_DESTROY`, proving irreversible kernel-initiated unmount.
@@ -1663,12 +1844,18 @@ impl Debug for ReadResult {
 impl<FS> Session<FS> {
     /// new a fuse filesystem session.
     pub fn new(mount_options: MountOptions) -> Self {
+        let callback_grace = mount_options.callback_grace.unwrap_or(CALLBACK_GRACE);
         Self {
             fuse_connection: None,
             filesystem: None,
             response_sender: None,
             tasks: None,
-            callback_grace: CALLBACK_GRACE,
+            callback_grace,
+            notification_drain_timeout: NOTIFICATION_DRAIN,
+            #[cfg(test)]
+            notifications_gate: Arc::new(NotificationGate::default()),
+            #[cfg(test)]
+            panic_in_serve: false,
             fs_initialized: false,
             kernel_destroyed: false,
             mount_options,
@@ -2025,6 +2212,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let sender = Arc::new(ResponseSender {
             failed: AtomicBool::new(false),
             connection: connection.clone(),
+            #[cfg(test)]
+            notifications: self.notifications_gate.clone(),
+            #[cfg(not(test))]
+            notifications: Arc::new(NotificationGate::default()),
             #[cfg(all(
                 target_os = "linux",
                 not(feature = "async-io-runtime"),
@@ -2052,7 +2243,17 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         self.tasks
             .as_mut()
             .expect("inner_mount creates the request tasks before dispatch")
-            .spawn(span, fut);
+            .spawn(None, span, fut);
+    }
+
+    fn spawn_reply<F>(&mut self, unique: u64, span: Span, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.tasks
+            .as_mut()
+            .expect("inner_mount creates the request tasks before dispatch")
+            .spawn(Some(unique), span, fut);
     }
 
     #[instrument(level = "debug", skip(self, fs, fuse_connection), ret, err)]
@@ -2060,7 +2261,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         &mut self,
         fs: &FS,
         fuse_connection: &FuseConnection,
-    ) -> IoResult<NonZeroU32> {
+    ) -> IoResult<Option<NonZeroU32>> {
         let header_buffer = vec![0; FUSE_IN_HEADER_SIZE];
         let data_buffer = vec![0; FUSE_MIN_READ_BUFFER_SIZE];
 
@@ -2069,10 +2270,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .await
         {
             ReadResult::Destroy => {
-                return Err(IoError::new(
-                    ErrorKind::UnexpectedEof,
-                    "init stage get destroy result",
-                ));
+                debug!("session stopped before FUSE_INIT");
+                return Ok(None);
             }
 
             ReadResult::Request {
@@ -2125,7 +2324,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             error!("filesystem ready panicked");
             return Err(IoError::other("filesystem ready panicked"));
         }
-        Ok(max_write)
+        Ok(Some(max_write))
     }
 
     #[instrument(
@@ -2251,14 +2450,57 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let fuse_connection = self.fuse_connection.take().unwrap();
         let fs = self.filesystem.take().expect("filesystem not init");
 
-        let max_write = match self.init_filesystem(&fs, &fuse_connection).await {
-            Ok(max_write) => max_write.get() as usize,
-            Err(err) => {
+        let init_result = AssertUnwindSafe(self.init_filesystem(&fs, &fuse_connection))
+            .catch_unwind()
+            .await;
+
+        let max_write = match init_result {
+            Ok(Ok(Some(max_write))) => max_write.get() as usize,
+            Ok(Ok(None)) => {
+                self.response_sender().notifications.close();
+                if let Err(drain_err) = self
+                    .response_sender()
+                    .notifications
+                    .drain_within(self.notification_drain_timeout)
+                    .await
+                {
+                    warn!(%drain_err, "notification drain timed out before pre-init shutdown");
+                    return Err(drain_err);
+                }
+                return Ok(());
+            }
+            Ok(Err(err)) => {
+                self.response_sender().notifications.close();
+                if let Err(drain_err) = self
+                    .response_sender()
+                    .notifications
+                    .drain_within(self.notification_drain_timeout)
+                    .await
+                {
+                    warn!(%drain_err, "notification drain timed out after init failure");
+                }
                 if self.fs_initialized {
                     fs.destroy(Request::default()).await;
                     debug!("fuse destroyed");
                 }
                 return Err(err);
+            }
+            Err(_) => {
+                error!("fuse session panicked");
+                self.response_sender().notifications.close();
+                if let Err(drain_err) = self
+                    .response_sender()
+                    .notifications
+                    .drain_within(self.notification_drain_timeout)
+                    .await
+                {
+                    warn!(%drain_err, "notification drain timed out after init panic");
+                }
+                if self.fs_initialized {
+                    fs.destroy(Request::default()).await;
+                    debug!("fuse destroyed");
+                }
+                return Err(IoError::other("fuse session panicked"));
             }
         };
         let buffer_size = (max_write + FUSE_WRITE_IN_SIZE).max(FUSE_MIN_READ_BUFFER_SIZE);
@@ -2266,9 +2508,29 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let header_buffer = vec![0; FUSE_IN_HEADER_SIZE];
         let data_buffer = vec![0; buffer_size];
 
-        let (destroy_request, mut result) = self
-            .serve(&fuse_connection, fs.clone(), header_buffer, data_buffer)
-            .await;
+        let (destroy_request, mut result) = match AssertUnwindSafe(self.serve(
+            &fuse_connection,
+            fs.clone(),
+            header_buffer,
+            data_buffer,
+        ))
+        .catch_unwind()
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                error!("fuse session panicked");
+                (
+                    Request::default(),
+                    Err(IoError::other("fuse session panicked")),
+                )
+            }
+        };
+
+        // Stop accepting new submissions from retained `Notify` clones, then settle request
+        // handlers while in-flight notifications keep making progress, then bound any remaining
+        // notification wait before calling `destroy`.
+        self.response_sender().notifications.close();
 
         let tasks = self
             .tasks
@@ -2276,6 +2538,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .expect("inner_mount creates the request tasks before dispatch");
         if tasks.settle(self.callback_grace).await && result.is_ok() {
             result = Err(IoError::other("request handler panicked"));
+        }
+
+        if let Err(drain_err) = self
+            .response_sender()
+            .notifications
+            .drain_within(self.notification_drain_timeout)
+            .await
+        {
+            warn!(%drain_err, "notification drain timed out before destroy");
+            if result.is_ok() {
+                result = Err(drain_err);
+            }
         }
 
         fs.destroy(destroy_request).await;
@@ -2293,6 +2567,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         mut header_buffer: Vec<u8>,
         mut data_buffer: Vec<u8>,
     ) -> (Request, IoResult<()>) {
+        #[cfg(test)]
+        if self.panic_in_serve {
+            panic!("simulated dispatch panic after init");
+        }
+
         loop {
             let in_header = match self
                 .read_fuse_request(fuse_connection, header_buffer, data_buffer)
@@ -2887,7 +3166,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "lookup unique {} name {:?} in parent {}",
                 request.unique, name, in_header.nodeid
@@ -2988,7 +3267,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "getattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3060,7 +3339,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let set_attr = SetAttr::from(&setattr_in);
 
             let fh = if setattr_in.valid & FATTR_FH > 0 {
@@ -3103,7 +3382,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "readlink unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3175,7 +3454,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "symlink unique {} parent {} name {:?} link {:?}",
                 request.unique, in_header.nodeid, name, link_name
@@ -3254,7 +3533,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "mknod unique {} parent {} name {:?} {:?}",
                 request.unique, in_header.nodeid, name, mknod_in
@@ -3339,7 +3618,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "mkdir unique {} parent {} name {:?} {:?}",
                 request.unique, in_header.nodeid, name, mkdir_in
@@ -3407,7 +3686,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "unlink unique {} parent {} name {:?}",
                 request.unique, in_header.nodeid, name
@@ -3462,7 +3741,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "rmdir unique {} parent {} name {:?}",
                 request.unique, in_header.nodeid, name
@@ -3554,7 +3833,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             newdir = rename_in.newdir,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "rename unique {} parent {} name {:?} new parent {} new name {:?}",
                 request.unique, in_header.nodeid, name, rename_in.newdir, new_name
@@ -3636,7 +3915,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             oldnodeid = link_in.oldnodeid,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "link unique {} inode {} new parent {} new name {:?}",
                 request.unique, link_in.oldnodeid, in_header.nodeid, name
@@ -3698,7 +3977,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "open unique {} inode {} flags {}",
                 request.unique, in_header.nodeid, open_in.flags
@@ -3758,7 +4037,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "read unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, read_in
@@ -3846,7 +4125,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "write unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, write_in
@@ -3894,7 +4173,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "statfs unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3954,7 +4233,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let flush = release_in.release_flags & FUSE_RELEASE_FLUSH > 0;
 
             debug!(
@@ -4026,7 +4305,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let data_sync = fsync_in.fsync_flags & 1 > 0;
 
             debug!(
@@ -4123,7 +4402,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "setxattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4203,7 +4482,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "getxattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4293,7 +4572,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "listxattr unique {} inode {} size {}",
                 request.unique, in_header.nodeid, listxattr_in.size
@@ -4384,7 +4663,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "removexattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4440,7 +4719,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "flush unique {} inode {} fh {} lock_owner {}",
                 request.unique, in_header.nodeid, flush_in.fh, flush_in.lock_owner
@@ -4498,7 +4777,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "opendir unique {} inode {} flags {}",
                 request.unique, in_header.nodeid, open_in.flags
@@ -4565,7 +4844,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "readdir unique {} inode {} fh {} offset {}",
                 request.unique, in_header.nodeid, read_in.fh, read_in.offset
@@ -4670,7 +4949,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "releasedir unique {} inode {} fh {} flags {}",
                 request.unique, in_header.nodeid, release_in.fh, release_in.flags
@@ -4728,7 +5007,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let data_sync = fsync_in.fsync_flags & 1 > 0;
 
             debug!(
@@ -4789,7 +5068,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "getlk unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, getlk_in
@@ -4870,7 +5149,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             block,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "setlk unique {} inode {} block {} {:?}",
                 request.unique, in_header.nodeid, block, setlk_in
@@ -4938,7 +5217,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "access unique {} inode {} mask {}",
                 request.unique, in_header.nodeid, access_in.mask
@@ -5013,7 +5292,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "create unique {} parent {} name {:?} mode {} flags {}",
                 request.unique, in_header.nodeid, name, create_in.mode, create_in.flags
@@ -5133,7 +5412,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "bmap unique {} inode {} block size {} idx {}",
                 request.unique, in_header.nodeid, bmap_in.blocksize, bmap_in.block
@@ -5198,7 +5477,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "poll unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, poll_in
@@ -5378,7 +5657,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "fallocate unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, fallocate_in
@@ -5443,7 +5722,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "readdirplus unique {} parent {} {:?}",
                 request.unique, in_header.nodeid, readdirplus_in
@@ -5604,7 +5883,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             newdir = rename2_in.newdir,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "rename2 unique {} parent {} name {:?} new parent {} new name {:?} flags {}",
                 request.unique,
@@ -5671,7 +5950,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "lseek unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, lseek_in
@@ -5742,7 +6021,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "reply_copy_file_range unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, copy_file_range_in
