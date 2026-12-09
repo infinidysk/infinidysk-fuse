@@ -46,9 +46,12 @@ version = "1.54"
 features = ["fs", "rt", "sync", "net", "macros", "process", "time"]
 optional = true
 
-# Only the Linux unprivileged mount runs fusermount3 and watches `/dev/fuse` for driver stalls.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux unprivileged mounts and FreeBSD mounts watch `/dev/fuse` for Tokio driver stalls.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["event"] }
+
+# Only the Linux unprivileged mount runs fusermount3.
+[target.'cfg(target_os = "linux")'.dependencies]
 which = { version = "8.0.2", optional = true }
 
 # The macOS mount always receives the device descriptor over a socket.
