@@ -2901,7 +2901,7 @@ mod request_spans {
     use tracing::subscriber::{Interest, NoSubscriber};
     use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
-    use super::{MAX_WRITE, Session, WAIT, init_body, request_frame};
+    use super::{MAX_WRITE, Session, UNKNOWN_OPCODE, WAIT, init_body, out_header, request_frame};
     #[cfg(feature = "file-lock")]
     use crate::raw::abi::fuse_lk_in;
     use crate::raw::abi::{
@@ -3674,6 +3674,176 @@ mod request_spans {
                 .any(|s| s.name.starts_with("handle_") && s.name != "handle_init"),
             "redundant handle_* intake spans must not be created: {:?}",
             records.spans
+        );
+    }
+
+    #[test]
+    fn interrupted_reply_logs_debug_and_write_error_logs_error() {
+        let records = run_with_subscriber(Level::DEBUG, || async {
+            let (mut kernel, session) = start_quiet_session();
+
+            kernel
+                .requests
+                .send(Ok(request_frame(
+                    fuse_opcode::FUSE_INIT as u32,
+                    1,
+                    0,
+                    &init_body(0),
+                )))
+                .expect("send init");
+            let _ = timeout(WAIT, kernel.replies.recv())
+                .await
+                .expect("init reply in time")
+                .expect("init reply");
+
+            // Unknown opcodes reply inline in `serve`, so scripted write errors stay ordered and
+            // run on the subscriber thread under both tokio-runtime and async-io-runtime.
+            kernel.fail_next_write(libc::ENOENT);
+            kernel
+                .requests
+                .send(Ok(request_frame(UNKNOWN_OPCODE, 2, 0, &[])))
+                .expect("send interrupted reply request");
+
+            kernel
+                .requests
+                .send(Ok(request_frame(UNKNOWN_OPCODE, 3, 0, &[])))
+                .expect("send follow-up request");
+            let follow_up = timeout(WAIT, kernel.replies.recv())
+                .await
+                .expect("follow-up reply in time")
+                .expect("follow-up reply");
+            assert_eq!(
+                out_header(&follow_up),
+                (FUSE_OUT_HEADER_SIZE, -libc::ENOSYS, 3)
+            );
+
+            kernel.fail_next_write(libc::EIO);
+            kernel
+                .requests
+                .send(Ok(request_frame(UNKNOWN_OPCODE, 4, 0, &[])))
+                .expect("send failing reply request");
+
+            let err = timeout(WAIT, session)
+                .await
+                .expect("session ends in time")
+                .expect("session does not panic")
+                .expect_err("reply write failure ends session");
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        });
+
+        let has_enoent_debug = records.events.iter().any(|e| {
+            e.level == Level::DEBUG
+                && e.fields.iter().any(|(k, v)| *k == "unique" && v == "2")
+                && e.fields.iter().any(|(k, _)| *k == "err")
+                && e.fields.iter().any(|(_, v)| {
+                    v.contains("no pending request for this reply, it may have been interrupted")
+                })
+        });
+        assert!(
+            has_enoent_debug,
+            "missing interrupted reply DEBUG event for unique=2: {:?}",
+            records.events
+        );
+
+        let info_or_higher_enoent: Vec<_> = records
+            .events
+            .iter()
+            .filter(|e| {
+                e.level <= Level::INFO
+                    && (e.fields.iter().any(|(k, v)| *k == "unique" && v == "2")
+                        || e.fields
+                            .iter()
+                            .any(|(_, v)| v.contains("no pending request")))
+            })
+            .collect();
+        assert!(
+            info_or_higher_enoent.is_empty(),
+            "interrupted reply must not log at INFO or higher, got: {info_or_higher_enoent:?}"
+        );
+
+        let has_reply_write_err = records.events.iter().any(|e| {
+            e.level == Level::ERROR
+                && e.fields.iter().any(|(k, v)| *k == "unique" && v == "4")
+                && e.fields
+                    .iter()
+                    .any(|(_, v)| v.contains("reply write failed"))
+        });
+        assert!(
+            has_reply_write_err,
+            "missing reply write ERROR event for unique=4: {:?}",
+            records.events
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejected_reply_enoent_fallback_still_warns() {
+        let records = run_with_subscriber(Level::INFO, || async {
+            let (mut kernel, session) = start_quiet_session();
+
+            kernel
+                .requests
+                .send(Ok(request_frame(
+                    fuse_opcode::FUSE_INIT as u32,
+                    1,
+                    0,
+                    &init_body(0),
+                )))
+                .expect("send init");
+            let _ = timeout(WAIT, kernel.replies.recv())
+                .await
+                .expect("init reply in time")
+                .expect("init reply");
+
+            kernel.fail_next_write(libc::EINVAL);
+            kernel.fail_next_write(libc::ENOENT);
+            kernel
+                .requests
+                .send(Ok(request_frame(UNKNOWN_OPCODE, 5, 0, &[])))
+                .expect("send rejected reply request");
+
+            kernel
+                .requests
+                .send(Ok(request_frame(UNKNOWN_OPCODE, 6, 0, &[])))
+                .expect("send follow-up request");
+            let follow_up = timeout(WAIT, kernel.replies.recv())
+                .await
+                .expect("follow-up reply in time")
+                .expect("follow-up reply");
+            assert_eq!(
+                out_header(&follow_up),
+                (FUSE_OUT_HEADER_SIZE, -libc::ENOSYS, 6)
+            );
+
+            drop(kernel.requests);
+            timeout(WAIT, session)
+                .await
+                .expect("session ends in time")
+                .expect("session does not panic")
+                .expect("session ends cleanly");
+        });
+
+        let has_rejected_warn = records.events.iter().any(|e| {
+            e.level == Level::WARN
+                && e.fields.iter().any(|(k, v)| *k == "unique" && v == "5")
+                && e.fields.iter().any(|(_, v)| {
+                    v.contains("kernel rejected a reply after completing its request")
+                })
+        });
+        assert!(
+            has_rejected_warn,
+            "missing rejected-reply WARN event for unique=5: {:?}",
+            records.events
+        );
+
+        let errors: Vec<_> = records
+            .events
+            .iter()
+            .filter(|e| e.level == Level::ERROR)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "recovered rejected reply must not emit ERROR, got: {errors:?}"
         );
     }
 }
