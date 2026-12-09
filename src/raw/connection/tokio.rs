@@ -622,11 +622,15 @@ impl NonBlockFuseConnection {
 
     fn set_fd_non_blocking(fd: BorrowedFd) -> io::Result<()> {
         let flags = nix::fcntl::fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
-        debug!(
-            "set fd {:?} to non-blocking",
-            OFlag::from_bits_truncate(flags)
-        );
-        let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+        let current = OFlag::from_bits_truncate(flags);
+        if current.contains(OFlag::O_NONBLOCK) {
+            // Skip F_SETFL when O_NONBLOCK is already set: on FreeBSD kernels before 3c152a3de42a,
+            // F_SETFL unconditionally invokes FIONBIO/FIOASYNC, which `/dev/fuse` (no `d_ioctl`)
+            // rejects with ENODEV.
+            return Ok(());
+        }
+        debug!("set fd {:?} to non-blocking", current);
+        let flags = current | OFlag::O_NONBLOCK;
 
         debug!("set fd {:?} to non-blocking", flags);
         nix::fcntl::fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(io::Error::from)?;
@@ -1016,7 +1020,9 @@ mod nonblock_tests {
         );
         let first_bytes = runtime
             .block_on(async {
-                let (_, res) = connection.read_vectored(vec![0; 16], vec![0; 16]).await;
+                let (_, res) = within(LIMIT, connection.read_vectored(vec![0; 16], vec![0; 16]))
+                    .await
+                    .expect("first read completes before timeout");
                 res
             })
             .expect("first read succeeds");
