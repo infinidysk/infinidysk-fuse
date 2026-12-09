@@ -2591,8 +2591,24 @@ async fn wait_ready_notify(kernel: &mut KernelSide, fs: &TestFs) -> Notify {
 #[tokio::test]
 async fn retained_notifier_rejects_new_submissions_after_shutdown_and_drains_in_flight_before_destroy()
  {
+    let (connection, mut kernel) = FuseConnection::memory();
+    let fs = Arc::new(TestFs::default());
     let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
-    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    let reads = connection.blocking_reads();
+    let destroy_notify = connection.unmount_notify();
+    let connection = Arc::new(connection);
+    let connection_weak = Arc::downgrade(&connection);
+    let mut session = Session::new(MountOptions::default());
+    let notifications_gate = session.notifications_gate.clone();
+    session.fuse_connection = Some(connection);
+    session.filesystem = Some(fs.clone());
+    let mut handle = session.start_handle(
+        MountTarget::Mock(mount.clone()),
+        connection_weak,
+        destroy_notify,
+        reads,
+    );
+
     init_reply(&mut kernel).await;
     let notify = wait_ready_notify(&mut kernel, &fs).await;
 
@@ -2607,14 +2623,17 @@ async fn retained_notifier_rejects_new_submissions_after_shutdown_and_drains_in_
         .expect("notification write enters gate")
         .expect("gate sender alive");
 
-    // Trigger committed shutdown while the notification write is in flight.
+    // Trigger committed shutdown and wait until dispatch has closed the gate and entered drain.
     let mut unmount_fut = Box::pin(handle.unmount());
-    assert!(
-        timeout(Duration::from_millis(40), &mut unmount_fut)
-            .await
-            .is_err(),
-        "unmount must wait for in-flight notification write before destroy"
-    );
+    {
+        let entered = notifications_gate.drain_entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount_fut => panic!("unmount finished before notification drain: {res:?}"),
+            _ = sleep(WAIT) => panic!("dispatch did not enter notification drain within timeout"),
+        }
+    }
     assert!(
         !fs.destroyed.load(Ordering::SeqCst),
         "destroy must not run while a notification write is still in flight"
@@ -2649,8 +2668,24 @@ async fn retained_notifier_rejects_new_submissions_after_shutdown_and_drains_in_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelled_in_flight_notification_worker_still_drains_before_destroy() {
+    let (connection, mut kernel) = FuseConnection::memory();
+    let fs = Arc::new(TestFs::default());
     let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
-    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    let reads = connection.blocking_reads();
+    let destroy_notify = connection.unmount_notify();
+    let connection = Arc::new(connection);
+    let connection_weak = Arc::downgrade(&connection);
+    let mut session = Session::new(MountOptions::default());
+    let notifications_gate = session.notifications_gate.clone();
+    session.fuse_connection = Some(connection);
+    session.filesystem = Some(fs.clone());
+    let mut handle = session.start_handle(
+        MountTarget::Mock(mount.clone()),
+        connection_weak,
+        destroy_notify,
+        reads,
+    );
+
     init_reply(&mut kernel).await;
     let notify = wait_ready_notify(&mut kernel, &fs).await;
 
@@ -2666,12 +2701,17 @@ async fn cancelled_in_flight_notification_worker_still_drains_before_destroy() {
     let _ = in_flight.await;
 
     let mut unmount_fut = Box::pin(handle.unmount());
-    assert!(
-        timeout(Duration::from_millis(40), &mut unmount_fut)
-            .await
-            .is_err(),
-        "unmount must wait for the cancelled notification's blocking worker before destroy"
-    );
+    {
+        let entered = notifications_gate.drain_entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            _ = &mut entered => {}
+            res = &mut unmount_fut => {
+                panic!("unmount finished before cancelled notification worker drained: {res:?}")
+            }
+            _ = sleep(WAIT) => panic!("dispatch did not enter notification drain within timeout"),
+        }
+    }
     assert!(
         !fs.destroyed.load(Ordering::SeqCst),
         "destroy must not run while the blocking notification worker is still running"

@@ -653,7 +653,7 @@ impl Filesystem for ProbeFs {
 
     async fn destroy(&self, _: Request) {
         self.destroy_calls.fetch_add(1, Ordering::SeqCst);
-        self.destroyed.notify_waiters();
+        self.destroyed.notify_one();
     }
 
     async fn getattr(&self, _: Request, inode: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
@@ -671,7 +671,7 @@ impl Filesystem for ProbeFs {
     async fn lookup(&self, _: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
         if parent == 1 && name == "probe" {
             self.lookups.fetch_add(1, Ordering::SeqCst);
-            self.lookup_entered.notify_waiters();
+            self.lookup_entered.notify_one();
             if let Some(gate) = &self.lookup_gate {
                 gate.notified().await;
             }
@@ -1241,12 +1241,47 @@ async fn busy_unmount_keeps_serving_and_retries_on_same_handle() {
     assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
 }
 
+/// Whether a thread of this process sleeps in the notification's wait for the parent inode lock.
+fn waiting_for_parent_lock() -> bool {
+    std::fs::read_dir("/proc/self/task")
+        .expect("read /proc/self/task")
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("wchan")).ok())
+        .any(|wchan| wchan.contains("fuse_reverse_inval_entry") || wchan.contains("down_write"))
+}
+
+/// Aborts the connection through fusectl if the test panics, so a deadlocked `spawn_blocking`
+/// notification worker still exits and cannot hang runtime shutdown.
+struct AbortOnPanic(PathBuf);
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+                return;
+            };
+            let Some(path) = self.0.to_str() else {
+                return;
+            };
+            let Some(device) = mountinfo.lines().find_map(|line| {
+                let fields = line.split(' ').collect::<Vec<_>>();
+                (fields.get(4) == Some(&path)).then(|| fields[2].to_owned())
+            }) else {
+                return;
+            };
+            if let Some(minor) = device.split(':').nth(1) {
+                let _ = std::fs::write(format!("/sys/fs/fuse/connections/{minor}/abort"), "1");
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn drop_finishes_when_lookup_blocks_and_invalid_entry_runs_on_same_dir() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let _ = installed_drop_teardown_tracker();
     let lookup_gate = Arc::new(Notify::new());
     let fs = ProbeFs {
         lookup_gate: Some(lookup_gate.clone()),
@@ -1266,6 +1301,7 @@ async fn drop_finishes_when_lookup_blocks_and_invalid_entry_runs_on_same_dir() {
         .mount_with_unprivileged(fs, &path)
         .await
         .expect("explicitly requested kernel test requires working FUSE");
+    let _abort = AbortOnPanic(canonical_path.clone());
     timeout(WAIT, ready.notified()).await.expect("fs ready");
     let notify = notifier
         .lock()
@@ -1274,25 +1310,39 @@ async fn drop_finishes_when_lookup_blocks_and_invalid_entry_runs_on_same_dir() {
         .expect("ready stores notifier");
 
     // Start a lookup on `probe` that blocks without replying, holding the parent dir lock in the
-    // kernel, then start `invalid_entry` on the same parent directory so it blocks behind it.
+    // kernel, then start `invalid_entry` on the same parent directory and wait until it blocks on
+    // that lock.
     let probe_path = path.join("probe");
-    let lookup_thread = std::thread::Builder::new()
+    let (lookup_done_tx, lookup_done_rx) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new()
         .name("fuse-probe-blocked-lookup".into())
-        .spawn(move || std::fs::metadata(probe_path))
+        .spawn(move || {
+            let _ = lookup_done_tx.send(std::fs::metadata(probe_path).map(|_| ()));
+        })
         .expect("spawn blocked lookup thread");
     timeout(WAIT, lookup_entered.notified())
         .await
         .expect("lookup entered within timeout");
 
     let inval_task = tokio::spawn(notify.invalid_entry(1, "probe".into()));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    timeout(WAIT, async {
+        while !waiting_for_parent_lock() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("invalid_entry reached kernel parent-lock wait");
+    assert!(
+        !inval_task.is_finished(),
+        "invalid_entry must remain blocked on the parent dir lock before drop"
+    );
 
-    // Dropping the handle must finish within callback_grace + bounded notification drain instead
-    // of hanging forever behind the cancelled lookup.
+    // Dropping the handle cancels lookup with EINTR after callback_grace, releasing the kernel
+    // lock so invalid_entry drains, destroy runs, and Drop teardown finishes promptly.
     drop(handle);
-    timeout(Duration::from_secs(20), destroyed.notified())
+    timeout(WAIT, destroyed.notified())
         .await
-        .expect("destroy ran within callback grace plus notification drain deadline");
+        .expect("destroy ran promptly after callback grace cancelled lookup");
     assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
 
     timeout(WAIT, wait_for_drop_teardown(&canonical_path))
@@ -1305,7 +1355,15 @@ async fn drop_finishes_when_lookup_blocks_and_invalid_entry_runs_on_same_dir() {
             .expect("external cleanup unmount");
     }
 
-    // Once `/dev/fuse` closes or the mount detaches, both the blocked lookup and notification exit.
-    let _ = timeout(WAIT, inval_task).await;
-    let _ = tokio::task::spawn_blocking(move || lookup_thread.join()).await;
+    let inval_res = timeout(WAIT, inval_task)
+        .await
+        .expect("inval_task finished within timeout")
+        .expect("inval_task did not panic");
+    assert!(
+        !matches!(&inval_res, Err(err) if err.raw_os_error() == Some(libc::ENODEV)),
+        "invalid_entry should have entered the kernel before shutdown, got {inval_res:?}"
+    );
+    let _ = timeout(WAIT, lookup_done_rx)
+        .await
+        .expect("blocked lookup thread exited within timeout");
 }

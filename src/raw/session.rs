@@ -203,6 +203,8 @@ impl Drop for MountHandle {
 struct NotificationGate {
     state: Mutex<NotificationGateState>,
     drained: async_notify::Notify,
+    #[cfg(test)]
+    drain_entered: async_notify::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -239,6 +241,8 @@ impl NotificationGate {
     }
 
     async fn drain_within(&self, limit: Duration) -> IoResult<()> {
+        #[cfg(test)]
+        self.drain_entered.notify();
         if self.lock_state().in_flight == 0 {
             return Ok(());
         }
@@ -577,8 +581,8 @@ impl RequestTasks {
         }
         let mut cancelled_uniques = Vec::new();
         while let Some((task, unique)) = self.running.pop() {
-            let _ = task.await;
-            if let Some(unique) = unique {
+            let cancelled = matches!(task.await, Err(err) if err.is_cancelled());
+            if cancelled && let Some(unique) = unique {
                 cancelled_uniques.push(unique);
             }
         }
@@ -591,8 +595,9 @@ impl RequestTasks {
     async fn cancel_all(&mut self) {
         let mut cancelled_uniques = Vec::new();
         for (task, unique) in self.running.drain(..) {
-            task.cancel().await;
-            if let Some(unique) = unique {
+            if task.cancel().await.is_none()
+                && let Some(unique) = unique
+            {
                 cancelled_uniques.push(unique);
             }
         }
@@ -1789,6 +1794,8 @@ pub struct Session<FS> {
     callback_grace: Duration,
     notification_drain_timeout: Duration,
     #[cfg(test)]
+    notifications_gate: Arc<NotificationGate>,
+    #[cfg(test)]
     panic_in_serve: bool,
     /// Set once `Filesystem::init` succeeded, so a later failure still runs `destroy`.
     fs_initialized: bool,
@@ -1830,6 +1837,8 @@ impl<FS> Session<FS> {
             tasks: None,
             callback_grace,
             notification_drain_timeout: NOTIFICATION_DRAIN,
+            #[cfg(test)]
+            notifications_gate: Arc::new(NotificationGate::default()),
             #[cfg(test)]
             panic_in_serve: false,
             fs_initialized: false,
@@ -2188,6 +2197,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let sender = Arc::new(ResponseSender {
             failed: AtomicBool::new(false),
             connection: connection.clone(),
+            #[cfg(test)]
+            notifications: self.notifications_gate.clone(),
+            #[cfg(not(test))]
             notifications: Arc::new(NotificationGate::default()),
             #[cfg(all(
                 target_os = "linux",
