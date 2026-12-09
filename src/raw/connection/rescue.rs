@@ -16,6 +16,8 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
@@ -47,6 +49,12 @@ struct RescueShared {
     shutdown: ShutdownSignal,
     closed: AtomicBool,
     progress: AlignedProgress,
+    #[cfg(test)]
+    wakes: AtomicU64,
+    #[cfg(test)]
+    active_polls: AtomicU64,
+    #[cfg(test)]
+    rearms: AtomicU64,
 }
 
 impl fmt::Debug for RescueShared {
@@ -98,6 +106,12 @@ impl DriverRescue {
             shutdown,
             closed: AtomicBool::new(false),
             progress: AlignedProgress(AtomicU64::new(0)),
+            #[cfg(test)]
+            wakes: AtomicU64::new(0),
+            #[cfg(test)]
+            active_polls: AtomicU64::new(0),
+            #[cfg(test)]
+            rearms: AtomicU64::new(0),
         });
 
         let thread_shared = shared.clone();
@@ -108,8 +122,12 @@ impl DriverRescue {
                 drop(read_guard);
             })?;
 
-        let close_shared = shared.clone();
-        reads.on_close(move || close_shared.close());
+        let close_shared = Arc::downgrade(&shared);
+        reads.on_close(move || {
+            if let Some(shared) = close_shared.upgrade() {
+                shared.close();
+            }
+        });
 
         Ok(Self {
             shared,
@@ -121,6 +139,36 @@ impl DriverRescue {
     #[inline]
     pub(super) fn mark_progress(&self) {
         self.shared.progress.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wakes(&self) -> u64 {
+        self.shared.wakes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_polls(&self) -> u64 {
+        self.shared.active_polls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rearms(&self) -> u64 {
+        self.shared.rearms.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_probe(&self) -> SharedProbe {
+        SharedProbe(Arc::downgrade(&self.shared))
+    }
+}
+
+#[cfg(test)]
+pub(super) struct SharedProbe(Weak<RescueShared>);
+
+#[cfg(test)]
+impl SharedProbe {
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
@@ -168,6 +216,8 @@ fn run_loop(poller: Poller, fd: Arc<OwnedFd>, runtime: Handle, shared: Arc<Rescu
 
         // Give Tokio's own `AsyncFd` a short grace window to drain it before intervening.
         let mut last_progress = shared.progress.0.load(Ordering::Acquire);
+        #[cfg(test)]
+        shared.wakes.fetch_add(1, Ordering::Release);
         if poller.wait_shutdown(&shared.closed, GRACE_MS) {
             break 'outer;
         }
@@ -178,6 +228,8 @@ fn run_loop(poller: Poller, fd: Arc<OwnedFd>, runtime: Handle, shared: Arc<Rescu
             if now_progress != last_progress {
                 // Tokio is actively draining `/dev/fuse`. Stay detached while streaming so this
                 // thread adds zero kernel waitqueue overhead on the hot path.
+                #[cfg(test)]
+                shared.active_polls.fetch_add(1, Ordering::Release);
                 last_progress = now_progress;
                 backoff_ms = GRACE_MS;
                 if poller.wait_shutdown(&shared.closed, ACTIVE_SLEEP_MS) {
@@ -213,6 +265,8 @@ fn run_loop(poller: Poller, fd: Arc<OwnedFd>, runtime: Handle, shared: Arc<Rescu
         if poller.arm_fuse(&fd).is_err() {
             break;
         }
+        #[cfg(test)]
+        shared.rearms.fetch_add(1, Ordering::Release);
     }
 
     poller.disarm(&fd);

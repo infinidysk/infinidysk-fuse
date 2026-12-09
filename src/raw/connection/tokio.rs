@@ -820,13 +820,24 @@ mod nonblock_tests {
     use std::os::fd::OwnedFd;
     use std::pin::pin;
     use std::sync::{Arc, Mutex as StdMutex, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::NonBlockFuseConnection;
     use crate::raw::connection::BlockingReads;
     use crate::raw::connection::test_util::{pair, within};
 
     const LIMIT: Duration = Duration::from_secs(5);
+
+    fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while !cond() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
 
     #[derive(Default)]
     struct ParkState {
@@ -995,10 +1006,13 @@ mod nonblock_tests {
             NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register socket")
         });
 
-        // Drive an active streaming transition so `fuse-rescue` wakes, disarms the fd, and
-        // observes `mark_progress` advance.
+        // Make the descriptor readable and wait until `fuse-rescue` wakes and samples the baseline
+        // progress counter, then read so `mark_progress` advances after that sample.
         peer.write_all(b"first").expect("write first request");
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            wait_until(LIMIT, || connection.rescue.wakes() >= 1),
+            "fuse-rescue must wake and sample baseline progress before the first read"
+        );
         let first_bytes = runtime
             .block_on(async {
                 let (_, res) = connection.read_vectored(vec![0; 16], vec![0; 16]).await;
@@ -1007,9 +1021,16 @@ mod nonblock_tests {
             .expect("first read succeeds");
         assert_eq!(first_bytes, b"first".len());
 
-        // Stay idle well past `GRACE_MS + 2 * ACTIVE_SLEEP_MS` so `fuse-rescue` leaves the active
-        // loop, calls `arm_fuse`, and parks in idle wait again.
-        std::thread::sleep(Duration::from_millis(250));
+        // Wait deterministically for `fuse-rescue` to sample progress, drain back to idle, and
+        // re-arm the descriptor before stalling the driver holder a second time.
+        assert!(
+            wait_until(LIMIT, || connection.rescue.rearms() >= 1),
+            "fuse-rescue must re-arm the descriptor after draining back to idle"
+        );
+        assert!(
+            connection.rescue.active_polls() >= 1,
+            "fuse-rescue must observe read progress and take the active-progress branch before re-arming"
+        );
 
         let (read_done_tx, read_done_rx) = mpsc::channel();
         let (reader_pending_tx, reader_pending_rx) = mpsc::channel();
@@ -1091,12 +1112,18 @@ mod nonblock_tests {
             let reads = Arc::new(BlockingReads::default());
             let connection =
                 NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register");
+            let shared_probe = connection.rescue.shared_probe();
 
             assert!(!reads.idle(), "rescue thread holds a read guard");
+            assert!(shared_probe.is_alive(), "rescue shared state is live");
             drop(connection);
             assert!(
                 reads.idle(),
                 "dropping connection must join fuse-rescue and release its read guard"
+            );
+            assert!(
+                !shared_probe.is_alive(),
+                "retained BlockingReads must not keep RescueShared or its shutdown fd alive after drop"
             );
         });
     }
