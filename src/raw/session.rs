@@ -365,7 +365,7 @@ impl ResponseSender {
 
         match err.raw_os_error() {
             Some(libc::ENOENT) => {
-                warn!(%err, unique, "no pending request for this reply, it may have been interrupted");
+                debug!(%err, unique, "no pending request for this reply, it may have been interrupted");
             }
 
             #[cfg(target_os = "linux")]
