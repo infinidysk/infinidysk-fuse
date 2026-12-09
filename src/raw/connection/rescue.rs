@@ -55,6 +55,8 @@ struct RescueShared {
     active_polls: AtomicU64,
     #[cfg(test)]
     rearms: AtomicU64,
+    #[cfg(test)]
+    hold_after_wake: AtomicBool,
 }
 
 impl fmt::Debug for RescueShared {
@@ -112,6 +114,8 @@ impl DriverRescue {
             active_polls: AtomicU64::new(0),
             #[cfg(test)]
             rearms: AtomicU64::new(0),
+            #[cfg(test)]
+            hold_after_wake: AtomicBool::new(false),
         });
 
         let thread_shared = shared.clone();
@@ -154,6 +158,11 @@ impl DriverRescue {
     #[cfg(test)]
     pub(super) fn rearms(&self) -> u64 {
         self.shared.rearms.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_hold_after_wake(&self, hold: bool) {
+        self.shared.hold_after_wake.store(hold, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -217,7 +226,14 @@ fn run_loop(poller: Poller, fd: Arc<OwnedFd>, runtime: Handle, shared: Arc<Rescu
         // Give Tokio's own `AsyncFd` a short grace window to drain it before intervening.
         let mut last_progress = shared.progress.0.load(Ordering::Acquire);
         #[cfg(test)]
-        shared.wakes.fetch_add(1, Ordering::Release);
+        {
+            shared.wakes.fetch_add(1, Ordering::Release);
+            while shared.hold_after_wake.load(Ordering::Acquire)
+                && !shared.closed.load(Ordering::Acquire)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         if poller.wait_shutdown(&shared.closed, GRACE_MS) {
             break 'outer;
         }

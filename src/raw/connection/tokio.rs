@@ -1006,8 +1006,9 @@ mod nonblock_tests {
             NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register socket")
         });
 
-        // Make the descriptor readable and wait until `fuse-rescue` wakes and samples the baseline
-        // progress counter, then read so `mark_progress` advances after that sample.
+        // Hold `fuse-rescue` after it samples baseline progress so the first read deterministically
+        // completes before the watcher samples progress again.
+        connection.rescue.set_hold_after_wake(true);
         peer.write_all(b"first").expect("write first request");
         assert!(
             wait_until(LIMIT, || connection.rescue.wakes() >= 1),
@@ -1020,6 +1021,7 @@ mod nonblock_tests {
             })
             .expect("first read succeeds");
         assert_eq!(first_bytes, b"first".len());
+        connection.rescue.set_hold_after_wake(false);
 
         // Wait deterministically for `fuse-rescue` to sample progress, drain back to idle, and
         // re-arm the descriptor before stalling the driver holder a second time.
