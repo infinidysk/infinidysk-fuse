@@ -66,8 +66,9 @@ pub(crate) enum UnmountConnection {
     /// concurrent runtime drop cannot close `/dev/fuse` before the ownership probe runs, then
     /// releases that handle right after the initial probe (before the OS unmount syscall). That
     /// keeps `Session` as the sole strong owner of `/dev/fuse` during the syscall so a busy
-    /// refusal leaves dispatch live and a successful unmount closes `/dev/fuse` right after
-    /// `destroy` (waking FreeBSD and macOS `FUSE_DESTROY` waiters without waiting for
+    /// refusal leaves dispatch live, while a successful unmount lets `Session` reply to
+    /// `FUSE_DESTROY` right after `destroy` (and still close `/dev/fuse` immediately afterward as
+    /// fallback, waking FreeBSD and macOS `FUSE_DESTROY` waiters without waiting for
     /// `daemon_timeout`).
     Live {
         probe: Option<Arc<FuseConnection>>,
@@ -1365,8 +1366,9 @@ mod freebsd {
             };
 
             // Drop our connection handle before `unmount(MNT_BYFSID)`:
-            // - For `Live`, only the `Weak` drops so `Session` stays live on `EBUSY` and closes
-            //   `/dev/fuse` immediately after `FUSE_DESTROY` -> `destroy` on success.
+            // - For `Live`, only the `Weak` drops so `Session` stays live on `EBUSY`, replies to
+            //   `FUSE_DESTROY` after `destroy`, and closes `/dev/fuse` immediately afterward as
+            //   fallback.
             // - For `Owned`, dropping the `Arc` closes `/dev/fuse` so `fdata_dtor` marks the
             //   session dead and `fuse_vfsop_unmount` skips waiting `daemon_timeout`.
             drop(conn);
@@ -1960,9 +1962,9 @@ mod macos {
                 }
             };
 
-            // Drop our connection handle before `unmount(2)` so no extra `Arc<FuseConnection>`
-            // delays closing `/dev/macfuse*` once `Session` finishes `destroy` (or immediately on
-            // drop fallback), while keeping `Session` live on `EBUSY`.
+            // Drop our connection handle before `unmount(2)` so `Session` stays live on `EBUSY`,
+            // replies to `FUSE_DESTROY` once `destroy` finishes, and closes `/dev/macfuse*`
+            // without delay afterward (or immediately on drop fallback).
             drop(conn);
 
             match mount::unmount(&self.path, MntFlags::empty()) {
