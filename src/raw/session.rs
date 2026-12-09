@@ -5,7 +5,7 @@ use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::IoSlice;
 use std::io::Result as IoResult;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
@@ -502,6 +502,36 @@ fn notification_rejected_locally(err: &IoError) -> bool {
 
     err.raw_os_error()
         .is_some_and(|errno| LOCAL.contains(&errno))
+}
+
+/// Sends a header-only reply to a kernel `FUSE_DESTROY` request without failing the session if
+/// the kernel already ended its wait (for example after `daemon_timeout` or a forced unmount).
+async fn reply_destroy(connection: &FuseConnection, unique: NonZeroU64, error: i32) {
+    let unique = unique.get();
+    let header = fuse_out_header {
+        len: FUSE_OUT_HEADER_SIZE as u32,
+        error,
+        unique,
+    };
+    match connection
+        .write_vectored(&[IoSlice::new(header.as_bytes())])
+        .await
+    {
+        Ok(FUSE_OUT_HEADER_SIZE) => {
+            debug!(unique, error, "replied to FUSE_DESTROY");
+        }
+        Ok(written) => {
+            warn!(
+                written,
+                expected = FUSE_OUT_HEADER_SIZE,
+                unique,
+                "incomplete reply to FUSE_DESTROY"
+            );
+        }
+        Err(err) => {
+            debug!(%err, unique, "failed to reply to FUSE_DESTROY");
+        }
+    }
 }
 
 /// Default time shutdown waits for request handlers before cancelling them.
@@ -2552,8 +2582,25 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             }
         }
 
-        fs.destroy(destroy_request).await;
-        debug!("fuse destroyed");
+        let destroy_panicked = AssertUnwindSafe(async { fs.destroy(destroy_request).await })
+            .catch_unwind()
+            .await
+            .is_err();
+        if destroy_panicked {
+            error!("filesystem destroy panicked");
+            result = Err(IoError::other("fuse session panicked"));
+        } else {
+            debug!("fuse destroyed");
+        }
+
+        if let Some(unique) = self
+            .kernel_destroyed
+            .then(|| NonZeroU64::new(destroy_request.unique))
+            .flatten()
+        {
+            let error = if destroy_panicked { -libc::EIO } else { 0 };
+            reply_destroy(&fuse_connection, unique, error).await;
+        }
 
         result
     }

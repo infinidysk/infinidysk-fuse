@@ -49,6 +49,12 @@ struct TestFs {
     max_background: Option<NonZeroU16>,
     congestion_threshold: Option<NonZeroU16>,
     panic_in_ready: AtomicBool,
+    /// `destroy` signals `destroy_entered` and waits for `destroy_gate`.
+    gate_destroy: AtomicBool,
+    destroy_entered: Signal,
+    destroy_gate: Signal,
+    /// `destroy` panics directly inside dispatch.
+    panic_in_destroy: AtomicBool,
     copy_length: AtomicU64,
     notify: Mutex<Option<Notify>>,
     /// What `getattr` and `destroy` did, in order.
@@ -120,6 +126,14 @@ impl Filesystem for TestFs {
 
     async fn destroy(&self, _req: Request) {
         self.record("destroy");
+        if self.gate_destroy.load(Ordering::SeqCst) {
+            self.destroy_entered.notify_one();
+            self.destroy_gate.notified().await;
+        }
+        assert!(
+            !self.panic_in_destroy.load(Ordering::SeqCst),
+            "destroy panics to test destroy panics"
+        );
         self.destroyed.store(true, Ordering::SeqCst);
         self.destroy_done.notify_waiters();
     }
@@ -2885,6 +2899,216 @@ async fn dropping_handle_from_non_runtime_thread_runs_cleanup() {
     wait_destroyed(&fs).await;
     assert_eq!(mount.calls(), 1);
     drop(kernel.requests);
+}
+
+#[tokio::test]
+async fn fuse_destroy_replies_with_ok_header_after_destroy_completes() {
+    let fs = TestFs::default();
+    fs.gate_destroy.store(true, Ordering::SeqCst);
+    let mount = ScriptedMount::new(|| UnmountOutcome::ConfirmedExternalUnmount);
+    let (mut handle, mut kernel, fs) = mount_handle_with(fs, mount);
+    init_reply(&mut kernel).await;
+
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            42,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+
+    timeout(WAIT, fs.destroy_entered.notified())
+        .await
+        .expect("destroy entered within timeout");
+    assert!(
+        kernel.replies.try_recv().is_err(),
+        "FUSE_DESTROY reply must not be sent before destroy finishes"
+    );
+
+    fs.destroy_gate.notify_one();
+
+    let reply = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("FUSE_DESTROY reply within timeout")
+        .expect("FUSE_DESTROY reply arrives before connection closes");
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE);
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, 0, 42));
+
+    assert!(
+        timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("reply channel closes within timeout")
+            .is_none(),
+        "no extra reply after FUSE_DESTROY"
+    );
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after FUSE_DESTROY")
+        .expect("session ends cleanly after FUSE_DESTROY");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn fuse_destroy_waits_for_handlers_before_destroy_and_reply() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::ConfirmedExternalUnmount);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount);
+    init_reply(&mut kernel).await;
+
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_GETATTR as u32,
+            10,
+            HELLO,
+            &[0u8; std::mem::size_of::<fuse_getattr_in>()],
+        )))
+        .expect("send gated getattr");
+    timeout(WAIT, fs.getattr_entered.notified())
+        .await
+        .expect("getattr entered within timeout");
+
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            11,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+
+    assert!(
+        timeout(Duration::from_millis(30), kernel.replies.recv())
+            .await
+            .is_err(),
+        "neither getattr nor FUSE_DESTROY should reply while getattr is blocked"
+    );
+    assert!(
+        !fs.destroyed.load(Ordering::SeqCst),
+        "destroy must wait for in-flight getattr"
+    );
+
+    fs.getattr_gate.notify_one();
+
+    let getattr_reply = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("getattr reply within timeout")
+        .expect("getattr reply frame");
+    assert_eq!(
+        out_header(&getattr_reply),
+        (FUSE_OUT_HEADER_SIZE, -libc::ENOENT, 10)
+    );
+
+    let destroy_reply = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("FUSE_DESTROY reply within timeout")
+        .expect("FUSE_DESTROY reply frame");
+    assert_eq!(destroy_reply.len(), FUSE_OUT_HEADER_SIZE);
+    assert_eq!(out_header(&destroy_reply), (FUSE_OUT_HEADER_SIZE, 0, 11));
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after FUSE_DESTROY")
+        .expect("session ends cleanly");
+    assert_eq!(
+        fs.events(),
+        ["getattr", "getattr done", "getattr ended", "destroy"]
+    );
+}
+
+#[tokio::test]
+async fn disconnect_without_fuse_destroy_sends_no_destroy_reply() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::ConfirmedExternalUnmount);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount);
+    init_reply(&mut kernel).await;
+
+    drop(kernel.requests);
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after disconnect")
+        .expect("session ends cleanly");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert!(
+        timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("reply channel closes within timeout")
+            .is_none(),
+        "disconnect without FUSE_DESTROY must not emit a destroy reply header"
+    );
+}
+
+#[tokio::test]
+async fn fuse_destroy_reply_write_error_does_not_fail_session_or_confirmation() {
+    let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
+        err: std::io::Error::other("cannot verify 16-bit fsid after disconnect"),
+        unverifiable_dead_conn: true,
+    });
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+
+    kernel.fail_next_write(libc::ENOTCONN);
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            7,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after FUSE_DESTROY write failure")
+        .expect("failed FUSE_DESTROY reply write must not fail session or unmount confirmation");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(mount.calls(), 1);
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount within timeout")
+        .expect("confirmed external unmount remains idempotent");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn fuse_destroy_panic_replies_eio_and_surfaces_session_panic() {
+    let fs = TestFs::default();
+    fs.panic_in_destroy.store(true, Ordering::SeqCst);
+    let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(fs, mount.clone());
+    init_reply(&mut kernel).await;
+
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_DESTROY as u32,
+            99,
+            0,
+            &[],
+        )))
+        .expect("send FUSE_DESTROY");
+
+    let reply = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("FUSE_DESTROY EIO reply within timeout")
+        .expect("FUSE_DESTROY EIO reply arrives before connection closes");
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE);
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 99));
+
+    let err = timeout(WAIT, &mut handle)
+        .await
+        .expect("handle resolves after destroy panic")
+        .expect_err("destroy panic must surface as session error");
+    assert!(
+        err.to_string().contains("fuse session panicked"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(mount.calls(), 1);
 }
 
 mod request_spans {
