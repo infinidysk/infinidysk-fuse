@@ -1259,10 +1259,11 @@ async fn handlers_past_the_grace_period_are_cancelled_before_destroy() {
         .expect("session task does not panic")
         .expect("session ends without an error");
     assert_eq!(fs.events(), ["getattr", "getattr ended", "destroy"]);
-    assert!(
-        kernel.replies.try_recv().is_err(),
-        "cancelled getattr replied"
-    );
+    let reply = kernel
+        .replies
+        .try_recv()
+        .expect("cancelled getattr replies EINTR so the kernel releases locks");
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EINTR, 2));
 }
 
 #[tokio::test]

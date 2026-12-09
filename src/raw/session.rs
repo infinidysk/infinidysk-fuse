@@ -497,7 +497,7 @@ const REAP_AT: usize = 64;
 /// The request handlers a session spawned, so shutdown can settle them before `destroy`.
 #[derive(Debug)]
 struct RequestTasks {
-    running: Vec<JoinHandle<()>>,
+    running: Vec<(JoinHandle<()>, Option<u64>)>,
     /// Reap when `running` reaches this length; doubling keeps reaping amortized O(1) per spawn.
     reap_at: usize,
     shared: Arc<RequestTasksShared>,
@@ -525,59 +525,98 @@ impl RequestTasks {
         self.shared.panicked.load(Ordering::SeqCst)
     }
 
-    /// A panic ends the session, because the handler's request never gets a reply.
-    fn spawn<F>(&mut self, span: Span, fut: F)
+    /// A panic ends the session. If `reply_unique` is `Some`, sends a header-only `EIO` reply so
+    /// the kernel releases any locks held by the abandoned request.
+    fn spawn<F>(&mut self, reply_unique: Option<u64>, span: Span, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         if self.running.len() >= self.reap_at {
-            self.running.retain(|task| !task.is_finished());
+            self.running.retain(|(task, _)| !task.is_finished());
             self.reap_at = (self.running.len() * 2).max(REAP_AT);
         }
 
         let shared = self.shared.clone();
-        let fut = AssertUnwindSafe(fut)
-            .catch_unwind()
-            .map(move |res| {
-                if res.is_err() {
-                    error!("request handler panicked, ending the session");
-                    shared.panicked.store(true, Ordering::SeqCst);
-                    shared.connection.shut_down();
+        let fut = async move {
+            if AssertUnwindSafe(fut).catch_unwind().await.is_err() {
+                error!("request handler panicked, ending the session");
+                if let Some(unique) = reply_unique {
+                    let header = fuse_out_header {
+                        len: FUSE_OUT_HEADER_SIZE as u32,
+                        error: -libc::EIO,
+                        unique,
+                    };
+                    let _ = shared
+                        .connection
+                        .write_vectored(&[IoSlice::new(header.as_bytes())])
+                        .await;
                 }
-            })
-            .instrument(span);
+                shared.panicked.store(true, Ordering::SeqCst);
+                shared.connection.shut_down();
+            }
+        }
+        .instrument(span);
 
-        self.running.push(task::spawn(fut));
+        self.running.push((task::spawn(fut), reply_unique));
     }
 
     async fn join_all(&mut self) {
-        while let Some(task) = self.running.last_mut() {
+        while let Some((task, _)) = self.running.last_mut() {
             // The handler catches its own panic, so the join has nothing to report.
             let _ = task.await;
             self.running.pop();
         }
     }
 
-    /// Awaits cancellation, so a cancelled handler no longer runs when this returns.
+    /// Awaits cancellation, so a cancelled handler no longer runs when this returns, then replies
+    /// `EINTR` to any cancelled request that expected a reply so the kernel releases its locks.
     #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
     async fn cancel_all(&mut self) {
-        for task in &self.running {
+        for (task, _) in &self.running {
             task.abort();
         }
-        self.join_all().await;
+        let mut cancelled_uniques = Vec::new();
+        while let Some((task, unique)) = self.running.pop() {
+            let _ = task.await;
+            if let Some(unique) = unique {
+                cancelled_uniques.push(unique);
+            }
+        }
+        self.reply_eintr(&cancelled_uniques).await;
     }
 
-    /// Awaits cancellation, so a cancelled handler no longer runs when this returns.
+    /// Awaits cancellation, so a cancelled handler no longer runs when this returns, then replies
+    /// `EINTR` to any cancelled request that expected a reply so the kernel releases its locks.
     #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
     async fn cancel_all(&mut self) {
-        for task in self.running.drain(..) {
+        let mut cancelled_uniques = Vec::new();
+        for (task, unique) in self.running.drain(..) {
             task.cancel().await;
+            if let Some(unique) = unique {
+                cancelled_uniques.push(unique);
+            }
+        }
+        self.reply_eintr(&cancelled_uniques).await;
+    }
+
+    async fn reply_eintr(&self, uniques: &[u64]) {
+        for &unique in uniques {
+            let header = fuse_out_header {
+                len: FUSE_OUT_HEADER_SIZE as u32,
+                error: -libc::EINTR,
+                unique,
+            };
+            let _ = self
+                .shared
+                .connection
+                .write_vectored(&[IoSlice::new(header.as_bytes())])
+                .await;
         }
     }
 
     /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether any panicked.
     async fn settle(&mut self, grace: Duration) -> bool {
-        self.running.retain(|task| !task.is_finished());
+        self.running.retain(|(task, _)| !task.is_finished());
         if self.running.is_empty() {
             return self.panicked();
         }
@@ -2177,7 +2216,17 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         self.tasks
             .as_mut()
             .expect("inner_mount creates the request tasks before dispatch")
-            .spawn(span, fut);
+            .spawn(None, span, fut);
+    }
+
+    fn spawn_reply<F>(&mut self, unique: u64, span: Span, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.tasks
+            .as_mut()
+            .expect("inner_mount creates the request tasks before dispatch")
+            .spawn(Some(unique), span, fut);
     }
 
     #[instrument(level = "debug", skip(self, fs, fuse_connection), ret, err)]
@@ -3090,7 +3139,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "lookup unique {} name {:?} in parent {}",
                 request.unique, name, in_header.nodeid
@@ -3191,7 +3240,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "getattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3263,7 +3312,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let set_attr = SetAttr::from(&setattr_in);
 
             let fh = if setattr_in.valid & FATTR_FH > 0 {
@@ -3306,7 +3355,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "readlink unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -3378,7 +3427,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "symlink unique {} parent {} name {:?} link {:?}",
                 request.unique, in_header.nodeid, name, link_name
@@ -3457,7 +3506,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "mknod unique {} parent {} name {:?} {:?}",
                 request.unique, in_header.nodeid, name, mknod_in
@@ -3542,7 +3591,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "mkdir unique {} parent {} name {:?} {:?}",
                 request.unique, in_header.nodeid, name, mkdir_in
@@ -3610,7 +3659,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "unlink unique {} parent {} name {:?}",
                 request.unique, in_header.nodeid, name
@@ -3665,7 +3714,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "rmdir unique {} parent {} name {:?}",
                 request.unique, in_header.nodeid, name
@@ -3757,7 +3806,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             newdir = rename_in.newdir,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "rename unique {} parent {} name {:?} new parent {} new name {:?}",
                 request.unique, in_header.nodeid, name, rename_in.newdir, new_name
@@ -3839,7 +3888,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             oldnodeid = link_in.oldnodeid,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "link unique {} inode {} new parent {} new name {:?}",
                 request.unique, link_in.oldnodeid, in_header.nodeid, name
@@ -3901,7 +3950,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "open unique {} inode {} flags {}",
                 request.unique, in_header.nodeid, open_in.flags
@@ -3961,7 +4010,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "read unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, read_in
@@ -4049,7 +4098,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "write unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, write_in
@@ -4097,7 +4146,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "statfs unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4157,7 +4206,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let flush = release_in.release_flags & FUSE_RELEASE_FLUSH > 0;
 
             debug!(
@@ -4229,7 +4278,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let data_sync = fsync_in.fsync_flags & 1 > 0;
 
             debug!(
@@ -4326,7 +4375,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "setxattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4406,7 +4455,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "getxattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4496,7 +4545,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "listxattr unique {} inode {} size {}",
                 request.unique, in_header.nodeid, listxattr_in.size
@@ -4587,7 +4636,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "removexattr unique {} inode {}",
                 request.unique, in_header.nodeid
@@ -4643,7 +4692,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "flush unique {} inode {} fh {} lock_owner {}",
                 request.unique, in_header.nodeid, flush_in.fh, flush_in.lock_owner
@@ -4701,7 +4750,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "opendir unique {} inode {} flags {}",
                 request.unique, in_header.nodeid, open_in.flags
@@ -4768,7 +4817,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "readdir unique {} inode {} fh {} offset {}",
                 request.unique, in_header.nodeid, read_in.fh, read_in.offset
@@ -4873,7 +4922,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "releasedir unique {} inode {} fh {} flags {}",
                 request.unique, in_header.nodeid, release_in.fh, release_in.flags
@@ -4931,7 +4980,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             let data_sync = fsync_in.fsync_flags & 1 > 0;
 
             debug!(
@@ -4992,7 +5041,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "getlk unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, getlk_in
@@ -5073,7 +5122,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             block,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "setlk unique {} inode {} block {} {:?}",
                 request.unique, in_header.nodeid, block, setlk_in
@@ -5141,7 +5190,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "access unique {} inode {} mask {}",
                 request.unique, in_header.nodeid, access_in.mask
@@ -5216,7 +5265,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "create unique {} parent {} name {:?} mode {} flags {}",
                 request.unique, in_header.nodeid, name, create_in.mode, create_in.flags
@@ -5336,7 +5385,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "bmap unique {} inode {} block size {} idx {}",
                 request.unique, in_header.nodeid, bmap_in.blocksize, bmap_in.block
@@ -5401,7 +5450,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "poll unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, poll_in
@@ -5581,7 +5630,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "fallocate unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, fallocate_in
@@ -5646,7 +5695,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "readdirplus unique {} parent {} {:?}",
                 request.unique, in_header.nodeid, readdirplus_in
@@ -5807,7 +5856,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             nodeid = in_header.nodeid,
             newdir = rename2_in.newdir,
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "rename2 unique {} parent {} name {:?} new parent {} new name {:?} flags {}",
                 request.unique,
@@ -5874,7 +5923,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "lseek unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, lseek_in
@@ -5945,7 +5994,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             pid = request.pid,
             nodeid = in_header.nodeid
         );
-        self.spawn(span, async move {
+        self.spawn_reply(request.unique, span, async move {
             debug!(
                 "reply_copy_file_range unique {} inode {} {:?}",
                 request.unique, in_header.nodeid, copy_file_range_in
