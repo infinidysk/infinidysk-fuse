@@ -3160,8 +3160,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         debug!("fuse init out {:?}", init_out);
 
+        let init_out_size = init_out_size(init_in.minor);
+        debug!(
+            kernel_minor = init_in.minor,
+            init_out_size, "fuse init reply size"
+        );
+
         let out_header = fuse_out_header {
-            len: (FUSE_OUT_HEADER_SIZE + FUSE_INIT_OUT_SIZE) as u32,
+            len: (FUSE_OUT_HEADER_SIZE + init_out_size) as u32,
             error: 0,
             unique: request.unique,
         };
@@ -3169,7 +3175,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         if let Err(err) = fuse_connection
             .write_vectored(&[
                 IoSlice::new(out_header.as_bytes()),
-                IoSlice::new(init_out.as_bytes()),
+                IoSlice::new(&init_out.as_bytes()[..init_out_size]),
             ])
             .await
         {
@@ -6137,6 +6143,20 @@ fn parse_batch_forget_entries(count: u32, data: &[u8]) -> Option<Vec<(Inode, u64
     }
 
     Some(inodes)
+}
+
+/// Bytes of `fuse_init_out` to send to a kernel that speaks ABI 7.`kernel_minor`.
+///
+/// Kernels before 7.23 (Linux < 3.15) fail the INIT reply with `EINVAL` when it is
+/// longer than the struct they know. libfuse truncates the same way.
+fn init_out_size(kernel_minor: u32) -> usize {
+    if kernel_minor < 5 {
+        FUSE_COMPAT_INIT_OUT_SIZE
+    } else if kernel_minor < 23 {
+        FUSE_COMPAT_22_INIT_OUT_SIZE
+    } else {
+        FUSE_INIT_OUT_SIZE
+    }
 }
 
 /// Resolve `(max_background, congestion_threshold)` for `fuse_init_out`.

@@ -843,12 +843,18 @@ pub struct fuse_access_in {
 #[repr(C)]
 pub struct fuse_init_in {
     pub(crate) _major: u32,
-    pub(crate) _minor: u32,
+    pub(crate) minor: u32,
     pub max_readahead: u32,
     pub flags: u32,
 }
 
 pub const FUSE_INIT_OUT_SIZE: usize = mem::size_of::<fuse_init_out>();
+
+/// `fuse_init_out` size for kernels before ABI 7.5 (`fuse_kernel.h`, libfuse 3.17).
+pub const FUSE_COMPAT_INIT_OUT_SIZE: usize = 8;
+
+/// `fuse_init_out` size for kernels before ABI 7.23, Linux < 3.15 (`fuse_kernel.h`, libfuse 3.17).
+pub const FUSE_COMPAT_22_INIT_OUT_SIZE: usize = 24;
 
 #[derive(Debug, IntoBytes, Immutable)]
 #[allow(non_camel_case_types, unused)]
