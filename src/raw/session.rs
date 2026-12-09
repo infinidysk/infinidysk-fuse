@@ -560,15 +560,14 @@ impl RequestTasks {
         let task_reply_state = reply_state.clone();
         let fut = async move {
             let outcome = AssertUnwindSafe(fut).catch_unwind().await;
-            if let Some((_, ref done)) = task_reply_state {
-                // Mark complete before any post-panic await so `cancel_all` never sends a second
-                // `-EINTR` frame for a handler that already finished or panicked.
-                done.store(true, Ordering::SeqCst);
-            }
-            if outcome.is_err() {
+            if outcome.is_ok() {
+                if let Some((_, ref done)) = task_reply_state {
+                    done.store(true, Ordering::SeqCst);
+                }
+            } else {
                 error!("request handler panicked, ending the session");
                 shared.panicked.store(true, Ordering::SeqCst);
-                if let Some((unique, _)) = task_reply_state {
+                if let Some((unique, ref done)) = task_reply_state {
                     let header = fuse_out_header {
                         len: FUSE_OUT_HEADER_SIZE as u32,
                         error: -libc::EIO,
@@ -578,6 +577,7 @@ impl RequestTasks {
                         .connection
                         .write_vectored(&[IoSlice::new(header.as_bytes())])
                         .await;
+                    done.store(true, Ordering::SeqCst);
                 }
                 shared.connection.shut_down();
             }
