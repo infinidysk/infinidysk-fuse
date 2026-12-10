@@ -381,6 +381,13 @@ enum LinuxStatStrategy {
     /// `mountinfo` exists since Linux 2.6.26, but setup opens the target directory with `O_PATH`
     /// (Linux 2.6.39), and a plain `chroot` additionally needs `fstat` on that `O_PATH`
     /// descriptor (Linux 3.6). Verified target: Linux 3.10.
+    // ponytail: On Linux < 3.15 without `CONFIG_FHANDLE` (e.g. Synology 3.10), `mountinfo` is the
+    // only non-RPC interface exposing `mnt_id`. Two synchronized renames of an ancestor directory
+    // around sibling rows under a shared parent during one `mountinfo` read can still hide a
+    // pre-existing ancestor overmount + idle replacement without violating parent-prefix checks
+    // (on top of Linux's inherent pathname `umount2` TOCTOU). Upgrading to Linux >= 3.15 selects
+    // `FdinfoMountinfo` and Linux >= 5.8 selects `Statx`, which resolve `mnt_id` from an `O_PATH`
+    // descriptor directly.
     MountinfoPath,
 }
 
@@ -550,26 +557,33 @@ fn parse_mountinfo_dev_for_mnt_id(content: &[u8], mnt_id: u64) -> Option<(u32, u
     })
 }
 
-/// Picks the procfs path of the calling thread's `mountinfo`.
+/// Picks the procfs path of the calling thread's `mountinfo`, or `None` when the calling thread's
+/// own table cannot be named safely.
 ///
-/// `/proc/thread-self` (Linux >= 3.17) always names the calling thread. Older kernels need
-/// `/proc/self/task/<tid>`, but `gettid` returns the thread ID in the caller's PID namespace,
-/// while `/proc` resolves IDs in the PID namespace of the procfs mount. The task path is used only
-/// when `/proc/self` shows the caller's own PID, so both namespaces agree. Otherwise this falls
-/// back to `/proc/self/mountinfo` (the thread-group leader's table).
+/// - `/proc/thread-self/mountinfo` (Linux >= 3.17) always names the calling thread.
+/// - When the calling thread is the thread-group leader (`tid == pid`), `/proc/self/mountinfo` is
+///   its own table even if `/proc` comes from another PID namespace.
+/// - On older kernels with `/proc` from the caller's PID namespace (`readlink("/proc/self") ==
+///   pid`), `/proc/self/task/<tid>/mountinfo` names the calling thread.
+/// - Otherwise (Linux < 3.17, non-leader thread, `/proc` from another PID namespace), `/proc/self`
+///   belongs to the thread-group leader, whose mount namespace or filesystem root can differ from
+///   the caller's. Returning `None` lets pathname-based checks fail closed instead of reading
+///   another thread's mount table.
 #[cfg(any(target_os = "linux", test))]
 fn thread_mountinfo_path(
     has_thread_self: bool,
     procfs_pid: Option<u32>,
     pid: u32,
     tid: libc::c_long,
-) -> String {
+) -> Option<String> {
     if has_thread_self {
-        "/proc/thread-self/mountinfo".to_owned()
-    } else if procfs_pid == Some(pid) {
-        format!("/proc/self/task/{tid}/mountinfo")
+        Some("/proc/thread-self/mountinfo".to_owned())
+    } else if u32::try_from(tid).ok() == Some(pid) {
+        Some("/proc/self/mountinfo".to_owned())
+    } else if procfs_pid == Some(pid) && tid > 0 {
+        Some(format!("/proc/self/task/{tid}/mountinfo"))
     } else {
-        "/proc/self/mountinfo".to_owned()
+        None
     }
 }
 
@@ -1626,8 +1640,9 @@ mod linux {
     /// contains a wanted row.
     const MOUNTINFO_READ_ATTEMPTS: usize = 8;
 
-    /// Procfs path of the calling thread's `mountinfo`. See [`thread_mountinfo_path`].
-    fn thread_mountinfo() -> String {
+    /// Procfs path of the calling thread's `mountinfo`, or `None` when it cannot be named safely.
+    /// See [`thread_mountinfo_path`].
+    fn thread_mountinfo() -> Option<String> {
         let has_thread_self = Path::new("/proc/thread-self/mountinfo").exists();
         let procfs_pid = std::fs::read_link("/proc/self")
             .ok()
@@ -1642,8 +1657,9 @@ mod linux {
     /// change while it was read and visible parent/child mount points are mutually consistent.
     /// Used to resolve a pathname, which needs the whole table.
     ///
-    /// The thread's own table matches the mount namespace and root that path lookup in this
-    /// thread uses. `/proc/self` is the thread-group leader, which can differ.
+    /// Fails closed when the calling thread's own `mountinfo` path cannot be named (for example a
+    /// non-leader thread on Linux < 3.17 with `/proc` from another PID namespace), so pathname
+    /// ownership checks never read the thread-group leader's mount namespace or root.
     ///
     /// Before Linux 5.8 (commit `9f6c61f96f`), each `read` resumes the mount list by index, so a
     /// mount removed between two `read` calls can make the next row be skipped. Linux
@@ -1651,7 +1667,11 @@ mod linux {
     /// `open`. Directory renames do not bump that counter, so [`MountinfoTable::parse`] also
     /// rejects snapshots whose visible parent/child mount points conflict, triggering a retry.
     fn read_mountinfo() -> io::Result<Vec<u8>> {
-        let path = thread_mountinfo();
+        let path = thread_mountinfo().ok_or_else(|| {
+            io::Error::other(
+                "cannot locate calling thread's mountinfo across mismatched /proc PID namespace",
+            )
+        })?;
         read_consistent_mountinfo_with(MOUNTINFO_READ_ATTEMPTS, || {
             let mut file = std::fs::File::open(&path)?;
             let mut content = Vec::new();
@@ -1665,9 +1685,12 @@ mod linux {
     ///
     /// Needs no quiet table: the caller's `O_PATH` descriptor pins `mnt_id`, and the kernel prints
     /// each row in one `show_mountinfo` call, so a torn read can drop the row but never corrupt
-    /// it. A missing row is retried.
+    /// it. A missing row is retried. Falling back to `/proc/self/mountinfo` when the thread path
+    /// cannot be named is safe here because `mnt_id` is globally unique across all live mount
+    /// namespaces (`mnt_id_ida` in Linux `fs/namespace.c`); if the leader is in another mount
+    /// namespace, the lookup simply fails closed as not found.
     fn read_mountinfo_dev_for_mnt_id(mnt_id: u64) -> io::Result<(u32, u32)> {
-        let path = thread_mountinfo();
+        let path = thread_mountinfo().unwrap_or_else(|| "/proc/self/mountinfo".to_owned());
         for _ in 0..MOUNTINFO_READ_ATTEMPTS {
             let content = std::fs::read(&path)?;
             if let Some(dev) = parse_mountinfo_dev_for_mnt_id(&content, mnt_id) {
@@ -3634,23 +3657,26 @@ mod tests {
     fn thread_mountinfo_path_needs_a_matching_procfs_pid_namespace() {
         // Linux >= 3.17.
         assert_eq!(
-            thread_mountinfo_path(true, None, 100, 101),
-            "/proc/thread-self/mountinfo"
+            thread_mountinfo_path(true, None, 100, 101).as_deref(),
+            Some("/proc/thread-self/mountinfo")
         );
-        // Older kernel, `/proc` from the caller's PID namespace.
+        // Older kernel, calling thread is the thread-group leader: `/proc/self` is its own table
+        // even when `/proc` belongs to another PID namespace.
         assert_eq!(
-            thread_mountinfo_path(false, Some(100), 100, 101),
-            "/proc/self/task/101/mountinfo"
+            thread_mountinfo_path(false, Some(4100), 100, 100).as_deref(),
+            Some("/proc/self/mountinfo")
         );
-        // Older kernel, `/proc` from another PID namespace: the TID is not valid there.
+        // Older kernel, non-leader thread, `/proc` from the caller's PID namespace.
         assert_eq!(
-            thread_mountinfo_path(false, Some(4100), 100, 101),
-            "/proc/self/mountinfo"
+            thread_mountinfo_path(false, Some(100), 100, 101).as_deref(),
+            Some("/proc/self/task/101/mountinfo")
         );
-        assert_eq!(
-            thread_mountinfo_path(false, None, 100, 101),
-            "/proc/self/mountinfo"
-        );
+        // Older kernel, non-leader thread, `/proc` from another PID namespace: `/proc/self` is the
+        // thread-group leader (which may have another mount namespace or root) and `tid` is not
+        // valid in that `/proc`, so pathname checks must fail closed.
+        assert_eq!(thread_mountinfo_path(false, Some(4100), 100, 101), None);
+        assert_eq!(thread_mountinfo_path(false, None, 100, 101), None);
+        assert_eq!(thread_mountinfo_path(false, Some(100), 100, 0), None);
     }
 
     #[test]
