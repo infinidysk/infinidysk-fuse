@@ -842,13 +842,20 @@ pub struct fuse_access_in {
 #[allow(non_camel_case_types, unused)]
 #[repr(C)]
 pub struct fuse_init_in {
-    pub(crate) _major: u32,
-    pub(crate) _minor: u32,
+    pub(crate) major: u32,
+    pub(crate) minor: u32,
     pub max_readahead: u32,
     pub flags: u32,
 }
 
 pub const FUSE_INIT_OUT_SIZE: usize = mem::size_of::<fuse_init_out>();
+
+/// `fuse_init_out` size for kernels speaking ABI 7.5–7.22, including Linux < 3.15
+/// and macFUSE 7.19 (`include/uapi/linux/fuse.h` v3.15 / `include/fuse_kernel.h` libfuse 3.17.4).
+pub const FUSE_COMPAT_22_INIT_OUT_SIZE: usize = 24;
+
+const _: () = assert!(FUSE_COMPAT_22_INIT_OUT_SIZE == mem::offset_of!(fuse_init_out, time_gran));
+const _: () = assert!(FUSE_COMPAT_22_INIT_OUT_SIZE <= FUSE_INIT_OUT_SIZE);
 
 #[derive(Debug, IntoBytes, Immutable)]
 #[allow(non_camel_case_types, unused)]
