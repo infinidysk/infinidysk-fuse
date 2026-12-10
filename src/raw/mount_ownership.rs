@@ -550,6 +550,29 @@ fn parse_mountinfo_dev_for_mnt_id(content: &[u8], mnt_id: u64) -> Option<(u32, u
     })
 }
 
+/// Picks the procfs path of the calling thread's `mountinfo`.
+///
+/// `/proc/thread-self` (Linux >= 3.17) always names the calling thread. Older kernels need
+/// `/proc/self/task/<tid>`, but `gettid` returns the thread ID in the caller's PID namespace,
+/// while `/proc` resolves IDs in the PID namespace of the procfs mount. The task path is used only
+/// when `/proc/self` shows the caller's own PID, so both namespaces agree. Otherwise this falls
+/// back to `/proc/self/mountinfo` (the thread-group leader's table).
+#[cfg(any(target_os = "linux", test))]
+fn thread_mountinfo_path(
+    has_thread_self: bool,
+    procfs_pid: Option<u32>,
+    pid: u32,
+    tid: libc::c_long,
+) -> String {
+    if has_thread_self {
+        "/proc/thread-self/mountinfo".to_owned()
+    } else if procfs_pid == Some(pid) {
+        format!("/proc/self/task/{tid}/mountinfo")
+    } else {
+        "/proc/self/mountinfo".to_owned()
+    }
+}
+
 /// Escapes raw path bytes the same way Linux `fs/proc_namespace.c` (`show_mountinfo`) and
 /// `fs/seq_file.c` (`mangle_path`) escape mountpoint paths (`" \t\n\\"` as octal `\NNN`).
 #[cfg(any(target_os = "linux", test))]
@@ -1246,6 +1269,7 @@ mod linux {
         mountinfo_capture_stat, mountinfo_pre_mount_stat, mountinfo_probe_stat,
         parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id,
         probe_linux_with, select_linux_pre_mount_with, stat_linux_capture_with,
+        thread_mountinfo_path,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -1554,9 +1578,7 @@ mod linux {
         let fdinfo = std::fs::read(&fdinfo_path)?;
         let mnt_id = parse_fdinfo_mnt_id(&fdinfo)
             .ok_or_else(|| io::Error::other(format!("no mnt_id field in {fdinfo_path}")))?;
-        let mountinfo = read_mountinfo()?;
-        let dev = parse_mountinfo_dev_for_mnt_id(&mountinfo, mnt_id)
-            .ok_or_else(|| io::Error::other(format!("mnt_id {mnt_id} not found in mountinfo")))?;
+        let dev = read_mountinfo_dev_for_mnt_id(mnt_id)?;
         Ok(LinuxPathStat {
             dev,
             unique_mount_id: None,
@@ -1564,25 +1586,34 @@ mod linux {
         })
     }
 
-    /// Number of attempts to read a `mountinfo` table that did not change during the read.
+    /// Number of attempts to read a `mountinfo` table that did not change during the read, or that
+    /// contains a wanted row.
     const MOUNTINFO_READ_ATTEMPTS: usize = 8;
 
+    /// Procfs path of the calling thread's `mountinfo`. See [`thread_mountinfo_path`].
+    fn thread_mountinfo() -> String {
+        let has_thread_self = Path::new("/proc/thread-self/mountinfo").exists();
+        let procfs_pid = std::fs::read_link("/proc/self")
+            .ok()
+            .and_then(|link| link.to_str()?.parse::<u32>().ok());
+        // SAFETY: `SYS_gettid` takes no arguments and cannot fail. It is called through
+        // `syscall` because the glibc `gettid` wrapper needs glibc 2.30.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        thread_mountinfo_path(has_thread_self, procfs_pid, std::process::id(), tid)
+    }
+
     /// Reads the calling thread's `mountinfo` and returns it only if the mount namespace did not
-    /// change while it was read.
+    /// change while it was read. Used to resolve a pathname, which needs the whole table.
     ///
-    /// The thread's own table (`/proc/self/task/<tid>`, which exists on every kernel, unlike
-    /// `/proc/thread-self` from Linux 3.17) matches the mount namespace and root that path lookup
-    /// in this thread uses. `/proc/self` is the thread-group leader, which can differ.
+    /// The thread's own table matches the mount namespace and root that path lookup in this
+    /// thread uses. `/proc/self` is the thread-group leader, which can differ.
     ///
     /// Before Linux 5.8 (commit `9f6c61f96f`), each `read` resumes the mount list by index, so a
     /// mount removed between two `read` calls can make the next row be skipped. Linux
     /// `mounts_poll` reports `POLLERR | POLLPRI` when the namespace event counter changed since
     /// `open`. A read with no such event saw one consistent list.
     fn read_mountinfo() -> io::Result<Vec<u8>> {
-        // SAFETY: `SYS_gettid` takes no arguments and cannot fail. It is called through
-        // `syscall` because the glibc `gettid` wrapper needs glibc 2.30.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        let path = format!("/proc/self/task/{tid}/mountinfo");
+        let path = thread_mountinfo();
         for _ in 0..MOUNTINFO_READ_ATTEMPTS {
             let mut file = std::fs::File::open(&path)?;
             let mut content = Vec::new();
@@ -1593,6 +1624,24 @@ mod linux {
         }
         Err(io::Error::other(format!(
             "mount table kept changing while reading {path}"
+        )))
+    }
+
+    /// Finds `major:minor` for `mnt_id` in the calling thread's `mountinfo`.
+    ///
+    /// Needs no quiet table: the caller's `O_PATH` descriptor pins `mnt_id`, and the kernel prints
+    /// each row in one `show_mountinfo` call, so a torn read can drop the row but never corrupt
+    /// it. A missing row is retried.
+    fn read_mountinfo_dev_for_mnt_id(mnt_id: u64) -> io::Result<(u32, u32)> {
+        let path = thread_mountinfo();
+        for _ in 0..MOUNTINFO_READ_ATTEMPTS {
+            let content = std::fs::read(&path)?;
+            if let Some(dev) = parse_mountinfo_dev_for_mnt_id(&content, mnt_id) {
+                return Ok(dev);
+            }
+        }
+        Err(io::Error::other(format!(
+            "mnt_id {mnt_id} not found in {path}"
         )))
     }
 
@@ -2665,7 +2714,7 @@ mod tests {
         mountinfo_pre_mount_stat, mountinfo_probe_stat, parse_fdinfo_fuse_connection,
         parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with, probe_macos_with,
         select_freebsd_fsid, select_linux_pre_mount_with, stat_linux_capture_with,
-        try_unmount_freebsd_with,
+        thread_mountinfo_path, try_unmount_freebsd_with,
     };
 
     #[test]
@@ -3545,6 +3594,29 @@ mod tests {
         .concat();
         mountinfo_capture_stat(lookup_mountinfo_path(&chroot_overmount, b"/work"), None)
             .expect_err("an overmount in a chroot must refuse capture");
+    }
+
+    #[test]
+    fn thread_mountinfo_path_needs_a_matching_procfs_pid_namespace() {
+        // Linux >= 3.17.
+        assert_eq!(
+            thread_mountinfo_path(true, None, 100, 101),
+            "/proc/thread-self/mountinfo"
+        );
+        // Older kernel, `/proc` from the caller's PID namespace.
+        assert_eq!(
+            thread_mountinfo_path(false, Some(100), 100, 101),
+            "/proc/self/task/101/mountinfo"
+        );
+        // Older kernel, `/proc` from another PID namespace: the TID is not valid there.
+        assert_eq!(
+            thread_mountinfo_path(false, Some(4100), 100, 101),
+            "/proc/self/mountinfo"
+        );
+        assert_eq!(
+            thread_mountinfo_path(false, None, 100, 101),
+            "/proc/self/mountinfo"
+        );
     }
 
     #[test]
