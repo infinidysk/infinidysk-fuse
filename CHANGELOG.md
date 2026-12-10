@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.13.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.12.0...v0.13.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **session:** MountHandle is now #[must_use], MountHandle::unmount takes &mut self instead of self, and awaiting a MountHandle resolves after committed shutdown including automatic OS cleanup.
+* **session:** raw::reply::ReplyInit and path::reply::ReplyInit now use Option<NonZeroU16> instead of Option<u16> for max_background and congestion_threshold.
+
+### Features
+
+* **session:** drain notifications before destroy and configure callback grace ([#85](https://github.com/infinidysk/infinidysk-fuse/issues/85)) ([2bbde0b](https://github.com/infinidysk/infinidysk-fuse/commit/2bbde0bac4a9c3109482afea60dc059d382082b7))
+* **session:** make unmount retryable with a mutable handle ([#84](https://github.com/infinidysk/infinidysk-fuse/issues/84)) ([37b818b](https://github.com/infinidysk/infinidysk-fuse/commit/37b818bc63707d1c3003e96a6cfe2862ac9b9385))
+
+
+### Bug Fixes
+
+* **connection:** keep FreeBSD mounts progressing when a Tokio worker blocks ([#91](https://github.com/infinidysk/infinidysk-fuse/issues/91)) ([bd73dd2](https://github.com/infinidysk/infinidysk-fuse/commit/bd73dd25325384c3ea598c3e9e1a861bc11027d2)), closes [#76](https://github.com/infinidysk/infinidysk-fuse/issues/76)
+* **connection:** keep Linux helper mounts progressing when a Tokio worker blocks ([#83](https://github.com/infinidysk/infinidysk-fuse/issues/83)) ([023c2d9](https://github.com/infinidysk/infinidysk-fuse/commit/023c2d9711ddd3c6fe5eb73a996a1b96c6491de4)), closes [#66](https://github.com/infinidysk/infinidysk-fuse/issues/66)
+* **connection:** stop using tokio's deprecated AsyncFd::new and skip which off Linux ([#74](https://github.com/infinidysk/infinidysk-fuse/issues/74)) ([d0a6730](https://github.com/infinidysk/infinidysk-fuse/commit/d0a6730b5bd443eca621e3a072499f7910f4bc11))
+* **deps:** bump zerocopy ([#88](https://github.com/infinidysk/infinidysk-fuse/issues/88)) ([de19a11](https://github.com/infinidysk/infinidysk-fuse/commit/de19a11b026e3ea750b4d4b315f4feae987f8532))
+* **session:** derive default congestion_threshold from max_background ([#79](https://github.com/infinidysk/infinidysk-fuse/issues/79)) ([27afa5e](https://github.com/infinidysk/infinidysk-fuse/commit/27afa5e331c92b7d60e301d0106c51d4a51c636c)), closes [#35](https://github.com/infinidysk/infinidysk-fuse/issues/35)
+* **session:** lower interrupted reply ENOENT log to debug ([#90](https://github.com/infinidysk/infinidysk-fuse/issues/90)) ([545bc8a](https://github.com/infinidysk/infinidysk-fuse/commit/545bc8a330d7d31191c35533019365a1c987aed1)), closes [#81](https://github.com/infinidysk/infinidysk-fuse/issues/81)
+* **session:** mounting works on Linux kernels older than 3.15 ([#93](https://github.com/infinidysk/infinidysk-fuse/issues/93)) ([63bb95b](https://github.com/infinidysk/infinidysk-fuse/commit/63bb95b26c73e517528a9475cfaa434ac2a7ad89))
+* **session:** prevent cleanup from detaching a replacement mount ([#82](https://github.com/infinidysk/infinidysk-fuse/issues/82)) ([fdd3498](https://github.com/infinidysk/infinidysk-fuse/commit/fdd3498c1538a803b17ac047d3445e0996a75099))
+* **session:** reply to FUSE_DESTROY after destroy completes ([#89](https://github.com/infinidysk/infinidysk-fuse/issues/89)) ([9399175](https://github.com/infinidysk/infinidysk-fuse/commit/9399175256247d156ca8cc19e5cb2e2496c768ce))
+* **session:** stop emitting INFO-level spans for every FUSE request ([#80](https://github.com/infinidysk/infinidysk-fuse/issues/80)) ([52c02e6](https://github.com/infinidysk/infinidysk-fuse/commit/52c02e6b8c7fc84a13f024661e134ecdd4237262))
+
+
+### Performance Improvements
+
+* **session:** drop unused mkdir reply buffer and preallocate batch_forget tuples ([#78](https://github.com/infinidysk/infinidysk-fuse/issues/78)) ([54b0d3b](https://github.com/infinidysk/infinidysk-fuse/commit/54b0d3b455bd494c8f3452cc41616fb4f003a853)), closes [#36](https://github.com/infinidysk/infinidysk-fuse/issues/36)
+
 ## [0.12.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.11.0...v0.12.0) (2026-12-01)
 
 
