@@ -8,7 +8,7 @@
 //!   a cleanup error without detaching anything.
 
 #[cfg(any(target_os = "linux", test))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::BorrowedFd;
@@ -210,6 +210,10 @@ impl OsMount {
 pub(crate) struct LinuxPreMount {
     dev: (u32, u32),
     strategy: LinuxStatStrategy,
+    /// [`LinuxStatStrategy::MountinfoPath`] only: mount ID of the mount that covers the target
+    /// directory, which must become the parent of the new FUSE mount. `None` when the covering
+    /// mount is not visible (plain `chroot`).
+    covering_mnt_id: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -370,9 +374,13 @@ enum LinuxStatStrategy {
     /// `/proc/self/fdinfo/<opath_fd>` and `major:minor` from `/proc/self/mountinfo` without ever
     /// calling `statx` on the FUSE mountpoint.
     FdinfoMountinfo,
-    /// Linux 2.6.26–3.14 (where neither `statx` nor `/proc/self/fdinfo` `mnt_id:` exists):
-    /// resolve the canonical mount path through the `/proc/self/mountinfo` mount tree without
-    /// opening the FUSE mountpoint or calling `statx`/`FUSE_GETATTR`.
+    /// Linux < 3.15 (where neither `statx` nor `/proc/self/fdinfo` `mnt_id:` exists): resolve the
+    /// canonical mount path through the calling thread's `mountinfo` mount tree without opening
+    /// the FUSE mountpoint or calling `statx`/`FUSE_GETATTR`.
+    ///
+    /// `mountinfo` exists since Linux 2.6.26, but setup opens the target directory with `O_PATH`
+    /// (Linux 2.6.39), and a plain `chroot` additionally needs `fstat` on that `O_PATH`
+    /// descriptor (Linux 3.6). Verified target: Linux 3.10.
     MountinfoPath,
 }
 
@@ -405,12 +413,10 @@ fn select_linux_pre_mount_with(
         return Ok((ps, LinuxStatStrategy::FdinfoMountinfo));
     }
 
+    // `MountinfoPath` needs no pre-mount mount ID: in a plain `chroot` the covering mount is not
+    // visible, and capture then requires the new mount's parent to be invisible too.
     match mountinfo_path() {
-        Ok(ps) if ps.legacy_mount_id.is_some() => Ok((ps, LinuxStatStrategy::MountinfoPath)),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kernel provides neither STATX_MNT_ID_UNIQUE, STATX_MNT_ID, /proc/self/fdinfo mnt_id, nor /proc/self/mountinfo mount ID; cannot verify mount ownership",
-        )),
+        Ok(ps) => Ok((ps, LinuxStatStrategy::MountinfoPath)),
         Err(err) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
@@ -561,12 +567,112 @@ fn mangle_mountinfo_path(path: &[u8]) -> Vec<u8> {
     out
 }
 
+/// One validated `mountinfo` row.
+///
+/// Linux v3.10 `fs/proc_namespace.c` (`show_mountinfo`) prints:
+/// `mnt_id parent_id major:minor root mount_point options [optional...] - fstype source super_options`.
 #[cfg(any(target_os = "linux", test))]
 struct MountinfoEntry<'a> {
     mnt_id: u64,
     parent_id: u64,
     dev: (u32, u32),
+    /// Mountpoint as escaped by the kernel (`mangle_path`).
     mount_point: &'a [u8],
+    fstype: &'a [u8],
+}
+
+/// Parses one `mountinfo` row. Returns `None` when any required field or the `-` separator is
+/// missing.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo_entry(line: &[u8]) -> Option<MountinfoEntry<'_>> {
+    let mut fields = line.split(|&b| b == b' ');
+    let mnt_id = std::str::from_utf8(fields.next()?)
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let parent_id = std::str::from_utf8(fields.next()?)
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let dev = std::str::from_utf8(fields.next()?).ok()?;
+    let (major, minor) = dev.split_once(':')?;
+    let dev = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
+    let root = fields.next()?;
+    let mount_point = fields.next()?;
+    let options = fields.next()?;
+    if root.is_empty() || options.is_empty() || !mount_point.starts_with(b"/") {
+        return None;
+    }
+    // Optional fields (`shared:N`, `master:N`, ...) run until the `-` separator.
+    fields.by_ref().find(|field| *field == b"-")?;
+    let fstype = fields.next()?;
+    // The source may be empty (`mount(2)` with an empty source string), but must be present.
+    let _source = fields.next()?;
+    let super_options = fields.next()?;
+    if fstype.is_empty() || super_options.is_empty() {
+        return None;
+    }
+    Some(MountinfoEntry {
+        mnt_id,
+        parent_id,
+        dev,
+        mount_point,
+        fstype,
+    })
+}
+
+/// A parsed `mountinfo` table with a parent index, so a lookup visits only the children of each
+/// mount on the path.
+#[cfg(any(target_os = "linux", test))]
+struct MountinfoTable<'a> {
+    entries: Vec<MountinfoEntry<'a>>,
+    /// Mount IDs present in the table.
+    ids: HashSet<u64>,
+    /// Indices into `entries`, keyed by parent mount ID. Self-parented roots are left out.
+    children: HashMap<u64, Vec<usize>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<'a> MountinfoTable<'a> {
+    /// Parses `content`. Returns `None` on any malformed row or duplicate mount ID.
+    fn parse(content: &'a [u8]) -> Option<Self> {
+        let mut entries = Vec::new();
+        let mut ids = HashSet::new();
+        for line in content.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let entry = parse_mountinfo_entry(line)?;
+            if !ids.insert(entry.mnt_id) {
+                return None;
+            }
+            entries.push(entry);
+        }
+
+        let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.parent_id != entry.mnt_id {
+                children.entry(entry.parent_id).or_default().push(index);
+            }
+        }
+        Some(Self {
+            entries,
+            ids,
+            children,
+        })
+    }
+
+    fn is_root(&self, entry: &MountinfoEntry<'_>) -> bool {
+        entry.parent_id == entry.mnt_id || !self.ids.contains(&entry.parent_id)
+    }
+
+    fn children_of(&self, mnt_id: u64) -> impl Iterator<Item = &MountinfoEntry<'a>> + Clone {
+        self.children
+            .get(&mnt_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|&index| self.entries.get(index))
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -577,10 +683,13 @@ enum UniquePick<T> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn pick_unique_shortest<'a>(
-    entries: impl Iterator<Item = &'a MountinfoEntry<'a>>,
-) -> UniquePick<&'a MountinfoEntry<'a>> {
-    let mut best: Option<&'a MountinfoEntry<'a>> = None;
+fn pick_unique_shortest<'t, 'a>(
+    entries: impl Iterator<Item = &'t MountinfoEntry<'a>>,
+) -> UniquePick<&'t MountinfoEntry<'a>>
+where
+    'a: 't,
+{
+    let mut best: Option<&'t MountinfoEntry<'a>> = None;
     let mut ambiguous = false;
 
     for entry in entries {
@@ -617,85 +726,82 @@ fn is_mountinfo_path_prefix(prefix: &[u8], target: &[u8]) -> bool {
     target.starts_with(prefix) && target.get(prefix.len()) == Some(&b'/')
 }
 
-/// Resolves the topmost visible mount at canonical `target_path` by walking the
-/// `/proc/self/mountinfo` mount tree, mirroring Linux VFS overmount and path-component lookup.
-///
-/// Fails closed (`None`) on malformed lines, duplicate `mnt_id`s, parent cycles, or ambiguous
-/// sibling mounts. When `require_exact_mountpoint` is `true`, also requires the resolved mount to
-/// be mounted directly at `target_path` rather than an ancestor directory.
+/// Topmost mount visible at a path, found in `mountinfo`.
 #[cfg(any(target_os = "linux", test))]
-fn resolve_mountinfo_path(
-    content: &[u8],
-    target_path: &[u8],
-    require_exact_mountpoint: bool,
-) -> Option<LinuxPathStat> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MountinfoMount {
+    mnt_id: u64,
+    dev: (u32, u32),
+    /// Parent mount ID, or `None` when the parent is not in the table (the namespace root, or a
+    /// mount above a `chroot` root that `show_mountinfo` skips).
+    parent_id: Option<u64>,
+    /// Mounted directly at the target path, not at an ancestor directory.
+    at_target: bool,
+    /// Filesystem type is `fuse` or `fuse.<subtype>`.
+    is_fuse: bool,
+}
+
+/// Result of [`lookup_mountinfo_path`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountinfoLookup {
+    Found(MountinfoMount),
+    /// No visible mount covers the path. This happens in a plain `chroot` into a directory that is
+    /// not a mountpoint: `show_mountinfo` skips the mount that holds the `chroot` root.
+    NotCovered,
+    /// Malformed rows, duplicate mount IDs, ambiguous sibling mounts, or a relative path.
+    Invalid,
+}
+
+/// Resolves the topmost visible mount at canonical `target_path` by walking the `mountinfo` mount
+/// tree. The walk mirrors Linux VFS lookup: it follows mounts stacked on the current mount's root
+/// (`follow_mount`) before it descends to the shallowest child mount on the path.
+///
+/// The walk only goes from a mount to its children, starting at a mount whose parent is itself or
+/// not visible. A row whose parent chain never reaches such a root (a parent cycle, which the
+/// kernel never prints) is therefore never visited and cannot change the result.
+#[cfg(any(target_os = "linux", test))]
+fn lookup_mountinfo_path(content: &[u8], target_path: &[u8]) -> MountinfoLookup {
     if !target_path.starts_with(b"/") {
-        return None;
+        return MountinfoLookup::Invalid;
     }
-
+    let Some(table) = MountinfoTable::parse(content) else {
+        return MountinfoLookup::Invalid;
+    };
     let target = mangle_mountinfo_path(target_path);
-    let mut entries = Vec::new();
-    let mut mnt_ids = HashSet::new();
 
-    for line in content.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields = line.split(|&b| b == b' ');
-        let mnt_id = std::str::from_utf8(fields.next()?)
-            .ok()?
-            .parse::<u64>()
-            .ok()?;
-        let parent_id = std::str::from_utf8(fields.next()?)
-            .ok()?
-            .parse::<u64>()
-            .ok()?;
-        let dev = std::str::from_utf8(fields.next()?).ok()?;
-        let (major, minor) = dev.split_once(':')?;
-        let dev = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
-        let root = fields.next()?;
-        let mount_point = fields.next()?;
-        if root.is_empty() || mount_point.is_empty() || !mount_point.starts_with(b"/") {
-            return None;
-        }
-        if !mnt_ids.insert(mnt_id) {
-            return None;
-        }
-        entries.push(MountinfoEntry {
-            mnt_id,
-            parent_id,
-            dev,
-            mount_point,
-        });
-    }
-
-    let mut curr = match pick_unique_shortest(entries.iter().filter(|entry| {
-        (entry.parent_id == entry.mnt_id || !mnt_ids.contains(&entry.parent_id))
-            && is_mountinfo_path_prefix(entry.mount_point, &target)
-    })) {
+    let roots = table.entries.iter().filter(|entry| {
+        table.is_root(entry) && is_mountinfo_path_prefix(entry.mount_point, &target)
+    });
+    let mut curr = match pick_unique_shortest(roots) {
         UniquePick::One(root) => root,
-        UniquePick::None | UniquePick::Ambiguous => return None,
+        UniquePick::None => return MountinfoLookup::NotCovered,
+        UniquePick::Ambiguous => return MountinfoLookup::Invalid,
     };
 
-    let mut visited = HashSet::new();
-    visited.insert(curr.mnt_id);
-
+    // Each step moves to a child of `curr`, and mount IDs are unique, so the walk visits each row
+    // at most once. The bound is a backstop only.
+    let mut steps = 0;
     loop {
-        // Climb any mount stacked directly on `curr`'s root before descending to child paths,
-        // matching Linux VFS `follow_mount` (so an overmount on an ancestor hides children below).
-        match pick_unique_shortest(entries.iter().filter(|entry| {
-            entry.parent_id == curr.mnt_id
-                && entry.mnt_id != curr.mnt_id
-                && entry.mount_point == curr.mount_point
-        })) {
+        steps += 1;
+        if steps > table.entries.len() {
+            return MountinfoLookup::Invalid;
+        }
+
+        let children = table.children_of(curr.mnt_id);
+
+        // Climb a mount stacked directly on `curr`'s root before descending, matching Linux VFS
+        // `follow_mount` (so an overmount on an ancestor hides the mounts below it).
+        match pick_unique_shortest(
+            children
+                .clone()
+                .filter(|entry| entry.mount_point == curr.mount_point),
+        ) {
             UniquePick::One(overmount) => {
-                if !visited.insert(overmount.mnt_id) {
-                    return None;
-                }
                 curr = overmount;
                 continue;
             }
-            UniquePick::Ambiguous => return None,
+            UniquePick::Ambiguous => return MountinfoLookup::Invalid,
             UniquePick::None => {}
         }
 
@@ -703,35 +809,109 @@ fn resolve_mountinfo_path(
             break;
         }
 
-        // Among strict descendant mounts along `target`, enter the shallowest mountpoint first,
+        // Among child mounts on the way to `target`, enter the shallowest mountpoint first,
         // matching component-by-component VFS lookup (so an ancestor mount hides deeper siblings).
-        match pick_unique_shortest(entries.iter().filter(|entry| {
-            entry.parent_id == curr.mnt_id
-                && entry.mnt_id != curr.mnt_id
-                && entry.mount_point.len() > curr.mount_point.len()
+        match pick_unique_shortest(children.filter(|entry| {
+            entry.mount_point.len() > curr.mount_point.len()
                 && is_mountinfo_path_prefix(curr.mount_point, entry.mount_point)
                 && is_mountinfo_path_prefix(entry.mount_point, &target)
         })) {
-            UniquePick::One(child) => {
-                if !visited.insert(child.mnt_id) {
-                    return None;
-                }
-                curr = child;
-            }
-            UniquePick::Ambiguous => return None,
+            UniquePick::One(child) => curr = child,
+            UniquePick::Ambiguous => return MountinfoLookup::Invalid,
             UniquePick::None => break,
         }
     }
 
-    if require_exact_mountpoint && curr.mount_point != target.as_slice() {
-        return None;
-    }
-
-    Some(LinuxPathStat {
+    MountinfoLookup::Found(MountinfoMount {
+        mnt_id: curr.mnt_id,
         dev: curr.dev,
-        unique_mount_id: None,
-        legacy_mount_id: Some(curr.mnt_id),
+        parent_id: (!table.is_root(curr)).then_some(curr.parent_id),
+        at_target: curr.mount_point == target.as_slice(),
+        is_fuse: curr.fstype == b"fuse" || curr.fstype.starts_with(b"fuse."),
     })
+}
+
+/// Pre-mount sample of the target directory for [`LinuxStatStrategy::MountinfoPath`].
+///
+/// `legacy_mount_id` is the covering mount, which the new FUSE mount must have as its parent. When
+/// no visible mount covers the directory (a plain `chroot`), `dev` comes from `fstat` and
+/// `legacy_mount_id` is `None`; the new FUSE mount must then have an invisible parent too.
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_pre_mount_stat(
+    lookup: MountinfoLookup,
+    fstat_dev: impl FnOnce() -> io::Result<(u32, u32)>,
+) -> io::Result<LinuxPathStat> {
+    match lookup {
+        MountinfoLookup::Found(mount) => Ok(LinuxPathStat {
+            dev: mount.dev,
+            unique_mount_id: None,
+            legacy_mount_id: Some(mount.mnt_id),
+        }),
+        MountinfoLookup::NotCovered => Ok(LinuxPathStat {
+            dev: fstat_dev()?,
+            unique_mount_id: None,
+            legacy_mount_id: None,
+        }),
+        MountinfoLookup::Invalid => Err(io::Error::other(
+            "cannot resolve the mount path unambiguously in mountinfo",
+        )),
+    }
+}
+
+/// Post-mount sample for [`LinuxStatStrategy::MountinfoPath`].
+///
+/// Accepts only a FUSE mount mounted directly at the path whose parent is the pre-mount covering
+/// mount (`expected_parent`, `None` for an invisible parent). A mount stacked on ours before
+/// capture has our mount as its parent, so capture refuses it instead of adopting it.
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_capture_stat(
+    lookup: MountinfoLookup,
+    expected_parent: Option<u64>,
+) -> io::Result<LinuxPathStat> {
+    let mount = match lookup {
+        MountinfoLookup::Found(mount) => mount,
+        MountinfoLookup::NotCovered | MountinfoLookup::Invalid => {
+            return Err(io::Error::other(
+                "cannot resolve the mount path unambiguously in mountinfo",
+            ));
+        }
+    };
+    if !mount.at_target {
+        return Err(io::Error::other(
+            "topmost mount in mountinfo is not mounted at the mount path",
+        ));
+    }
+    if !mount.is_fuse {
+        return Err(io::Error::other(
+            "topmost mount at the mount path is not a FUSE mount",
+        ));
+    }
+    if mount.parent_id != expected_parent {
+        return Err(io::Error::other(
+            "topmost mount at the mount path is not mounted on the pre-mount directory (possible overmount)",
+        ));
+    }
+    Ok(LinuxPathStat {
+        dev: mount.dev,
+        unique_mount_id: None,
+        legacy_mount_id: Some(mount.mnt_id),
+    })
+}
+
+/// Teardown sample for [`LinuxStatStrategy::MountinfoPath`]: the topmost mount at the path,
+/// compared against the captured identity by [`probe_linux_with`].
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_probe_stat(lookup: MountinfoLookup) -> io::Result<LinuxPathStat> {
+    match lookup {
+        MountinfoLookup::Found(mount) => Ok(LinuxPathStat {
+            dev: mount.dev,
+            unique_mount_id: None,
+            legacy_mount_id: Some(mount.mnt_id),
+        }),
+        MountinfoLookup::NotCovered | MountinfoLookup::Invalid => Err(io::Error::other(
+            "cannot resolve the mount path unambiguously in mountinfo",
+        )),
+    }
 }
 
 /// Classifies a non-zero `fusermount3 -u` exit (run with `LC_ALL=C`).
@@ -1051,8 +1231,8 @@ mod linux {
     use std::ffi::CString;
     #[cfg(feature = "unprivileged")]
     use std::ffi::OsStr;
-    use std::io;
-    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::io::{self, Read};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
@@ -1062,9 +1242,10 @@ mod linux {
     use super::classify_fusermount3_failure;
     use super::{
         LinuxIdentity, LinuxPathStat, LinuxPreMount, LinuxStatStrategy, MountProbe,
-        UnmountConnection, UnmountOutcome, capture_linux_with, parse_fdinfo_fuse_connection,
-        parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with,
-        resolve_mountinfo_path, select_linux_pre_mount_with, stat_linux_capture_with,
+        UnmountConnection, UnmountOutcome, capture_linux_with, lookup_mountinfo_path,
+        mountinfo_capture_stat, mountinfo_pre_mount_stat, mountinfo_probe_stat,
+        parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id,
+        probe_linux_with, select_linux_pre_mount_with, stat_linux_capture_with,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -1150,8 +1331,7 @@ mod linux {
             let identity = match capture_linux_with(
                 pre_mount.dev,
                 || {
-                    let (ps, used) =
-                        stat_mount_path_for_capture(&canonical_path, pre_mount.strategy)?;
+                    let (ps, used) = stat_mount_path_for_capture(&canonical_path, pre_mount)?;
                     strategy = used;
                     Ok(ps)
                 },
@@ -1292,12 +1472,22 @@ mod linux {
         let (ps, strategy) = select_linux_pre_mount_with(
             || stat_opath_via_statx(raw_fd),
             || stat_opath_via_fdinfo_mountinfo(raw_fd),
-            || stat_path_via_mountinfo(canonical_path, false),
+            || {
+                let mountinfo = read_mountinfo()?;
+                mountinfo_pre_mount_stat(
+                    lookup_mountinfo_path(&mountinfo, canonical_path.as_os_str().as_bytes()),
+                    || fstat_dev(opath_fd.as_fd()),
+                )
+            },
         )?;
         drop(opath_fd);
         Ok(LinuxPreMount {
             dev: ps.dev,
             strategy,
+            covering_mnt_id: match strategy {
+                LinuxStatStrategy::MountinfoPath => ps.legacy_mount_id,
+                LinuxStatStrategy::Statx | LinuxStatStrategy::FdinfoMountinfo => None,
+            },
         })
     }
 
@@ -1364,10 +1554,9 @@ mod linux {
         let fdinfo = std::fs::read(&fdinfo_path)?;
         let mnt_id = parse_fdinfo_mnt_id(&fdinfo)
             .ok_or_else(|| io::Error::other(format!("no mnt_id field in {fdinfo_path}")))?;
-        let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-        let dev = parse_mountinfo_dev_for_mnt_id(&mountinfo, mnt_id).ok_or_else(|| {
-            io::Error::other(format!("mnt_id {mnt_id} not found in /proc/self/mountinfo"))
-        })?;
+        let mountinfo = read_mountinfo()?;
+        let dev = parse_mountinfo_dev_for_mnt_id(&mountinfo, mnt_id)
+            .ok_or_else(|| io::Error::other(format!("mnt_id {mnt_id} not found in mountinfo")))?;
         Ok(LinuxPathStat {
             dev,
             unique_mount_id: None,
@@ -1375,45 +1564,103 @@ mod linux {
         })
     }
 
-    /// Resolves `path` in `/proc/self/mountinfo` to `(dev, mnt_id)` without opening the FUSE
-    /// mountpoint or calling `statx`/`FUSE_GETATTR`, for Linux < 3.15 where `/proc/self/fdinfo`
-    /// has no `mnt_id:` field.
-    fn stat_path_via_mountinfo(
-        path: &Path,
-        require_exact_mountpoint: bool,
-    ) -> io::Result<LinuxPathStat> {
-        let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-        resolve_mountinfo_path(
-            &mountinfo,
-            path.as_os_str().as_bytes(),
-            require_exact_mountpoint,
-        )
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "cannot resolve {} unambiguously in /proc/self/mountinfo",
-                path.display()
-            ))
-        })
+    /// Number of attempts to read a `mountinfo` table that did not change during the read.
+    const MOUNTINFO_READ_ATTEMPTS: usize = 8;
+
+    /// Reads the calling thread's `mountinfo` and returns it only if the mount namespace did not
+    /// change while it was read.
+    ///
+    /// The thread's own table (`/proc/self/task/<tid>`, which exists on every kernel, unlike
+    /// `/proc/thread-self` from Linux 3.17) matches the mount namespace and root that path lookup
+    /// in this thread uses. `/proc/self` is the thread-group leader, which can differ.
+    ///
+    /// Before Linux 5.8 (commit `9f6c61f96f`), each `read` resumes the mount list by index, so a
+    /// mount removed between two `read` calls can make the next row be skipped. Linux
+    /// `mounts_poll` reports `POLLERR | POLLPRI` when the namespace event counter changed since
+    /// `open`. A read with no such event saw one consistent list.
+    fn read_mountinfo() -> io::Result<Vec<u8>> {
+        // SAFETY: `SYS_gettid` takes no arguments and cannot fail. It is called through
+        // `syscall` because the glibc `gettid` wrapper needs glibc 2.30.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let path = format!("/proc/self/task/{tid}/mountinfo");
+        for _ in 0..MOUNTINFO_READ_ATTEMPTS {
+            let mut file = std::fs::File::open(&path)?;
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            if !mount_table_changed(file.as_fd())? {
+                return Ok(content);
+            }
+        }
+        Err(io::Error::other(format!(
+            "mount table kept changing while reading {path}"
+        )))
     }
 
-    /// Queries `(dev, mount_id)` using `preferred` (falling back to `FdinfoMountinfo` if `statx`
-    /// hits `EACCES` on a direct mount with explicit owner IDs and `allow_other` disabled).
+    /// Returns whether the mount namespace changed since `mountinfo` was opened.
+    fn mount_table_changed(fd: BorrowedFd<'_>) -> io::Result<bool> {
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLPRI,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` struct; timeout 0 is non-blocking.
+            let res = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if res < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(pfd.revents & (libc::POLLERR | libc::POLLPRI) != 0);
+        }
+    }
+
+    /// `st_dev` of the unmounted target directory through its `O_PATH` descriptor (Linux >= 3.6).
+    fn fstat_dev(fd: BorrowedFd<'_>) -> io::Result<(u32, u32)> {
+        let st = nix::sys::stat::fstat(fd)?;
+        let major = u32::try_from(nix::sys::stat::major(st.st_dev))
+            .map_err(|_| io::Error::other("device major number does not fit in u32"))?;
+        let minor = u32::try_from(nix::sys::stat::minor(st.st_dev))
+            .map_err(|_| io::Error::other("device minor number does not fit in u32"))?;
+        Ok((major, minor))
+    }
+
+    /// Queries `(dev, mount_id)` using the pre-mount strategy. `Statx` and `FdinfoMountinfo` open
+    /// `path` once with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, so the `EACCES` fallback from `statx`
+    /// to fdinfo samples the same mount, and close the descriptor before returning.
+    /// `MountinfoPath` opens nothing.
     fn stat_mount_path_for_capture(
         path: &Path,
-        preferred: LinuxStatStrategy,
+        pre_mount: LinuxPreMount,
     ) -> io::Result<(LinuxPathStat, LinuxStatStrategy)> {
-        stat_linux_capture_with(
-            preferred,
-            || {
-                let opath_fd = open_opath_nofollow(path)?;
-                stat_opath_via_statx(opath_fd.as_raw_fd())
-            },
-            || {
-                let opath_fd = open_opath_nofollow(path)?;
-                stat_opath_via_fdinfo_mountinfo(opath_fd.as_raw_fd())
-            },
-            || stat_path_via_mountinfo(path, true),
-        )
+        let mountinfo_capture = || {
+            let mountinfo = read_mountinfo()?;
+            mountinfo_capture_stat(
+                lookup_mountinfo_path(&mountinfo, path.as_os_str().as_bytes()),
+                pre_mount.covering_mnt_id,
+            )
+        };
+        if pre_mount.strategy == LinuxStatStrategy::MountinfoPath {
+            return stat_linux_capture_with(
+                pre_mount.strategy,
+                || Err(io::Error::other("statx is not used with MountinfoPath")),
+                || Err(io::Error::other("fdinfo is not used with MountinfoPath")),
+                mountinfo_capture,
+            );
+        }
+
+        let opath_fd = open_opath_nofollow(path)?;
+        let raw_fd = opath_fd.as_raw_fd();
+        let res = stat_linux_capture_with(
+            pre_mount.strategy,
+            || stat_opath_via_statx(raw_fd),
+            || stat_opath_via_fdinfo_mountinfo(raw_fd),
+            mountinfo_capture,
+        );
+        drop(opath_fd);
+        res
     }
 
     /// Queries `(dev, mount_id)` using `strategy` (sending no FUSE request on any supported
@@ -1429,7 +1676,13 @@ mod linux {
                 let opath_fd = open_opath_nofollow(path)?;
                 stat_opath_via_fdinfo_mountinfo(opath_fd.as_raw_fd())
             }
-            LinuxStatStrategy::MountinfoPath => stat_path_via_mountinfo(path, false),
+            LinuxStatStrategy::MountinfoPath => {
+                let mountinfo = read_mountinfo()?;
+                mountinfo_probe_stat(lookup_mountinfo_path(
+                    &mountinfo,
+                    path.as_os_str().as_bytes(),
+                ))
+            }
         }
     }
 
@@ -1517,6 +1770,42 @@ mod linux {
     )))]
     fn statmount_exists(_unique_mount_id: u64) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::MountinfoLookup;
+        use super::*;
+
+        /// On the running kernel, the `mountinfo` walk must find the same mount as `statx`
+        /// (Linux >= 5.8) or fdinfo (Linux >= 3.15) for real directories.
+        #[test]
+        fn mountinfo_walk_matches_kernel_mount_id() {
+            let mountinfo = read_mountinfo().expect("read this thread's mountinfo");
+            for dir in [
+                Path::new("/"),
+                &std::env::temp_dir(),
+                &std::env::current_dir().unwrap(),
+            ] {
+                let canonical = std::fs::canonicalize(dir).unwrap();
+                let opath_fd = open_opath_nofollow(&canonical).unwrap();
+                let raw_fd = opath_fd.as_raw_fd();
+                let kernel = match stat_opath_via_statx(raw_fd) {
+                    Ok(ps) if ps.legacy_mount_id.is_some() => ps.legacy_mount_id,
+                    _ => match stat_opath_via_fdinfo_mountinfo(raw_fd) {
+                        Ok(ps) => ps.legacy_mount_id,
+                        // Linux < 3.15: nothing to compare against.
+                        Err(_) => return,
+                    },
+                };
+                let walked =
+                    match lookup_mountinfo_path(&mountinfo, canonical.as_os_str().as_bytes()) {
+                        MountinfoLookup::Found(mount) => Some(mount.mnt_id),
+                        other => panic!("{}: unexpected lookup {other:?}", canonical.display()),
+                    };
+                assert_eq!(walked, kernel, "{}", canonical.display());
+            }
+        }
     }
 }
 
@@ -2369,12 +2658,14 @@ mod tests {
 
     use super::{
         FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, LinuxStatStrategy,
-        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, UnmountOutcome, capture_freebsd_with,
-        capture_linux_with, classify_fusermount3_failure, classify_macos_helper_failure,
-        diff_unique_fsid, is_freebsd_fuse_fstype, mangle_mountinfo_path,
-        parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id,
-        probe_linux_with, probe_macos_with, resolve_mountinfo_path, select_freebsd_fsid,
-        select_linux_pre_mount_with, stat_linux_capture_with, try_unmount_freebsd_with,
+        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, MountinfoLookup, MountinfoMount,
+        UnmountOutcome, capture_freebsd_with, capture_linux_with, classify_fusermount3_failure,
+        classify_macos_helper_failure, diff_unique_fsid, is_freebsd_fuse_fstype,
+        lookup_mountinfo_path, mangle_mountinfo_path, mountinfo_capture_stat,
+        mountinfo_pre_mount_stat, mountinfo_probe_stat, parse_fdinfo_fuse_connection,
+        parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with, probe_macos_with,
+        select_freebsd_fsid, select_linux_pre_mount_with, stat_linux_capture_with,
+        try_unmount_freebsd_with,
     };
 
     #[test]
@@ -2935,190 +3226,341 @@ mod tests {
         assert_eq!(parse_mountinfo_dev_for_mnt_id(mountinfo, 99), None);
     }
 
+    fn mountinfo_found(
+        mnt_id: u64,
+        dev: (u32, u32),
+        parent_id: Option<u64>,
+        at_target: bool,
+        is_fuse: bool,
+    ) -> MountinfoLookup {
+        MountinfoLookup::Found(MountinfoMount {
+            mnt_id,
+            dev,
+            parent_id,
+            at_target,
+            is_fuse,
+        })
+    }
+
+    // Typical host with rootfs (1) overmounted by real root (22), plus escaped/non-UTF-8 paths and
+    // sibling prefix names.
+    const HOST_MOUNTINFO: &[u8] = b"\
+1 1 0:1 / / rw - rootfs rootfs rw\n\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+25 22 8:2 / /mnt rw,relatime shared:2 master:7 - ext4 /dev/sdb1 rw\n\
+26 25 0:42 / /mnt/media rw,nosuid,nodev - fuse.infinidysk infinidysk rw\n\
+27 25 0:43 / /mnt/media2 rw,nosuid,nodev - fuse other rw\n\
+28 22 0:44 / /tmp/my\\040mount\\134dir rw,nosuid - fuse.infinidysk infinidysk rw\n\
+29 25 8:3 / /mnt/non\xffutf8 rw - ext4 /dev/sdc1 rw\n";
+
     #[test]
-    fn mountinfo_path_resolver_handles_trees_overmounts_escaping_and_malformed_input() {
+    fn mountinfo_lookup_walks_trees_overmounts_and_escaped_paths() {
         assert_eq!(
             mangle_mountinfo_path(b"/tmp/a b\tc\nd\\e"),
             b"/tmp/a\\040b\\011c\\012d\\134e"
         );
 
-        // Typical host with rootfs (1) overmounted by real root (22), plus container-style
-        // escaped/non-UTF-8 paths and sibling prefix names.
-        let host_table: &[u8] = b"\
-1 1 0:1 / / rw - rootfs rootfs rw\n\
-22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
-25 22 8:2 / /mnt rw,relatime shared:2 - ext4 /dev/sdb1 rw\n\
-26 25 0:42 / /mnt/media rw,nosuid,nodev - fuse.infinidysk infinidysk rw\n\
-27 25 0:43 / /mnt/media2 rw,nosuid,nodev - fuse.other other rw\n\
-28 22 0:44 / /tmp/my\\040mount\\134dir rw,nosuid - fuse.infinidysk infinidysk rw\n\
-29 25 8:3 / /mnt/non\xffutf8 rw - ext4 /dev/sdc1 rw\n";
-
-        // Pre-mount directory inside `/mnt` resolves to `/mnt` when exact mountpoint is false,
-        // and is rejected when exact mountpoint is required.
+        // An unmounted directory inside `/mnt` resolves to the `/mnt` mount.
         assert_eq!(
-            resolve_mountinfo_path(host_table, b"/mnt/not_mounted_yet", false),
-            Some(LinuxPathStat {
-                dev: (8, 2),
-                unique_mount_id: None,
-                legacy_mount_id: Some(25),
-            })
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/not_mounted_yet"),
+            mountinfo_found(25, (8, 2), Some(22), false, false)
+        );
+        // Exact mountpoints, with `/mnt/media` and `/mnt/media2` kept apart.
+        assert_eq!(
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media"),
+            mountinfo_found(26, (0, 42), Some(25), true, true)
         );
         assert_eq!(
-            resolve_mountinfo_path(host_table, b"/mnt/not_mounted_yet", true),
-            None
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media2"),
+            mountinfo_found(27, (0, 43), Some(25), true, true)
         );
-
-        // Exact mountpoint and sibling-prefix isolation (`/mnt/media` vs `/mnt/media2`).
-        assert_eq!(
-            resolve_mountinfo_path(host_table, b"/mnt/media", true),
-            Some(LinuxPathStat {
-                dev: (0, 42),
-                unique_mount_id: None,
-                legacy_mount_id: Some(26),
-            })
-        );
-        assert_eq!(
-            resolve_mountinfo_path(host_table, b"/mnt/media2", true),
-            Some(LinuxPathStat {
-                dev: (0, 43),
-                unique_mount_id: None,
-                legacy_mount_id: Some(27),
-            })
-        );
-
         // Escaped space/backslash and non-UTF-8 mountpoints.
         assert_eq!(
-            resolve_mountinfo_path(host_table, b"/tmp/my mount\\dir", true),
-            Some(LinuxPathStat {
-                dev: (0, 44),
-                unique_mount_id: None,
-                legacy_mount_id: Some(28),
-            })
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/tmp/my mount\\dir"),
+            mountinfo_found(28, (0, 44), Some(22), true, true)
         );
         assert_eq!(
-            resolve_mountinfo_path(host_table, b"/mnt/non\xffutf8", true),
-            Some(LinuxPathStat {
-                dev: (8, 3),
-                unique_mount_id: None,
-                legacy_mount_id: Some(29),
-            })
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/non\xffutf8"),
+            mountinfo_found(29, (8, 3), Some(25), true, false)
         );
 
-        // Stacked bind mount of the same FUSE superblock on top of `/mnt/media`: returns the
-        // topmost bind mount's ID (30), so ownership probe rejects it.
+        // A bind mount of the same FUSE superblock stacked on `/mnt/media` is the topmost mount.
         let stacked_bind: &[u8] = b"\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 26 22 0:42 / /mnt/media rw - fuse.infinidysk infinidysk rw\n\
 30 26 0:42 / /mnt/media rw - fuse.infinidysk infinidysk rw\n";
         assert_eq!(
-            resolve_mountinfo_path(stacked_bind, b"/mnt/media", false),
-            Some(LinuxPathStat {
-                dev: (0, 42),
-                unique_mount_id: None,
-                legacy_mount_id: Some(30),
-            })
+            lookup_mountinfo_path(stacked_bind, b"/mnt/media"),
+            mountinfo_found(30, (0, 42), Some(26), true, true)
         );
 
-        // Ancestor overmount directly on `/mnt` hides `/mnt/media` beneath it.
+        // An overmount directly on `/mnt` hides `/mnt/media` below it.
         let ancestor_overmount: &[u8] = b"\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 25 22 8:2 / /mnt rw - ext4 /dev/sdb1 rw\n\
 26 25 0:42 / /mnt/media rw - fuse.infinidysk infinidysk rw\n\
 40 25 0:99 / /mnt rw - tmpfs tmpfs rw\n";
         assert_eq!(
-            resolve_mountinfo_path(ancestor_overmount, b"/mnt/media", false),
-            Some(LinuxPathStat {
-                dev: (0, 99),
-                unique_mount_id: None,
-                legacy_mount_id: Some(40),
-            })
-        );
-        assert_eq!(
-            resolve_mountinfo_path(ancestor_overmount, b"/mnt/media", true),
-            None
+            lookup_mountinfo_path(ancestor_overmount, b"/mnt/media"),
+            mountinfo_found(40, (0, 99), Some(25), false, false)
         );
 
-        // Ancestor mounted at `/mnt` on parent `/` AFTER `/mnt/media` was mounted on `/`:
-        // component-by-component lookup enters `/mnt` first, hiding `/mnt/media`.
+        // `/mnt` mounted on `/` after `/mnt/media` was mounted on `/`: component-by-component
+        // lookup enters `/mnt` first, which hides `/mnt/media`.
         let ancestor_sibling_hides_deeper: &[u8] = b"\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 26 22 0:42 / /mnt/media rw - fuse.infinidysk infinidysk rw\n\
 40 22 0:99 / /mnt rw - tmpfs tmpfs rw\n";
         assert_eq!(
-            resolve_mountinfo_path(ancestor_sibling_hides_deeper, b"/mnt/media", false),
-            Some(LinuxPathStat {
-                dev: (0, 99),
-                unique_mount_id: None,
-                legacy_mount_id: Some(40),
-            })
+            lookup_mountinfo_path(ancestor_sibling_hides_deeper, b"/mnt/media"),
+            mountinfo_found(40, (0, 99), Some(22), false, false)
         );
 
-        // Docker container (`pivot_root`): container root's parent_id (522) is outside the table.
+        // Docker (`pivot_root`): the container root's parent (522) is not in the table.
         let docker_table: &[u8] = b"\
 523 522 0:30 / / rw - overlay overlay rw\n\
 550 523 8:1 /volume1/mnt /mnt rw shared:10 - ext4 /dev/md0 rw\n\
 600 550 0:42 / /mnt/infinidysk rw,nosuid,nodev shared:11 - fuse.infinidysk infinidysk rw\n";
         assert_eq!(
-            resolve_mountinfo_path(docker_table, b"/mnt/infinidysk", true),
-            Some(LinuxPathStat {
-                dev: (0, 42),
-                unique_mount_id: None,
-                legacy_mount_id: Some(600),
-            })
+            lookup_mountinfo_path(docker_table, b"/mnt/infinidysk"),
+            mountinfo_found(600, (0, 42), Some(550), true, true)
+        );
+        assert_eq!(
+            lookup_mountinfo_path(docker_table, b"/work"),
+            mountinfo_found(523, (0, 30), None, false, false)
         );
 
-        // Plain chroot where the mount holding the chroot root is skipped by `seq_path_root`.
+        // Plain `chroot`: `show_mountinfo` skips the mount that holds the `chroot` root.
         let chroot_table: &[u8] = b"\
 50 20 8:2 / /mnt rw - ext4 /dev/sdb1 rw\n\
 100 50 0:42 / /mnt/media rw - fuse.infinidysk infinidysk rw\n";
         assert_eq!(
-            resolve_mountinfo_path(chroot_table, b"/mnt/media", true),
-            Some(LinuxPathStat {
-                dev: (0, 42),
-                unique_mount_id: None,
-                legacy_mount_id: Some(100),
-            })
+            lookup_mountinfo_path(chroot_table, b"/mnt/media"),
+            mountinfo_found(100, (0, 42), Some(50), true, true)
         );
         assert_eq!(
-            resolve_mountinfo_path(chroot_table, b"/local/dir", false),
-            None
+            lookup_mountinfo_path(chroot_table, b"/local/dir"),
+            MountinfoLookup::NotCovered
         );
 
-        // Unlinked/deleted mountpoint (` (deleted)`) does not match the live path.
+        // A deleted mountpoint (` (deleted)`) does not match the live path.
         let deleted_table: &[u8] = b"\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 26 22 0:42 / /mnt/media\\040(deleted) rw - fuse.infinidysk infinidysk rw\n";
         assert_eq!(
-            resolve_mountinfo_path(deleted_table, b"/mnt/media", true),
-            None
+            lookup_mountinfo_path(deleted_table, b"/mnt/media"),
+            mountinfo_found(22, (8, 1), None, false, false)
         );
 
-        // Fail closed on malformed lines, duplicate mount IDs, ambiguous siblings, cycles, or
-        // relative paths.
-        let malformed = b"22 1 8:1 / / rw\nbad line\n";
-        assert_eq!(resolve_mountinfo_path(malformed, b"/", false), None);
-
-        let dup_id = b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
-        assert_eq!(resolve_mountinfo_path(dup_id, b"/", false), None);
-
-        let ambiguous = b"\
+        // A row with an empty source still has all fields.
+        let empty_source: &[u8] = b"\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+26 22 0:42 / /mnt/media rw - fuse  rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(empty_source, b"/mnt/media"),
+            mountinfo_found(26, (0, 42), Some(22), true, true)
+        );
+
+        // Rows whose parents form a cycle are never reachable from a root, so they cannot hide
+        // or replace the mount the walk finds (the kernel never prints such rows).
+        let detached_cycle: &[u8] = b"\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+30 31 0:42 / /mnt rw - fuse a rw\n\
+31 30 0:43 / /mnt rw - fuse b rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(detached_cycle, b"/mnt/media"),
+            mountinfo_found(22, (8, 1), None, false, false)
+        );
+    }
+
+    #[test]
+    fn mountinfo_lookup_fails_closed_on_malformed_or_ambiguous_tables() {
+        for (name, table) in [
+            ("ends after the mountpoint", &b"22 1 8:1 / /\n"[..]),
+            ("ends after the options", b"22 1 8:1 / / rw\n"),
+            (
+                "no separator",
+                b"22 1 8:1 / / rw shared:1 ext4 /dev/sda1 rw\n",
+            ),
+            ("no source", b"22 1 8:1 / / rw - ext4\n"),
+            ("no super options", b"22 1 8:1 / / rw - ext4 /dev/sda1\n"),
+            (
+                "relative mountpoint",
+                b"22 1 8:1 / mnt rw - ext4 /dev/sda1 rw\n",
+            ),
+            ("bad device", b"22 1 8-1 / / rw - ext4 /dev/sda1 rw\n"),
+            (
+                "valid row then bad row",
+                b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\nbad line\n",
+            ),
+            (
+                "duplicate mount ID",
+                b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n22 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            ),
+            (
+                "ambiguous children",
+                b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
 26 22 0:42 / /mnt/media rw - fuse a rw\n\
-27 22 0:43 / /mnt/media rw - fuse b rw\n";
+27 22 0:43 / /mnt/media rw - fuse b rw\n",
+            ),
+            (
+                "ambiguous overmounts",
+                b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+26 22 0:42 / /mnt/media rw - fuse a rw\n\
+27 26 0:43 / /mnt/media rw - fuse b rw\n\
+28 26 0:44 / /mnt/media rw - fuse c rw\n",
+            ),
+            (
+                "ambiguous roots",
+                b"22 20 8:1 / / rw - ext4 /dev/sda1 rw\n23 21 8:2 / / rw - ext4 /dev/sdb1 rw\n",
+            ),
+        ] {
+            assert_eq!(
+                lookup_mountinfo_path(table, b"/mnt/media"),
+                MountinfoLookup::Invalid,
+                "{name}"
+            );
+        }
+
         assert_eq!(
-            resolve_mountinfo_path(ambiguous, b"/mnt/media", false),
-            None
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"relative/path"),
+            MountinfoLookup::Invalid
+        );
+    }
+
+    #[test]
+    fn mountinfo_pre_mount_uses_covering_mount_or_fstat_in_a_chroot() {
+        let ps = mountinfo_pre_mount_stat(
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/not_mounted_yet"),
+            || unreachable!("fstat is not needed when a mount covers the directory"),
+        )
+        .unwrap();
+        assert_eq!(
+            ps,
+            LinuxPathStat {
+                dev: (8, 2),
+                unique_mount_id: None,
+                legacy_mount_id: Some(25),
+            }
         );
 
-        let cycle = b"\
-22 23 8:1 / / rw - ext4 /dev/sda1 rw\n\
-23 22 8:1 / / rw - ext4 /dev/sda1 rw\n";
-        assert_eq!(resolve_mountinfo_path(cycle, b"/", false), None);
-
+        // Plain `chroot` into a directory that is not a mountpoint.
+        let ps = mountinfo_pre_mount_stat(MountinfoLookup::NotCovered, || Ok((8, 5))).unwrap();
         assert_eq!(
-            resolve_mountinfo_path(host_table, b"relative/path", false),
-            None
+            ps,
+            LinuxPathStat {
+                dev: (8, 5),
+                unique_mount_id: None,
+                legacy_mount_id: None,
+            }
         );
+
+        let err = mountinfo_pre_mount_stat(MountinfoLookup::NotCovered, || {
+            Err(io::Error::from_raw_os_error(libc::EBADF))
+        })
+        .expect_err("fstat failure must refuse setup");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+
+        mountinfo_pre_mount_stat(MountinfoLookup::Invalid, || {
+            unreachable!("an invalid table must not fall back to fstat")
+        })
+        .expect_err("an invalid table must refuse setup");
+
+        // A chroot pre-mount sample selects MountinfoPath without a covering mount ID.
+        let (ps, strategy) = select_linux_pre_mount_with(
+            || Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+            || Err(io::Error::other("no mnt_id field in /proc/self/fdinfo/3")),
+            || mountinfo_pre_mount_stat(MountinfoLookup::NotCovered, || Ok((8, 5))),
+        )
+        .unwrap();
+        assert_eq!(strategy, LinuxStatStrategy::MountinfoPath);
+        assert_eq!(ps.legacy_mount_id, None);
+    }
+
+    #[test]
+    fn mountinfo_capture_accepts_only_our_fuse_mount_on_the_pre_mount_directory() {
+        let ours = LinuxPathStat {
+            dev: (0, 42),
+            unique_mount_id: None,
+            legacy_mount_id: Some(26),
+        };
+        assert_eq!(
+            mountinfo_capture_stat(
+                lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media"),
+                Some(25)
+            )
+            .unwrap(),
+            ours
+        );
+
+        // The parent must be the mount that covered the directory before mounting.
+        mountinfo_capture_stat(
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media"),
+            Some(22),
+        )
+        .expect_err("a different parent must refuse capture");
+
+        // The mount did not appear at the path.
+        mountinfo_capture_stat(
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/not_mounted_yet"),
+            Some(25),
+        )
+        .expect_err("an ancestor mount must refuse capture");
+
+        // A non-FUSE mount at the path.
+        mountinfo_capture_stat(
+            lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/non\xffutf8"),
+            Some(25),
+        )
+        .expect_err("a non-FUSE mount must refuse capture");
+
+        // Something was mounted over our new mount before capture: an anonymous-device tmpfs, or
+        // another FUSE mount. Either has our mount as its parent, so capture refuses it.
+        for overmount in [
+            &b"42 26 0:99 / /mnt/media rw - tmpfs tmpfs rw\n"[..],
+            b"42 26 0:99 / /mnt/media rw - fuse.other other rw\n",
+        ] {
+            let table = [HOST_MOUNTINFO, overmount].concat();
+            mountinfo_capture_stat(lookup_mountinfo_path(&table, b"/mnt/media"), Some(25))
+                .expect_err("an overmount must refuse capture");
+        }
+
+        // Plain `chroot`: the pre-mount directory had no visible mount, so our mount's parent
+        // must be invisible too.
+        let chroot_table: &[u8] = b"\
+50 20 8:2 / /mnt rw - ext4 /dev/sdb1 rw\n\
+100 20 0:42 / /work rw - fuse.infinidysk infinidysk rw\n";
+        assert_eq!(
+            mountinfo_capture_stat(lookup_mountinfo_path(chroot_table, b"/work"), None).unwrap(),
+            LinuxPathStat {
+                dev: (0, 42),
+                unique_mount_id: None,
+                legacy_mount_id: Some(100),
+            }
+        );
+        let chroot_overmount = [
+            chroot_table,
+            b"101 100 0:42 / /work rw - fuse.infinidysk infinidysk rw\n",
+        ]
+        .concat();
+        mountinfo_capture_stat(lookup_mountinfo_path(&chroot_overmount, b"/work"), None)
+            .expect_err("an overmount in a chroot must refuse capture");
+    }
+
+    #[test]
+    fn mountinfo_probe_reports_the_topmost_mount_or_an_error() {
+        assert_eq!(
+            mountinfo_probe_stat(lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media")).unwrap(),
+            LinuxPathStat {
+                dev: (0, 42),
+                unique_mount_id: None,
+                legacy_mount_id: Some(26),
+            }
+        );
+        mountinfo_probe_stat(MountinfoLookup::NotCovered)
+            .expect_err("an uncovered path cannot verify ownership");
+        mountinfo_probe_stat(MountinfoLookup::Invalid)
+            .expect_err("an invalid table cannot verify ownership");
     }
 
     #[test]
