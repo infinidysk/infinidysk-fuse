@@ -3162,10 +3162,17 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             unused: [0; 8],
         };
 
-        debug!("fuse init out {:?}", init_out);
+        let init_out_size = init_out_size(init_in.major, init_in.minor);
+        debug!(
+            kernel_major = init_in.major,
+            kernel_minor = init_in.minor,
+            init_out_size,
+            ?init_out,
+            "fuse init out"
+        );
 
         let out_header = fuse_out_header {
-            len: (FUSE_OUT_HEADER_SIZE + FUSE_INIT_OUT_SIZE) as u32,
+            len: (FUSE_OUT_HEADER_SIZE + init_out_size) as u32,
             error: 0,
             unique: request.unique,
         };
@@ -3173,7 +3180,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         if let Err(err) = fuse_connection
             .write_vectored(&[
                 IoSlice::new(out_header.as_bytes()),
-                IoSlice::new(init_out.as_bytes()),
+                IoSlice::new(&init_out.as_bytes()[..init_out_size]),
             ])
             .await
         {
@@ -6141,6 +6148,21 @@ fn parse_batch_forget_entries(count: u32, data: &[u8]) -> Option<Vec<(Inode, u64
     }
 
     Some(inodes)
+}
+
+/// Bytes of `fuse_init_out` to send to a kernel speaking ABI `kernel_major`.`kernel_minor`.
+///
+/// Kernels speaking ABI 7.5–7.22 (Linux < 3.15, macFUSE 7.19) know only the 24-byte
+/// `FUSE_COMPAT_22_INIT_OUT_SIZE` layout; Linux < 3.15 rejects longer INIT replies with `EINVAL`.
+/// Kernels before ABI 7.6 sent an 8-byte `fuse_init_in` that `handle_init` cannot parse, and the
+/// rest of the crate assumes ABI >= 7.12 layouts, so `FUSE_COMPAT_INIT_OUT_SIZE` (ABI < 7.5) is
+/// intentionally omitted.
+fn init_out_size(kernel_major: u32, kernel_minor: u32) -> usize {
+    if kernel_major == FUSE_KERNEL_VERSION && kernel_minor < 23 {
+        FUSE_COMPAT_22_INIT_OUT_SIZE
+    } else {
+        FUSE_INIT_OUT_SIZE
+    }
 }
 
 /// Resolve `(max_background, congestion_threshold)` for `fuse_init_out`.

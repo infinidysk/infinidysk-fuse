@@ -371,11 +371,26 @@ impl Harness {
     }
 
     async fn init(&mut self, offered_flags: u32) -> Vec<u8> {
+        self.init_from_kernel_version(
+            FUSE_KERNEL_VERSION,
+            FUSE_KERNEL_MINOR_VERSION,
+            offered_flags,
+        )
+        .await
+    }
+
+    /// INIT from a kernel that speaks ABI `kernel_major`.`kernel_minor`.
+    async fn init_from_kernel_version(
+        &mut self,
+        kernel_major: u32,
+        kernel_minor: u32,
+        offered_flags: u32,
+    ) -> Vec<u8> {
         self.send(
             fuse_opcode::FUSE_INIT as u32,
             1,
             0,
-            &init_body(offered_flags),
+            &init_body_for_kernel_version(kernel_major, kernel_minor, offered_flags),
         );
         self.reply().await
     }
@@ -475,6 +490,78 @@ async fn init_replies_with_negotiated_parameters() {
 
     let fs = harness.finish().await;
     assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn init_reply_fits_older_kernels() {
+    let cases = [
+        ("ABI 7.19, macFUSE", 7, 19, FUSE_COMPAT_22_INIT_OUT_SIZE),
+        ("ABI 7.22, Linux 3.10", 7, 22, FUSE_COMPAT_22_INIT_OUT_SIZE),
+        ("ABI 7.23, Linux 3.15", 7, 23, FUSE_INIT_OUT_SIZE),
+        (
+            "current ABI",
+            FUSE_KERNEL_VERSION,
+            FUSE_KERNEL_MINOR_VERSION,
+            FUSE_INIT_OUT_SIZE,
+        ),
+        ("future major 8.0", 8, 0, FUSE_INIT_OUT_SIZE),
+    ];
+
+    for (name, kernel_major, kernel_minor, expected_size) in cases {
+        let mut harness = Harness::start();
+        let reply = harness
+            .init_from_kernel_version(kernel_major, kernel_minor, FUSE_ASYNC_READ)
+            .await;
+        harness.finish().await;
+
+        assert_eq!(
+            reply.len(),
+            FUSE_OUT_HEADER_SIZE + expected_size,
+            "{name}: reply size"
+        );
+        assert_eq!(out_header(&reply), (reply.len(), 0, 1), "{name}: header");
+
+        let init_out = &reply[FUSE_OUT_HEADER_SIZE..];
+        assert_eq!(u32_at(init_out, 0), FUSE_KERNEL_VERSION, "{name}: major");
+        assert_eq!(
+            u32_at(init_out, 4),
+            FUSE_KERNEL_MINOR_VERSION,
+            "{name}: minor"
+        );
+        assert_eq!(u32_at(init_out, 8), MAX_READAHEAD, "{name}: max_readahead");
+        assert_eq!(u32_at(init_out, 12), FUSE_ASYNC_READ, "{name}: flags");
+        assert_eq!(
+            u16_at(init_out, 16),
+            DEFAULT_MAX_BACKGROUND,
+            "{name}: max_background"
+        );
+        assert_eq!(u16_at(init_out, 18), 9, "{name}: congestion_threshold");
+        assert_eq!(u32_at(init_out, 20), MAX_WRITE, "{name}: max_write");
+        if expected_size == FUSE_INIT_OUT_SIZE {
+            assert_eq!(u32_at(init_out, 24), DEFAULT_TIME_GRAN, "{name}: time_gran");
+        }
+    }
+}
+
+#[tokio::test]
+async fn short_pre_7_6_init_request_replies_einval() {
+    let mut harness = Harness::start();
+    // Pre-7.6 kernels sent an 8-byte `fuse_init_in_out` containing only `(major, minor)`.
+    let mut short_body = Vec::with_capacity(8);
+    short_body.extend_from_slice(&FUSE_KERNEL_VERSION.to_ne_bytes());
+    short_body.extend_from_slice(&4u32.to_ne_bytes());
+
+    harness.send(fuse_opcode::FUSE_INIT as u32, 1, 0, &short_body);
+    let reply = harness.reply().await;
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EINVAL, 1));
+
+    let err = timeout(WAIT, harness.session)
+        .await
+        .expect("session ends within the timeout")
+        .expect("session task does not panic")
+        .expect_err("short INIT body must fail the session");
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    assert!(!harness.fs.destroyed.load(Ordering::SeqCst));
 }
 
 async fn negotiated_background_limits(
@@ -757,13 +844,20 @@ async fn invalid_xattr_reply_is_eio() {
 }
 
 fn init_body(offered_flags: u32) -> Vec<u8> {
-    let mut body = Vec::new();
-    for field in [
+    init_body_for_kernel_version(
         FUSE_KERNEL_VERSION,
         FUSE_KERNEL_MINOR_VERSION,
-        MAX_READAHEAD,
         offered_flags,
-    ] {
+    )
+}
+
+fn init_body_for_kernel_version(
+    kernel_major: u32,
+    kernel_minor: u32,
+    offered_flags: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    for field in [kernel_major, kernel_minor, MAX_READAHEAD, offered_flags] {
         body.extend_from_slice(&field.to_ne_bytes());
     }
     body
