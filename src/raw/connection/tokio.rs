@@ -17,7 +17,10 @@ use std::ops::DerefMut;
 ))]
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, BorrowedFd};
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd",
+))]
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(target_os = "freebsd")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -32,7 +35,10 @@ use std::sync::Arc;
 use async_notify::Notify;
 use futures_util::lock::Mutex;
 use futures_util::{FutureExt, select};
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd",
+))]
 use nix::fcntl::{FcntlArg, OFlag};
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
@@ -66,7 +72,8 @@ use tokio::process::Command;
 use tokio::task;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
+    target_os = "macos",
+    target_os = "freebsd",
 ))]
 use tracing::debug;
 #[cfg(any(
@@ -80,7 +87,10 @@ use tracing::warn;
     target_os = "macos"
 ))]
 use super::handoff;
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd",
+))]
 use super::rescue::DriverRescue;
 use super::{BlockingReads, CompleteIoResult};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -107,11 +117,12 @@ impl FuseConnection {
     pub fn new(unmount_notify: Arc<Notify>) -> io::Result<Self> {
         #[cfg(target_os = "freebsd")]
         {
-            let connection = NonBlockFuseConnection::new()?;
+            let reads = Arc::default();
+            let connection = NonBlockFuseConnection::new(&reads)?;
 
             Ok(Self {
                 unmount_notify,
-                reads: Arc::default(),
+                reads,
                 mode: ConnectionMode::NonBlock(connection),
             })
         }
@@ -453,19 +464,28 @@ impl BlockFuseConnection {
     }
 }
 
-/// Shared ownership of the Linux `/dev/fuse` descriptor between `AsyncFd` and `DriverRescue`.
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+/// Shared ownership of the `/dev/fuse` descriptor between `AsyncFd` and `DriverRescue`.
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd",
+))]
 #[derive(Debug)]
 struct SharedFd(Arc<OwnedFd>);
 
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd",
+))]
 impl AsRawFd for SharedFd {
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd",
+))]
 impl AsFd for SharedFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
@@ -478,11 +498,9 @@ impl AsFd for SharedFd {
 ))]
 #[derive(Debug)]
 struct NonBlockFuseConnection {
-    #[cfg(target_os = "freebsd")]
-    fd: AsyncFd<OwnedFd>,
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    // Declared before `rescue` so `AsyncFd` deregisters before `DriverRescue::drop` joins
+    // `fuse-rescue` and closes the last reference to `/dev/fuse`.
     fd: AsyncFd<SharedFd>,
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     rescue: DriverRescue,
     read: Mutex<()>,
     #[cfg(target_os = "freebsd")]
@@ -495,8 +513,7 @@ struct NonBlockFuseConnection {
 ))]
 impl NonBlockFuseConnection {
     #[cfg(target_os = "freebsd")]
-    fn new() -> io::Result<Self> {
-        #[cfg(target_os = "freebsd")]
+    fn new(reads: &Arc<BlockingReads>) -> io::Result<Self> {
         const DEV_FUSE: &str = "/dev/fuse";
 
         match OpenOptions::new()
@@ -512,11 +529,7 @@ impl NonBlockFuseConnection {
                 warn!("Cannot open {}.  err: {:?}", DEV_FUSE, e);
                 Err(e)
             }
-            Ok(file) => Ok(Self {
-                fd: Self::register(file.into())?,
-                read: Mutex::new(()),
-                write: Mutex::new(()),
-            }),
+            Ok(file) => Self::from_fd(file.into(), reads),
         }
     }
 
@@ -585,7 +598,6 @@ impl NonBlockFuseConnection {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     fn from_fd(fd: OwnedFd, reads: &Arc<BlockingReads>) -> io::Result<Self> {
         Self::set_fd_non_blocking(fd.as_fd())?;
         let shared = Arc::new(fd);
@@ -596,18 +608,11 @@ impl NonBlockFuseConnection {
             fd: async_fd,
             rescue,
             read: Mutex::new(()),
+            #[cfg(target_os = "freebsd")]
+            write: Mutex::new(()),
         })
     }
 
-    #[cfg(target_os = "freebsd")]
-    fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
-        // SAFETY: `AsyncFd` takes ownership of `fd`, so the descriptor stays open and refers to
-        // the same file description until the `AsyncFd` drops it. `OwnedFd::as_raw_fd` always
-        // returns that same descriptor.
-        Ok(unsafe { AsyncFd::register(fd) }?)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     fn register(fd: SharedFd) -> io::Result<AsyncFd<SharedFd>> {
         // SAFETY: `AsyncFd` owns a `SharedFd` holding an `Arc<OwnedFd>`, so the descriptor stays
         // open and refers to the same file description until the `AsyncFd` drops it.
@@ -615,14 +620,17 @@ impl NonBlockFuseConnection {
         Ok(unsafe { AsyncFd::register(fd) }?)
     }
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     fn set_fd_non_blocking(fd: BorrowedFd) -> io::Result<()> {
         let flags = nix::fcntl::fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
-        debug!(
-            "set fd {:?} to non-blocking",
-            OFlag::from_bits_truncate(flags)
-        );
-        let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+        let current = OFlag::from_bits_truncate(flags);
+        if current.contains(OFlag::O_NONBLOCK) {
+            // Skip F_SETFL when O_NONBLOCK is already set: on FreeBSD kernels before 3c152a3de42a,
+            // F_SETFL unconditionally invokes FIONBIO/FIOASYNC, which `/dev/fuse` (no `d_ioctl`)
+            // rejects with ENODEV.
+            return Ok(());
+        }
+        debug!("set fd {:?} to non-blocking", current);
+        let flags = current | OFlag::O_NONBLOCK;
 
         debug!("set fd {:?} to non-blocking", flags);
         nix::fcntl::fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(io::Error::from)?;
@@ -653,7 +661,6 @@ impl NonBlockFuseConnection {
                 )
                 .map_err(io::Error::from)
             }) {
-                #[cfg(all(target_os = "linux", feature = "unprivileged"))]
                 self.rescue.mark_progress();
                 return ((header_buf, data_buf), result);
             } else {
@@ -802,65 +809,95 @@ mod tests {
             assert!(within(LIMIT, reads.exited()).await.is_some());
         });
     }
+}
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    #[test]
-    fn nonblock_read_progresses_when_driver_holder_blocks() {
-        use std::future::Future;
-        use std::os::fd::OwnedFd;
-        use std::sync::Mutex as StdMutex;
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", feature = "unprivileged"),
+        target_os = "freebsd"
+    )
+))]
+mod nonblock_tests {
+    use std::future::Future;
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::pin::pin;
+    use std::sync::{Arc, Mutex as StdMutex, mpsc};
+    use std::time::{Duration, Instant};
 
-        use super::NonBlockFuseConnection;
+    use super::NonBlockFuseConnection;
+    use crate::raw::connection::BlockingReads;
+    use crate::raw::connection::test_util::{pair, within};
 
-        #[derive(Default)]
-        struct ParkState {
-            parked: usize,
-            armed: bool,
-            saw_all_parked: bool,
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while !cond() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[derive(Default)]
+    struct ParkState {
+        parked: usize,
+        armed: bool,
+        saw_all_parked: bool,
+    }
+
+    #[derive(Default)]
+    struct ParkTracker {
+        state: StdMutex<ParkState>,
+    }
+
+    impl ParkTracker {
+        fn arm(&self) {
+            let mut state = self.state.lock().expect("park lock");
+            state.armed = true;
+            state.saw_all_parked = state.parked == 2;
         }
 
-        #[derive(Default)]
-        struct ParkTracker {
-            state: StdMutex<ParkState>,
-        }
-
-        impl ParkTracker {
-            fn arm(&self) {
-                let mut state = self.state.lock().expect("park lock");
-                state.armed = true;
-                state.saw_all_parked = state.parked == 2;
-            }
-
-            fn on_park(&self) {
-                let mut state = self.state.lock().expect("park lock");
-                state.parked += 1;
-                if state.armed && state.parked == 2 {
-                    state.saw_all_parked = true;
-                }
-            }
-
-            fn on_unpark(&self) {
-                let mut state = self.state.lock().expect("park lock");
-                state.parked -= 1;
-            }
-
-            fn snapshot(&self) -> (usize, bool) {
-                let state = self.state.lock().expect("park lock");
-                (state.parked, state.saw_all_parked)
+        fn on_park(&self) {
+            let mut state = self.state.lock().expect("park lock");
+            state.parked += 1;
+            if state.armed && state.parked == 2 {
+                state.saw_all_parked = true;
             }
         }
 
-        let tracker = Arc::new(ParkTracker::default());
+        fn on_unpark(&self) {
+            let mut state = self.state.lock().expect("park lock");
+            state.parked -= 1;
+        }
+
+        fn snapshot(&self) -> (usize, bool) {
+            let state = self.state.lock().expect("park lock");
+            (state.parked, state.saw_all_parked)
+        }
+    }
+
+    fn tracked_runtime(tracker: &Arc<ParkTracker>) -> tokio::runtime::Runtime {
         let park_tracker = tracker.clone();
         let unpark_tracker = tracker.clone();
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .on_thread_park(move || park_tracker.on_park())
             .on_thread_unpark(move || unpark_tracker.on_unpark())
             .build()
-            .expect("build runtime");
+            .expect("build runtime")
+    }
+
+    #[test]
+    fn nonblock_read_progresses_when_driver_holder_blocks() {
+        let tracker = Arc::new(ParkTracker::default());
+        let runtime = tracked_runtime(&tracker);
 
         let (ours, mut peer) = pair();
         let reads = Arc::new(BlockingReads::default());
@@ -938,13 +975,8 @@ mod tests {
         });
     }
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     #[test]
     fn nonblock_rescue_exits_on_reads_close_while_connection_is_held() {
-        use std::os::fd::OwnedFd;
-
-        use super::NonBlockFuseConnection;
-
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -966,14 +998,149 @@ mod tests {
         });
     }
 
+    #[test]
+    fn nonblock_rescue_rearms_after_active_streaming_and_rescues_second_stall() {
+        let tracker = Arc::new(ParkTracker::default());
+        let runtime = tracked_runtime(&tracker);
+
+        let (ours, mut peer) = pair();
+        let reads = Arc::new(BlockingReads::default());
+        let connection = Arc::new({
+            let _guard = runtime.enter();
+            NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register socket")
+        });
+
+        // Hold `fuse-rescue` after it samples baseline progress so the first read deterministically
+        // completes before the watcher samples progress again.
+        connection.rescue.set_hold_after_wake(true);
+        peer.write_all(b"first").expect("write first request");
+        assert!(
+            wait_until(LIMIT, || connection.rescue.wakes() >= 1),
+            "fuse-rescue must wake and sample baseline progress before the first read"
+        );
+        let first_bytes = runtime
+            .block_on(async {
+                let (_, res) = within(LIMIT, connection.read_vectored(vec![0; 16], vec![0; 16]))
+                    .await
+                    .expect("first read completes before timeout");
+                res
+            })
+            .expect("first read succeeds");
+        assert_eq!(first_bytes, b"first".len());
+        connection.rescue.set_hold_after_wake(false);
+
+        // Wait deterministically for `fuse-rescue` to sample progress, drain back to idle, and
+        // re-arm the descriptor before stalling the driver holder a second time.
+        assert!(
+            wait_until(LIMIT, || connection.rescue.rearms() >= 1),
+            "fuse-rescue must re-arm the descriptor after draining back to idle"
+        );
+        assert!(
+            connection.rescue.active_polls() >= 1,
+            "fuse-rescue must observe read progress and take the active-progress branch before re-arming"
+        );
+
+        let (read_done_tx, read_done_rx) = mpsc::channel();
+        let (reader_pending_tx, reader_pending_rx) = mpsc::channel();
+        let (blocker_entered_tx, blocker_entered_rx) = mpsc::channel();
+        let (blocker_release_tx, blocker_release_rx) = mpsc::channel::<()>();
+
+        let reader_pending = Arc::new(tokio::sync::Notify::new());
+        let reader_pending_wait = reader_pending.clone();
+        let arm_tracker = tracker.clone();
+        let reader_conn = connection.clone();
+
+        runtime.spawn(async move {
+            let mut read = pin!(reader_conn.read_vectored(vec![0; 16], vec![0; 16]));
+            let mut pending_tx = Some(reader_pending_tx);
+            let (_, res) = std::future::poll_fn(|cx| {
+                let poll = read.as_mut().poll(cx);
+                if poll.is_pending()
+                    && let Some(tx) = pending_tx.take()
+                {
+                    let _ = tx.send(());
+                    reader_pending.notify_one();
+                }
+                poll
+            })
+            .await;
+            let _ = read_done_tx.send(res);
+        });
+
+        runtime.spawn(async move {
+            reader_pending_wait.notified().await;
+            arm_tracker.arm();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = blocker_entered_tx.send(());
+            let _ = blocker_release_rx.recv();
+        });
+
+        reader_pending_rx
+            .recv_timeout(LIMIT)
+            .expect("second reader polled AsyncFd and registered as pending");
+        blocker_entered_rx
+            .recv_timeout(LIMIT)
+            .expect("driver-holding worker entered the second blocking task");
+
+        let (parked, saw_all_parked) = tracker.snapshot();
+        assert!(
+            saw_all_parked,
+            "both workers must park idle before the timer wakes the driver holder"
+        );
+        assert_eq!(
+            parked, 1,
+            "the second worker must stay parked while the driver holder blocks"
+        );
+
+        peer.write_all(b"second").expect("write second request");
+
+        let second_bytes = read_done_rx
+            .recv_timeout(LIMIT)
+            .expect("second read completes after rescue re-armed")
+            .expect("second read succeeds");
+        assert_eq!(second_bytes, b"second".len());
+
+        drop(blocker_release_tx);
+        reads.close();
+        runtime.block_on(async {
+            assert!(within(LIMIT, reads.exited()).await.is_some());
+        });
+    }
+
+    #[test]
+    fn nonblock_rescue_exits_on_connection_drop_without_reads_close() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (ours, _peer) = pair();
+            let reads = Arc::new(BlockingReads::default());
+            let connection =
+                NonBlockFuseConnection::from_fd(OwnedFd::from(ours), &reads).expect("register");
+            let shared_probe = connection.rescue.shared_probe();
+
+            assert!(!reads.idle(), "rescue thread holds a read guard");
+            assert!(shared_probe.is_alive(), "rescue shared state is live");
+            drop(connection);
+            assert!(
+                reads.idle(),
+                "dropping connection must join fuse-rescue and release its read guard"
+            );
+            assert!(
+                !shared_probe.is_alive(),
+                "retained BlockingReads must not keep RescueShared or its shutdown fd alive after drop"
+            );
+        });
+    }
+
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     #[test]
     fn nonblock_from_fd_or_unmount_cleans_up_on_error_only() {
         use std::io::Read;
-        use std::os::fd::OwnedFd;
         use std::sync::atomic::{AtomicBool, Ordering};
-
-        use super::NonBlockFuseConnection;
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

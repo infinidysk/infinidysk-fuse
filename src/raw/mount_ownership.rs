@@ -176,9 +176,10 @@ impl OsMount {
         canonical_path: PathBuf,
         before_fsids: io::Result<Vec<[i32; 2]>>,
         fuse_fd: BorrowedFd<'_>,
+        probe_kq: FreeBsdProbeKqueue,
     ) -> Self {
         Self {
-            inner: freebsd::FreeBsdMount::capture(canonical_path, before_fsids, fuse_fd),
+            inner: freebsd::FreeBsdMount::capture(canonical_path, before_fsids, fuse_fd, probe_kq),
         }
     }
 
@@ -213,6 +214,9 @@ pub(crate) struct LinuxPreMount {
 pub(crate) fn snapshot_linux_pre_mount(canonical_path: &Path) -> io::Result<LinuxPreMount> {
     linux::snapshot_pre_mount(canonical_path)
 }
+
+#[cfg(target_os = "freebsd")]
+pub(crate) use freebsd::FreeBsdProbeKqueue;
 
 #[cfg(target_os = "freebsd")]
 pub(crate) fn snapshot_freebsd_fsids(canonical_path: &Path) -> io::Result<Vec<[i32; 2]>> {
@@ -1304,6 +1308,7 @@ mod freebsd {
     pub(super) struct FreeBsdMount {
         path: PathBuf,
         fsid: Option<[i32; 2]>,
+        probe_kq: FreeBsdProbeKqueue,
     }
 
     impl FreeBsdMount {
@@ -1315,11 +1320,12 @@ mod freebsd {
             canonical_path: PathBuf,
             before_fsids: io::Result<Vec<[i32; 2]>>,
             fuse_fd: BorrowedFd<'_>,
+            probe_kq: FreeBsdProbeKqueue,
         ) -> Self {
             let fsid = match capture_freebsd_with(
                 before_fsids,
                 || snapshot_fsids(&canonical_path),
-                || kevent_is_dead(fuse_fd),
+                || probe_kq.is_dead(fuse_fd),
             ) {
                 Ok(fsid) => Some(fsid),
                 Err(reason) => {
@@ -1334,6 +1340,7 @@ mod freebsd {
             Self {
                 path: canonical_path,
                 fsid,
+                probe_kq,
             }
         }
 
@@ -1356,7 +1363,7 @@ mod freebsd {
                         })
                     },
                     || match live.as_deref().and_then(FuseConnection::as_fd_opt) {
-                        Some(fd) => kevent_is_dead(fd),
+                        Some(fd) => self.probe_kq.is_dead(fd),
                         None => Ok(true),
                     },
                 ) {
@@ -1377,61 +1384,103 @@ mod freebsd {
         }
     }
 
-    /// Checks whether a FreeBSD `/dev/fuse` descriptor has `fdata_get_dead` set via a temporary
-    /// non-blocking `kqueue` + `kevent(EVFILT_READ)`.
-    ///
-    /// FreeBSD `sys/fs/fuse/fuse_device.c` (`fuse_device_filt_read`) sets `EV_EOF` (with
-    /// `fflags = ENODEV`) iff `fdata_get_dead(data)` is true, even when messages remain queued.
-    fn kevent_is_dead(fd: BorrowedFd<'_>) -> io::Result<bool> {
-        let ident = usize::try_from(fd.as_raw_fd())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+    /// Reserved `FD_CLOEXEC` kqueue reused for FreeBSD `/dev/fuse` liveness probes across capture
+    /// and teardown so `RLIMIT_KQUEUES` exhaustion fails before `nmount(2)`.
+    #[derive(Debug)]
+    pub(crate) struct FreeBsdProbeKqueue(OwnedFd);
 
-        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
-        let kq_raw = unsafe { libc::kqueue() };
-        if kq_raw < 0 {
-            return Err(io::Error::last_os_error());
+    impl FreeBsdProbeKqueue {
+        pub(crate) fn new() -> io::Result<Self> {
+            // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
+            let kq_raw = unsafe { libc::kqueue() };
+            if kq_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `kq_raw` was just returned by `kqueue()` and is owned exclusively here.
+            let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+            // SAFETY: `kq` is a valid open descriptor; setting `FD_CLOEXEC` avoids fd inheritance.
+            let flags = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_GETFD) };
+            if flags < 0
+                || unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) }
+                    < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(kq))
         }
-        // SAFETY: `kq_raw` was just returned by `kqueue()` and is owned exclusively here.
-        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
-        // SAFETY: `kq` is a valid open descriptor; setting `FD_CLOEXEC` avoids fd inheritance.
-        let flags = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_GETFD) };
-        if flags < 0
-            || unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
 
-        // SAFETY: `libc::kevent` is a C POD struct where an all-zero bit pattern is valid.
-        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
-        change.ident = ident;
-        change.filter = libc::EVFILT_READ;
-        change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        /// Checks whether a FreeBSD `/dev/fuse` descriptor has `fdata_get_dead` set via a
+        /// non-blocking `kevent(EVFILT_READ)` on this reserved kqueue.
+        ///
+        /// FreeBSD `sys/fs/fuse/fuse_device.c` (`fuse_device_filt_read`) sets `EV_EOF` (with
+        /// `fflags = ENODEV`) iff `fdata_get_dead(data)` is true, even when messages remain queued.
+        pub(super) fn is_dead(&self, fd: BorrowedFd<'_>) -> io::Result<bool> {
+            let ident = usize::try_from(fd.as_raw_fd())
+                .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
 
-        let timeout = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        loop {
             // SAFETY: `libc::kevent` is a C POD struct where an all-zero bit pattern is valid.
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-            // SAFETY: `kq` is valid, `change`/`event` each point to one `libc::kevent`, and
-            // `timeout` is a valid zero-duration `timespec`.
-            let res = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
-            if res < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
+            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+            change.ident = ident;
+            change.filter = libc::EVFILT_READ;
+            change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            loop {
+                // SAFETY: `libc::kevent` is a C POD struct where an all-zero bit pattern is valid.
+                let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+                // SAFETY: `self.0` is valid, `change`/`event` each point to one `libc::kevent`,
+                // and `timeout` is a valid zero-duration `timespec`.
+                let res = unsafe {
+                    libc::kevent(self.0.as_raw_fd(), &change, 1, &mut event, 1, &timeout)
+                };
+                if res < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    self.delete_read_knote(ident);
+                    return Err(err);
+                }
+                if res == 0 {
+                    // `EV_ONESHOT` did not fire, so detach the knote to avoid leaving it attached
+                    // to `data->ks_rsel.si_note` between probes.
+                    self.delete_read_knote(ident);
+                    return Ok(false);
+                }
+                if (event.flags & libc::EV_ERROR) != 0 {
+                    let errno = i32::try_from(event.data).unwrap_or(libc::EIO);
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                return Ok((event.flags & libc::EV_EOF) != 0);
+            }
+        }
+
+        fn delete_read_knote(&self, ident: usize) {
+            // SAFETY: `libc::kevent` is a C POD struct where an all-zero bit pattern is valid.
+            let mut delete: libc::kevent = unsafe { std::mem::zeroed() };
+            delete.ident = ident;
+            delete.filter = libc::EVFILT_READ;
+            delete.flags = libc::EV_DELETE;
+            loop {
+                // SAFETY: `self.0` is valid and `delete` points to one `libc::kevent`.
+                let res = unsafe {
+                    libc::kevent(
+                        self.0.as_raw_fd(),
+                        &delete,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if res < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return Err(err);
+                return;
             }
-            if res == 0 {
-                return Ok(false);
-            }
-            if (event.flags & libc::EV_ERROR) != 0 {
-                let errno = i32::try_from(event.data).unwrap_or(libc::EIO);
-                return Err(io::Error::from_raw_os_error(errno));
-            }
-            return Ok((event.flags & libc::EV_EOF) != 0);
         }
     }
 
@@ -3042,5 +3091,35 @@ mod tests {
         let _ = peer.shutdown(std::net::Shutdown::Both);
         drop(peer);
         assert!(is_macos_device_dead(ours.as_fd()).expect("poll closed socket"));
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn freebsd_probe_kqueue_reuses_descriptor_and_detects_eof() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        use super::FreeBsdProbeKqueue;
+
+        let probe = FreeBsdProbeKqueue::new().expect("reserve probe kqueue");
+        let (mut ours, mut peer) = UnixStream::pair().expect("socketpair");
+
+        // Idle socket is alive (and EV_DELETE detaches the knote cleanly).
+        assert!(!probe.is_dead(ours.as_fd()).expect("probe idle socket"));
+
+        // Readable socket without peer close is still alive.
+        peer.write_all(b"ping").expect("write ping");
+        assert!(!probe.is_dead(ours.as_fd()).expect("probe readable socket"));
+
+        // Draining and re-probing on the same kqueue stays alive.
+        let mut buf = [0u8; 4];
+        ours.read_exact(&mut buf).expect("read ping");
+        assert!(!probe.is_dead(ours.as_fd()).expect("probe drained socket"));
+
+        // Closing the peer sets EV_EOF.
+        let _ = peer.shutdown(std::net::Shutdown::Both);
+        drop(peer);
+        assert!(probe.is_dead(ours.as_fd()).expect("probe closed socket"));
     }
 }

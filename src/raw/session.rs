@@ -48,10 +48,10 @@ use crate::raw::connection::FuseConnection;
 #[cfg(target_os = "macos")]
 use crate::raw::connection::Slot;
 use crate::raw::filesystem::Filesystem;
-#[cfg(target_os = "freebsd")]
-use crate::raw::mount_ownership::snapshot_freebsd_fsids;
 #[cfg(target_os = "linux")]
 use crate::raw::mount_ownership::snapshot_linux_pre_mount;
+#[cfg(target_os = "freebsd")]
+use crate::raw::mount_ownership::{FreeBsdProbeKqueue, snapshot_freebsd_fsids};
 use crate::raw::mount_ownership::{
     MountTarget, OsMount, UnmountConnection, UnmountOutcome, canonicalize_mount_path,
 };
@@ -2097,6 +2097,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new(notify.clone())?;
+        // Reserve the ownership-probe kqueue before `nmount(2)` so `RLIMIT_KQUEUES` exhaustion
+        // fails before creating an OS mount that teardown could not verify.
+        let probe_kq = FreeBsdProbeKqueue::new()?;
 
         let fd = fuse_connection.as_fd().as_raw_fd();
 
@@ -2118,6 +2121,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             canonical_path.clone(),
             before_fsids,
             fuse_connection.as_fd(),
+            probe_kq,
         )));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
