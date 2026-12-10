@@ -8,7 +8,7 @@
 //!   a cleanup error without detaching anything.
 
 #[cfg(any(target_os = "linux", test))]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::BorrowedFd;
@@ -649,24 +649,34 @@ fn parse_mountinfo_entry(line: &[u8]) -> Option<MountinfoEntry<'_>> {
 #[cfg(any(target_os = "linux", test))]
 struct MountinfoTable<'a> {
     entries: Vec<MountinfoEntry<'a>>,
-    /// Mount IDs present in the table.
-    ids: HashSet<u64>,
+    /// Map from mount ID to its index in `entries`.
+    index_by_id: HashMap<u64, usize>,
     /// Indices into `entries`, keyed by parent mount ID. Self-parented roots are left out.
     children: HashMap<u64, Vec<usize>>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl<'a> MountinfoTable<'a> {
-    /// Parses `content`. Returns `None` on any malformed row or duplicate mount ID.
+    /// Parses `content`. Returns `None` on any malformed row, duplicate mount ID, or conflicting
+    /// visible parent/child mount points.
+    ///
+    /// In any consistent Linux `mountinfo` snapshot (`fs/proc_namespace.c` `show_mountinfo` ->
+    /// `fs/seq_file.c` `seq_path_root` -> `fs/dcache.c` `__d_path`), every mount whose parent is
+    /// also visible has a mount point at or beneath its parent's mount point. A directory rename
+    /// during a read does not bump the mount namespace event counter, so a parent row can show the
+    /// old path while a stacked child shows the new path; rejecting mismatched visible parent/child
+    /// paths prevents teardown from skipping the child overmount. Invisible-parent `chroot` roots
+    /// have no parent in `index_by_id` and remain accepted.
     fn parse(content: &'a [u8]) -> Option<Self> {
         let mut entries = Vec::new();
-        let mut ids = HashSet::new();
+        let mut index_by_id = HashMap::new();
         for line in content.split(|&b| b == b'\n') {
             if line.is_empty() {
                 continue;
             }
             let entry = parse_mountinfo_entry(line)?;
-            if !ids.insert(entry.mnt_id) {
+            let index = entries.len();
+            if index_by_id.insert(entry.mnt_id, index).is_some() {
                 return None;
             }
             entries.push(entry);
@@ -674,19 +684,26 @@ impl<'a> MountinfoTable<'a> {
 
         let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
-            if entry.parent_id != entry.mnt_id {
-                children.entry(entry.parent_id).or_default().push(index);
+            if entry.parent_id == entry.mnt_id {
+                continue;
             }
+            if let Some(&parent_index) = index_by_id.get(&entry.parent_id) {
+                let parent = &entries[parent_index];
+                if !is_mountinfo_path_prefix(parent.mount_point, entry.mount_point) {
+                    return None;
+                }
+            }
+            children.entry(entry.parent_id).or_default().push(index);
         }
         Some(Self {
             entries,
-            ids,
+            index_by_id,
             children,
         })
     }
 
     fn is_root(&self, entry: &MountinfoEntry<'_>) -> bool {
-        entry.parent_id == entry.mnt_id || !self.ids.contains(&entry.parent_id)
+        entry.parent_id == entry.mnt_id || !self.index_by_id.contains_key(&entry.parent_id)
     }
 
     fn children_of(&self, mnt_id: u64) -> impl Iterator<Item = &MountinfoEntry<'a>> + Clone {
@@ -696,6 +713,25 @@ impl<'a> MountinfoTable<'a> {
             .flatten()
             .filter_map(|&index| self.entries.get(index))
     }
+}
+
+/// Retries reading `mountinfo` until a snapshot has no namespace change and passes
+/// [`MountinfoTable::parse`] (catching mid-read directory renames that leave conflicting visible
+/// parent/child mount points without bumping the mount namespace event counter).
+#[cfg(any(target_os = "linux", test))]
+fn read_consistent_mountinfo_with(
+    attempts: usize,
+    mut read_once: impl FnMut() -> io::Result<(Vec<u8>, bool)>,
+) -> io::Result<Vec<u8>> {
+    for _ in 0..attempts {
+        let (content, changed) = read_once()?;
+        if !changed && MountinfoTable::parse(&content).is_some() {
+            return Ok(content);
+        }
+    }
+    Err(io::Error::other(
+        "mount table kept changing or remained inconsistent while reading mountinfo",
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1268,8 +1304,8 @@ mod linux {
         UnmountConnection, UnmountOutcome, capture_linux_with, lookup_mountinfo_path,
         mountinfo_capture_stat, mountinfo_pre_mount_stat, mountinfo_probe_stat,
         parse_fdinfo_fuse_connection, parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id,
-        probe_linux_with, select_linux_pre_mount_with, stat_linux_capture_with,
-        thread_mountinfo_path,
+        probe_linux_with, read_consistent_mountinfo_with, select_linux_pre_mount_with,
+        stat_linux_capture_with, thread_mountinfo_path,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -1603,7 +1639,8 @@ mod linux {
     }
 
     /// Reads the calling thread's `mountinfo` and returns it only if the mount namespace did not
-    /// change while it was read. Used to resolve a pathname, which needs the whole table.
+    /// change while it was read and visible parent/child mount points are mutually consistent.
+    /// Used to resolve a pathname, which needs the whole table.
     ///
     /// The thread's own table matches the mount namespace and root that path lookup in this
     /// thread uses. `/proc/self` is the thread-group leader, which can differ.
@@ -1611,20 +1648,17 @@ mod linux {
     /// Before Linux 5.8 (commit `9f6c61f96f`), each `read` resumes the mount list by index, so a
     /// mount removed between two `read` calls can make the next row be skipped. Linux
     /// `mounts_poll` reports `POLLERR | POLLPRI` when the namespace event counter changed since
-    /// `open`. A read with no such event saw one consistent list.
+    /// `open`. Directory renames do not bump that counter, so [`MountinfoTable::parse`] also
+    /// rejects snapshots whose visible parent/child mount points conflict, triggering a retry.
     fn read_mountinfo() -> io::Result<Vec<u8>> {
         let path = thread_mountinfo();
-        for _ in 0..MOUNTINFO_READ_ATTEMPTS {
+        read_consistent_mountinfo_with(MOUNTINFO_READ_ATTEMPTS, || {
             let mut file = std::fs::File::open(&path)?;
             let mut content = Vec::new();
             file.read_to_end(&mut content)?;
-            if !mount_table_changed(file.as_fd())? {
-                return Ok(content);
-            }
-        }
-        Err(io::Error::other(format!(
-            "mount table kept changing while reading {path}"
-        )))
+            let changed = mount_table_changed(file.as_fd())?;
+            Ok((content, changed))
+        })
     }
 
     /// Finds `major:minor` for `mnt_id` in the calling thread's `mountinfo`.
@@ -2713,8 +2747,8 @@ mod tests {
         lookup_mountinfo_path, mangle_mountinfo_path, mountinfo_capture_stat,
         mountinfo_pre_mount_stat, mountinfo_probe_stat, parse_fdinfo_fuse_connection,
         parse_fdinfo_mnt_id, parse_mountinfo_dev_for_mnt_id, probe_linux_with, probe_macos_with,
-        select_freebsd_fsid, select_linux_pre_mount_with, stat_linux_capture_with,
-        thread_mountinfo_path, try_unmount_freebsd_with,
+        read_consistent_mountinfo_with, select_freebsd_fsid, select_linux_pre_mount_with,
+        stat_linux_capture_with, thread_mountinfo_path, try_unmount_freebsd_with,
     };
 
     #[test]
@@ -3633,6 +3667,97 @@ mod tests {
             .expect_err("an uncovered path cannot verify ownership");
         mountinfo_probe_stat(MountinfoLookup::Invalid)
             .expect_err("an invalid table cannot verify ownership");
+    }
+
+    #[test]
+    fn mountinfo_rejects_and_resamples_mixed_path_rename_tables() {
+        // Ancestor `/p` renamed to `/q` mid-read while mount B (30) is stacked on our mount A (26):
+        // A shows `/p/m`, B shows `/q/m`. Namespace polling reports no change, so the table itself
+        // must be rejected instead of skipping B and returning `StillOurs` for A.
+        let mixed_stacked: &[u8] = b"\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+26 22 0:42 / /p/m rw - fuse.infinidysk infinidysk rw\n\
+30 26 0:99 / /q/m rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(mixed_stacked, b"/p/m"),
+            MountinfoLookup::Invalid
+        );
+
+        let our_id = Some(LinuxIdentity {
+            dev: (0, 42),
+            unique_mount_id: None,
+            legacy_mount_id: Some(26),
+        });
+        let probe = probe_linux_with(
+            our_id,
+            || mountinfo_probe_stat(lookup_mountinfo_path(mixed_stacked, b"/p/m")),
+            || Ok(false),
+            |_| unreachable!("statmount is not called when POLLERR is unset"),
+        );
+        assert!(matches!(
+            probe,
+            MountProbe::Unknown {
+                unverifiable_dead_conn: false,
+                ..
+            }
+        ));
+
+        // Ancestor mount `/p` (25) with a stacked overmount (40) showing `/q` after rename.
+        let mixed_ancestor: &[u8] = b"\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+25 22 8:2 / /p rw - ext4 /dev/sdb1 rw\n\
+26 25 0:42 / /p/m rw - fuse.infinidysk infinidysk rw\n\
+40 25 0:99 / /q rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(mixed_ancestor, b"/p/m"),
+            MountinfoLookup::Invalid
+        );
+
+        // Coherent stacked mount at `/p/m` stays accepted and resolves to the topmost overmount B.
+        let coherent_stacked: &[u8] = b"\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+26 22 0:42 / /p/m rw - fuse.infinidysk infinidysk rw\n\
+30 26 0:99 / /p/m rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(coherent_stacked, b"/p/m"),
+            mountinfo_found(30, (0, 99), Some(26), true, false)
+        );
+
+        // Invisible-parent chroot roots stay accepted, while a mixed-path child beneath one fails.
+        let chroot_coherent: &[u8] = b"\
+50 20 8:2 / /p rw - ext4 /dev/sdb1 rw\n\
+100 50 0:42 / /p/m rw - fuse.infinidysk infinidysk rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(chroot_coherent, b"/p/m"),
+            mountinfo_found(100, (0, 42), Some(50), true, true)
+        );
+        let chroot_mixed: &[u8] = b"\
+50 20 8:2 / /p rw - ext4 /dev/sdb1 rw\n\
+100 50 0:42 / /p/m rw - fuse.infinidysk infinidysk rw\n\
+101 100 0:99 / /q/m rw - tmpfs tmpfs rw\n";
+        assert_eq!(
+            lookup_mountinfo_path(chroot_mixed, b"/p/m"),
+            MountinfoLookup::Invalid
+        );
+
+        // `read_consistent_mountinfo_with` re-samples past both namespace changes and mixed-path
+        // snapshots until a coherent table is read.
+        let mut samples = [
+            (coherent_stacked.to_vec(), true),
+            (mixed_stacked.to_vec(), false),
+            (coherent_stacked.to_vec(), false),
+        ]
+        .into_iter();
+        let resampled = read_consistent_mountinfo_with(4, || {
+            Ok(samples.next().expect("enough samples for retry"))
+        })
+        .expect("should succeed once a coherent table is read");
+        assert_eq!(resampled, coherent_stacked);
+        assert!(samples.next().is_none());
+
+        // Exhausting attempts on mixed-path tables fails closed.
+        read_consistent_mountinfo_with(3, || Ok((mixed_stacked.to_vec(), false)))
+            .expect_err("persistent mixed-path snapshots must fail closed");
     }
 
     #[test]
