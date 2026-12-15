@@ -15,8 +15,7 @@ use tokio::time::{sleep, timeout};
 use zerocopy::IntoBytes;
 
 use super::{
-    MountHandle, READER_EXIT, RequestTasks, Session, parse_batch_forget_entries,
-    resolve_grace_deadline,
+    MountHandle, READER_EXIT, RequestTasks, Session, grace_expired_from, parse_batch_forget_entries,
 };
 use crate::notify::Notify;
 use crate::raw::abi::*;
@@ -2244,9 +2243,12 @@ async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
 
     let panicked = timeout(
         WAIT,
-        tasks.settle_with_deadline(Duration::from_secs(60), async {
-            resolve_grace_deadline(Err(std::io::Error::other("simulated thread spawn failure")));
-        }),
+        tasks.settle_with_deadline(
+            Duration::from_secs(60),
+            grace_expired_from(async {
+                Err(std::io::Error::other("simulated thread spawn failure"))
+            }),
+        ),
     )
     .await
     .expect("settle must not wait forever when the grace timer cannot start");

@@ -47,11 +47,17 @@ use tokio::io::unix::AsyncFd;
     target_os = "macos"
 ))]
 use tokio::process::Command;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "macos"
+))]
 use tokio::task;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use tracing::debug;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "freebsd"
+))]
 use tracing::warn;
 
 #[cfg(any(
@@ -94,6 +100,15 @@ impl FuseConnection {
         })
     }
 
+    /// Verifies that the current Tokio runtime has its I/O driver enabled before `mount(2)`
+    /// creates a kernel mount. Panics before mounting if the runtime was built without
+    /// `enable_io`, matching `mount_with_unprivileged` and FreeBSD `mount`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ensure_io_driver() -> io::Result<()> {
+        let _ = tokio::net::UnixStream::pair()?;
+        Ok(())
+    }
+
     /// Opens `/dev/fuse` with `O_CLOEXEC` for direct Linux `mount(2)`. Register the descriptor
     /// with [`Self::from_mounted_fd`] only after `mount(2)` attaches it to a FUSE superblock; an
     /// unmounted `/dev/fuse` descriptor reports `EPOLLERR`.
@@ -105,16 +120,14 @@ impl FuseConnection {
         Ok(file.into())
     }
 
-    /// Wraps a Linux `/dev/fuse` descriptor that `mount(2)` already attached, running `unmount`
-    /// after closing `fd` if non-blocking registration or rescue-thread setup fails.
+    /// Wraps a Linux `/dev/fuse` descriptor that `mount(2)` already attached.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn from_mounted_fd(
-        fd: OwnedFd,
+    pub(crate) fn from_mounted_fd(
+        fd: Arc<OwnedFd>,
         unmount_notify: Arc<Notify>,
-        unmount: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let reads = Arc::default();
-        let connection = NonBlockFuseConnection::from_fd_or_unmount(fd, &reads, unmount).await?;
+        let connection = NonBlockFuseConnection::from_shared_fd(fd, &reads)?;
 
         Ok(Self {
             unmount_notify,
@@ -518,7 +531,7 @@ impl NonBlockFuseConnection {
         .await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     async fn from_fd_or_unmount(
         fd: OwnedFd,
         reads: &Arc<BlockingReads>,
@@ -537,9 +550,17 @@ impl NonBlockFuseConnection {
         }
     }
 
+    #[cfg(any(
+        all(target_os = "linux", feature = "unprivileged"),
+        target_os = "freebsd",
+        test,
+    ))]
     fn from_fd(fd: OwnedFd, reads: &Arc<BlockingReads>) -> io::Result<Self> {
-        Self::set_fd_non_blocking(fd.as_fd())?;
-        let shared = Arc::new(fd);
+        Self::from_shared_fd(Arc::new(fd), reads)
+    }
+
+    fn from_shared_fd(shared: Arc<OwnedFd>, reads: &Arc<BlockingReads>) -> io::Result<Self> {
+        Self::set_fd_non_blocking(shared.as_fd())?;
         let async_fd = Self::register(SharedFd(shared.clone()))?;
         let rescue = DriverRescue::new(shared, tokio::runtime::Handle::current(), reads)?;
 
@@ -1066,7 +1087,7 @@ mod nonblock_tests {
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     #[test]
     fn nonblock_from_fd_or_unmount_cleans_up_on_error_only() {
         use std::io::Read;

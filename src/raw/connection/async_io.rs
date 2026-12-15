@@ -82,6 +82,12 @@ impl FuseConnection {
         })
     }
 
+    /// `async-io` always runs its own background reactor, so no runtime-builder check is needed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ensure_io_driver() -> io::Result<()> {
+        Ok(())
+    }
+
     /// Opens `/dev/fuse` with `O_CLOEXEC` for direct Linux `mount(2)`. Register the descriptor
     /// with [`Self::from_mounted_fd`] only after `mount(2)` attaches it to a FUSE superblock; an
     /// unmounted `/dev/fuse` descriptor reports `EPOLLERR`.
@@ -93,15 +99,13 @@ impl FuseConnection {
         Ok(file.into())
     }
 
-    /// Wraps a Linux `/dev/fuse` descriptor that `mount(2)` already attached, running `unmount`
-    /// after closing `fd` if non-blocking registration fails.
+    /// Wraps a Linux `/dev/fuse` descriptor that `mount(2)` already attached.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn from_mounted_fd(
-        fd: OwnedFd,
+    pub(crate) fn from_mounted_fd(
+        fd: Arc<OwnedFd>,
         unmount_notify: Arc<Notify>,
-        unmount: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
-        let connection = NonBlockFuseConnection::from_fd_or_unmount(fd, unmount).await?;
+        let connection = NonBlockFuseConnection::from_shared_fd(fd)?;
 
         Ok(Self {
             unmount_notify,
@@ -405,7 +409,7 @@ impl BlockFuseConnection {
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Debug)]
 struct NonBlockFuseConnection {
-    fd: Async<OwnedFd>,
+    fd: Async<Arc<OwnedFd>>,
     read: Mutex<()>,
     #[cfg(target_os = "freebsd")]
     write: Mutex<()>,
@@ -420,7 +424,7 @@ impl NonBlockFuseConnection {
         let file = OpenOptions::new().write(true).read(true).open(DEV_FUSE)?;
 
         Ok(Self {
-            fd: Async::new(file.into())?,
+            fd: Async::new(Arc::new(file.into()))?,
             read: Mutex::new(()),
             write: Mutex::new(()),
         })
@@ -471,18 +475,23 @@ impl NonBlockFuseConnection {
     }
 
     #[cfg(target_os = "linux")]
+    fn from_shared_fd(fd: Arc<OwnedFd>) -> io::Result<Self> {
+        Ok(Self {
+            fd: Async::new(fd)?,
+            read: Mutex::new(()),
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     async fn from_fd_or_unmount(
         fd: OwnedFd,
         unmount: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
-        match Async::new(fd) {
-            Ok(fd) => Ok(Self {
-                fd,
-                read: Mutex::new(()),
-            }),
+        match Self::from_shared_fd(Arc::new(fd)) {
+            Ok(connection) => Ok(connection),
             Err(err) => {
                 // `fd` was moved into `Async::new` and dropped on error, so the device is closed
-                // before unmounting.
+                // before unmounting the helper's mount.
                 async_global_executor::spawn_blocking(unmount).await;
                 Err(err)
             }

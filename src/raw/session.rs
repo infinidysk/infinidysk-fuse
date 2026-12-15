@@ -730,11 +730,11 @@ impl RequestTasks {
 /// Completes after `grace`, or immediately if the timer thread cannot start so shutdown still
 /// cancels remaining request handlers instead of waiting without a deadline.
 async fn grace_expired(grace: Duration) {
-    resolve_grace_deadline(cancellable_thread_deadline("fuse-shutdown-grace", grace).await);
+    grace_expired_from(cancellable_thread_deadline("fuse-shutdown-grace", grace)).await;
 }
 
-fn resolve_grace_deadline(res: IoResult<()>) {
-    if let Err(err) = res {
+async fn grace_expired_from(deadline: impl Future<Output = IoResult<()>>) {
+    if let Err(err) = deadline.await {
         warn!(
             %err,
             "no shutdown timer, cancelling remaining request handlers immediately"
@@ -1096,19 +1096,36 @@ fn spawn_abandoned_outcome_finish(
     }
 }
 
-/// Unmounts `mount_path` after direct `mount(2)` succeeded but post-mount connection setup
-/// failed. The caller closes `/dev/fuse` first, so this clears the disconnected mount.
+/// Unwind-safe rollback guard for direct Linux `mount(2)`. On error or panic before `disarm`,
+/// verifies ownership in the calling thread's mount namespace, closes `/dev/fuse`, and detaches
+/// only if the newly created mount is still ours.
 #[cfg(target_os = "linux")]
-fn unmount_after_failed_direct_setup(mount_path: &Path) {
-    if let Err(err) = mount::umount2(
-        mount_path,
-        mount::MntFlags::UMOUNT_NOFOLLOW | mount::MntFlags::MNT_DETACH,
-    ) {
-        warn!(
-            path = %mount_path.display(),
-            %err,
-            "unmount after failed direct connection setup failed"
-        );
+struct DirectMountRollback {
+    state: Option<(OsMount, Arc<std::os::fd::OwnedFd>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectMountRollback {
+    fn new(os_mount: OsMount, fuse_fd: Arc<std::os::fd::OwnedFd>) -> Self {
+        Self {
+            state: Some((os_mount, fuse_fd)),
+        }
+    }
+
+    fn disarm(mut self) -> OsMount {
+        self.state
+            .take()
+            .expect("rollback guard is constructed with Some and disarm consumes self")
+            .0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectMountRollback {
+    fn drop(&mut self) {
+        if let Some((os_mount, fuse_fd)) = self.state.take() {
+            os_mount.rollback_failed_direct_mount(fuse_fd);
+        }
     }
 }
 
@@ -2145,17 +2162,21 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         Ok(self.start_handle(mount_target, connection_weak, notify, reads))
     }
 
-    /// mount the filesystem with root permission.
+    /// Mount the filesystem with root permission.
+    ///
+    /// With `tokio-runtime`, the current Tokio runtime must have its I/O driver enabled
+    /// (`enable_io` / `enable_all`).
     #[cfg(target_os = "linux")]
     pub async fn mount<P: AsRef<Path>>(mut self, fs: FS, mount_path: P) -> IoResult<MountHandle> {
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
+        FuseConnection::ensure_io_driver()?;
         let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
-        let fuse_fd = FuseConnection::open_dev_fuse()?;
+        let fuse_fd = Arc::new(FuseConnection::open_dev_fuse()?);
 
         let fd = fuse_fd.as_raw_fd();
 
@@ -2181,18 +2202,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             return Err(err.into());
         }
 
-        let cleanup_path = canonical_path.clone();
-        let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, notify.clone(), move || {
-            unmount_after_failed_direct_setup(&cleanup_path);
-        })
-        .await?;
-
-        let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
-            canonical_path.clone(),
-            pre_mount,
-            fuse_connection.as_fd(),
-            false,
-        )));
+        let os_mount =
+            OsMount::capture_linux(canonical_path.clone(), pre_mount, fuse_fd.as_fd(), false);
+        let rollback = DirectMountRollback::new(os_mount, fuse_fd.clone());
+        let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, notify.clone())?;
+        let mount_target = MountTarget::Os(Box::new(rollback.disarm()));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
         let connection_weak = Arc::downgrade(&connection);

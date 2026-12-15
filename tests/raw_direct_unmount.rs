@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +20,14 @@ use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// Serializes tests in this binary so process-wide `/proc/self/fd` counts and mount teardown
+/// watchdogs do not interfere across concurrent tests.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serialize() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Accepts INIT and nothing else. `destroy` needs the blocking pool, and waits for `hold` if set.
 #[derive(Default)]
@@ -137,6 +145,7 @@ async fn mount_idle(fs: Idle, path: &Path) -> MountHandle {
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -157,6 +166,7 @@ fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_the_handle_unmounts_and_the_runtime_drops_with_one_blocking_thread() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -189,6 +199,7 @@ fn wait_unmounted(path: &Path) {
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_the_handle_and_then_the_runtime_still_unmounts() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -211,6 +222,7 @@ fn dropping_the_handle_and_then_the_runtime_still_unmounts() {
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn cancelled_unmount_still_unmounts() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -349,6 +361,7 @@ impl Filesystem for BusyDirectFs {
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
