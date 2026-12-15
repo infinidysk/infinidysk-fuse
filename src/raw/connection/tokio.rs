@@ -2,25 +2,19 @@
 use std::env;
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
 use std::ffi::OsString;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::io::{IoSlice, IoSliceMut};
 use std::ops::DerefMut;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, BorrowedFd};
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(target_os = "freebsd")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -35,51 +29,29 @@ use std::sync::Arc;
 use async_notify::Notify;
 use futures_util::lock::Mutex;
 use futures_util::{FutureExt, select};
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use nix::fcntl::{FcntlArg, OFlag};
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos",
 ))]
 use nix::sys::socket::SockType;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use nix::sys::uio;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use tokio::io::Interest;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use tokio::io::unix::AsyncFd;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
 ))]
 use tokio::process::Command;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::task;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos",
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use tracing::debug;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd"
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use tracing::warn;
 
 #[cfg(any(
@@ -87,13 +59,10 @@ use tracing::warn;
     target_os = "macos"
 ))]
 use super::handoff;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use super::rescue::DriverRescue;
 use super::{BlockingReads, CompleteIoResult};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use super::{Reader, shut_down_error};
 #[cfg(target_os = "macos")]
 use super::{Slot, combine_macos_handoff_error};
@@ -113,30 +82,45 @@ pub struct FuseConnection {
 }
 
 impl FuseConnection {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(target_os = "freebsd")]
     pub fn new(unmount_notify: Arc<Notify>) -> io::Result<Self> {
-        #[cfg(target_os = "freebsd")]
-        {
-            let reads = Arc::default();
-            let connection = NonBlockFuseConnection::new(&reads)?;
+        let reads = Arc::default();
+        let connection = NonBlockFuseConnection::new(&reads)?;
 
-            Ok(Self {
-                unmount_notify,
-                reads,
-                mode: ConnectionMode::NonBlock(connection),
-            })
-        }
+        Ok(Self {
+            unmount_notify,
+            reads,
+            mode: ConnectionMode::NonBlock(connection),
+        })
+    }
 
-        #[cfg(target_os = "linux")]
-        {
-            let connection = BlockFuseConnection::new()?;
+    /// Opens `/dev/fuse` with `O_CLOEXEC` for direct Linux `mount(2)`. Register the descriptor
+    /// with [`Self::from_mounted_fd`] only after `mount(2)` attaches it to a FUSE superblock; an
+    /// unmounted `/dev/fuse` descriptor reports `EPOLLERR`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_dev_fuse() -> io::Result<OwnedFd> {
+        const DEV_FUSE: &str = "/dev/fuse";
 
-            Ok(Self {
-                unmount_notify,
-                reads: Arc::default(),
-                mode: ConnectionMode::Block(connection),
-            })
-        }
+        let file = OpenOptions::new().write(true).read(true).open(DEV_FUSE)?;
+        Ok(file.into())
+    }
+
+    /// Wraps a Linux `/dev/fuse` descriptor that `mount(2)` already attached, running `unmount`
+    /// after closing `fd` if non-blocking registration or rescue-thread setup fails.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn from_mounted_fd(
+        fd: OwnedFd,
+        unmount_notify: Arc<Notify>,
+        unmount: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        let reads = Arc::default();
+        let connection = NonBlockFuseConnection::from_fd_or_unmount(fd, &reads, unmount).await?;
+
+        Ok(Self {
+            unmount_notify,
+            reads,
+            mode: ConnectionMode::NonBlock(connection),
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
@@ -206,13 +190,10 @@ impl FuseConnection {
     /// Returns the underlying device descriptor, or `None` for the in-memory test connection.
     pub(crate) fn as_fd_opt(&self) -> Option<BorrowedFd<'_>> {
         match &self.mode {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             ConnectionMode::Block(connection) => Some(connection.file.as_fd()),
 
-            #[cfg(any(
-                all(target_os = "linux", feature = "unprivileged"),
-                target_os = "freebsd"
-            ))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             ConnectionMode::NonBlock(connection) => Some(connection.fd.as_fd()),
 
             #[cfg(test)]
@@ -250,16 +231,13 @@ impl FuseConnection {
         data_buf: T,
     ) -> CompleteIoResult<(Vec<u8>, T), usize> {
         match &self.mode {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             ConnectionMode::Block(connection) => {
                 connection
                     .read_vectored(&self.reads, header_buf, data_buf)
                     .await
             }
-            #[cfg(any(
-                all(target_os = "linux", feature = "unprivileged"),
-                target_os = "freebsd",
-            ))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             ConnectionMode::NonBlock(connection) => {
                 connection.read_vectored(header_buf, data_buf).await
             }
@@ -272,12 +250,9 @@ impl FuseConnection {
 
     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         match &self.mode {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             ConnectionMode::Block(connection) => connection.write_vectored(bufs).await,
-            #[cfg(any(
-                all(target_os = "linux", feature = "unprivileged"),
-                target_os = "freebsd",
-            ))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             ConnectionMode::NonBlock(connection) => connection.write_vectored(bufs).await,
             #[cfg(all(test, target_os = "linux"))]
             ConnectionMode::Memory(connection) => connection.write_vectored(bufs),
@@ -290,8 +265,6 @@ impl FuseConnection {
     #[cfg(target_os = "linux")]
     pub(crate) fn write_vectored_blocking(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         match &self.mode {
-            ConnectionMode::Block(connection) => (&*connection.file).write_vectored(bufs),
-            #[cfg(feature = "unprivileged")]
             ConnectionMode::NonBlock(connection) => {
                 uio::writev(&connection.fd, bufs).map_err(Into::into)
             }
@@ -303,61 +276,43 @@ impl FuseConnection {
 
 #[derive(Debug)]
 enum ConnectionMode {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     Block(BlockFuseConnection),
-    #[cfg(any(
-        all(target_os = "linux", feature = "unprivileged"),
-        target_os = "freebsd",
-    ))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     NonBlock(NonBlockFuseConnection),
     #[cfg(test)]
     Memory(super::memory::MemoryConnection),
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct BlockFuseConnection {
     /// Shared with each read worker, so the descriptor stays open until the worker exits.
     file: Arc<File>,
     reader: Reader,
     read: Mutex<()>,
-    // Linux v6.12 fuse_dev_write handles concurrent whole-message writes independently.
-    #[cfg(not(target_os = "linux"))]
     write: Mutex<()>,
     /// Completion status of `mount_macfuse` (which exits once FUSE_INIT finishes).
-    #[cfg(target_os = "macos")]
     helper_done: Arc<Slot<io::Result<()>>>,
     /// Each read worker waits on this twice before its syscall.
     #[cfg(test)]
     gate: Option<Arc<std::sync::Barrier>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 impl BlockFuseConnection {
-    #[cfg(target_os = "linux")]
-    pub fn new() -> io::Result<Self> {
-        const DEV_FUSE: &str = "/dev/fuse";
-
-        let file = OpenOptions::new().write(true).read(true).open(DEV_FUSE)?;
-
-        Self::from_file(file)
-    }
-
     fn from_file(file: File) -> io::Result<Self> {
         Ok(Self {
             file: Arc::new(file),
             reader: Reader::new()?,
             read: Mutex::new(()),
-            #[cfg(not(target_os = "linux"))]
             write: Mutex::new(()),
-            #[cfg(target_os = "macos")]
             helper_done: Arc::default(),
             #[cfg(test)]
             gate: None,
         })
     }
 
-    #[cfg(target_os = "macos")]
     async fn new_with_unprivileged(
         mount_options: MountOptions,
         mount_path: impl AsRef<Path>,
@@ -458,44 +413,31 @@ impl BlockFuseConnection {
     }
 
     async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        #[cfg(not(target_os = "linux"))]
         let _guard = self.write.lock().await;
         (&*self.file).write_vectored(bufs)
     }
 }
 
 /// Shared ownership of the `/dev/fuse` descriptor between `AsyncFd` and `DriverRescue`.
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Debug)]
 struct SharedFd(Arc<OwnedFd>);
 
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl AsRawFd for SharedFd {
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl AsFd for SharedFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Debug)]
 struct NonBlockFuseConnection {
     // Declared before `rescue` so `AsyncFd` deregisters before `DriverRescue::drop` joins
@@ -507,10 +449,7 @@ struct NonBlockFuseConnection {
     write: Mutex<()>,
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd",
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl NonBlockFuseConnection {
     #[cfg(target_os = "freebsd")]
     fn new(reads: &Arc<BlockingReads>) -> io::Result<Self> {
@@ -579,7 +518,7 @@ impl NonBlockFuseConnection {
         .await
     }
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[cfg(target_os = "linux")]
     async fn from_fd_or_unmount(
         fd: OwnedFd,
         reads: &Arc<BlockingReads>,
@@ -679,13 +618,10 @@ impl NonBlockFuseConnection {
 impl AsFd for FuseConnection {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match &self.mode {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             ConnectionMode::Block(connection) => connection.file.as_fd(),
 
-            #[cfg(any(
-                all(target_os = "linux", feature = "unprivileged"),
-                target_os = "freebsd",
-            ))]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             ConnectionMode::NonBlock(connection) => connection.fd.as_fd(),
 
             #[cfg(test)]
@@ -694,7 +630,7 @@ impl AsFd for FuseConnection {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -811,13 +747,7 @@ mod tests {
     }
 }
 
-#[cfg(all(
-    test,
-    any(
-        all(target_os = "linux", feature = "unprivileged"),
-        target_os = "freebsd"
-    )
-))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod nonblock_tests {
     use std::future::Future;
     use std::io::Write;
@@ -1136,7 +1066,7 @@ mod nonblock_tests {
         });
     }
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn nonblock_from_fd_or_unmount_cleans_up_on_error_only() {
         use std::io::Read;

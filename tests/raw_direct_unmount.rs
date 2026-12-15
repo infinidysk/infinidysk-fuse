@@ -4,14 +4,17 @@
     feature = "tokio-runtime",
     not(feature = "async-io-runtime")
 ))]
+use std::ffi::CString;
 use std::num::NonZeroU32;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use infinidysk_fuse::raw::MountHandle;
-use infinidysk_fuse::{MountOptions, Result, raw::prelude::*};
+use infinidysk_fuse::{FileType, Inode, MountOptions, Result, Timestamp, raw::prelude::*};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -240,5 +243,191 @@ fn cancelled_unmount_still_unmounts() {
         })
     });
     drop(handle);
+    watchdog("runtime drop", || drop(runtime));
+}
+
+fn open_dev_fuse_fd_count() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_link(entry.path()).is_ok_and(|target| target == Path::new("/dev/fuse"))
+        })
+        .count()
+}
+
+struct BusyDirectFs {
+    ready: Arc<Notify>,
+    destroy_calls: Arc<AtomicUsize>,
+    _dropped: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Filesystem for BusyDirectFs {
+    async fn init(&self, _: Request) -> Result<ReplyInit> {
+        Ok(ReplyInit::new(
+            NonZeroU32::new(16 * 1024).expect("16 KiB is non-zero"),
+        ))
+    }
+
+    async fn ready(&self, _: infinidysk_fuse::notify::Notify) {
+        self.ready.notify_one();
+    }
+
+    async fn destroy(&self, _: Request) {
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn getattr(&self, _: Request, inode: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
+        if inode != 1 {
+            return Err(libc::ENOENT.into());
+        }
+        let time = Timestamp::new(0, 0);
+        Ok(ReplyAttr {
+            ttl: Duration::ZERO,
+            attr: FileAttr {
+                ino: 1,
+                size: 0,
+                blocks: 0,
+                atime: time,
+                mtime: time,
+                ctime: time,
+                kind: FileType::Directory,
+                perm: 0o755,
+                nlink: 2,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                blksize: 4096,
+            },
+        })
+    }
+
+    async fn opendir(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
+        if inode == 1 {
+            Ok(ReplyOpen { fh: 1, flags: 0 })
+        } else {
+            Err(libc::ENOENT.into())
+        }
+    }
+
+    async fn releasedir(&self, _: Request, _: Inode, _: u64, _: u32) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "file-lock")]
+    async fn getlk(
+        &self,
+        _: Request,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u32,
+    ) -> Result<ReplyLock> {
+        Err(libc::ENOSYS.into())
+    }
+
+    #[cfg(feature = "file-lock")]
+    async fn setlk(
+        &self,
+        _: Request,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u32,
+        _: bool,
+    ) -> Result<()> {
+        Err(libc::ENOSYS.into())
+    }
+}
+
+#[test]
+#[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
+fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
+    if !can_mount() {
+        eprintln!("skipped: needs root and /dev/fuse");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(directory.path()).unwrap();
+    let runtime = one_blocking_thread();
+    let base_fuse_fds = open_dev_fuse_fd_count();
+
+    watchdog("direct busy drop closes /dev/fuse", || {
+        runtime.block_on(async {
+            let ready = Arc::new(Notify::new());
+            let destroy_calls = Arc::new(AtomicUsize::new(0));
+            let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+            let fs = BusyDirectFs {
+                ready: ready.clone(),
+                destroy_calls: destroy_calls.clone(),
+                _dropped: dropped_tx,
+            };
+
+            let mut options = MountOptions::default();
+            options.fs_name("infinidysk-fuse-direct-busy");
+            let mut handle = Session::new(options)
+                .mount(fs, &canonical)
+                .await
+                .expect("direct mount");
+            timeout(WAIT, ready.notified()).await.expect("direct ready");
+            assert_eq!(open_dev_fuse_fd_count(), base_fuse_fds + 1);
+
+            let open_path = canonical.clone();
+            let busy_dir = thread::spawn(move || std::fs::File::open(open_path))
+                .join()
+                .expect("open thread")
+                .expect("open root dir");
+
+            let err = timeout(WAIT, handle.unmount())
+                .await
+                .expect("busy unmount within timeout")
+                .expect_err("busy direct mount must refuse unmount");
+            assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+
+            drop(handle);
+            let _ = timeout(WAIT, dropped_rx)
+                .await
+                .expect("direct filesystem drops promptly");
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+
+            // With NonBlockFuseConnection, `/dev/fuse` closes immediately after drop-time EBUSY
+            // without waiting for a VFS access or process exit.
+            timeout(WAIT, async {
+                while open_dev_fuse_fd_count() > base_fuse_fds {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("/dev/fuse closes promptly after busy direct drop");
+            assert!(is_mounted(&canonical));
+
+            let stat_path = canonical.clone();
+            let err = thread::spawn(move || std::fs::metadata(stat_path))
+                .join()
+                .expect("stat thread")
+                .expect_err("disconnected mount must fail access");
+            assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
+
+            drop(busy_dir);
+            let c_path = CString::new(canonical.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            let rc =
+                unsafe { libc::umount2(c_path.as_ptr(), libc::UMOUNT_NOFOLLOW | libc::MNT_DETACH) };
+            assert_eq!(
+                rc,
+                0,
+                "cleanup umount2: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!is_mounted(&canonical));
+        });
+    });
     watchdog("runtime drop", || drop(runtime));
 }

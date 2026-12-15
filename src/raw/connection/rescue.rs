@@ -1,4 +1,4 @@
-//! Fallback driver-stall rescue watcher for Linux helper mounts and FreeBSD mounts under Tokio.
+//! Fallback driver-stall rescue watcher for Linux and FreeBSD mounts under Tokio.
 //!
 //! `NonBlockFuseConnection` keeps its hot read path on Tokio's `AsyncFd`, so streaming reads
 //! run inline on the worker with no cross-thread handoff. If a Tokio worker holding the I/O

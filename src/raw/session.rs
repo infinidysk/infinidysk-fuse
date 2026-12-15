@@ -1067,6 +1067,22 @@ fn spawn_abandoned_outcome_finish(
     }
 }
 
+/// Unmounts `mount_path` after direct `mount(2)` succeeded but post-mount connection setup
+/// failed. The caller closes `/dev/fuse` first, so this clears the disconnected mount.
+#[cfg(target_os = "linux")]
+fn unmount_after_failed_direct_setup(mount_path: &Path) {
+    if let Err(err) = mount::umount2(
+        mount_path,
+        mount::MntFlags::UMOUNT_NOFOLLOW | mount::MntFlags::MNT_DETACH,
+    ) {
+        warn!(
+            path = %mount_path.display(),
+            %err,
+            "unmount after failed direct connection setup failed"
+        );
+    }
+}
+
 /// Drives `fut` on the calling thread, without a runtime.
 pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     struct Unpark(std::thread::Thread);
@@ -2042,9 +2058,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
 
         let notify = Arc::new(async_notify::Notify::new());
-        let fuse_connection = FuseConnection::new(notify.clone())?;
+        let fuse_fd = FuseConnection::open_dev_fuse()?;
 
-        let fd = fuse_connection.as_fd().as_raw_fd();
+        let fd = fuse_fd.as_raw_fd();
 
         let options = self.mount_options.build(fd);
 
@@ -2067,6 +2083,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
             return Err(err.into());
         }
+
+        let cleanup_path = canonical_path.clone();
+        let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, notify.clone(), move || {
+            unmount_after_failed_direct_setup(&cleanup_path);
+        })
+        .await?;
 
         let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
             canonical_path.clone(),

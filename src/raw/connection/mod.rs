@@ -1,16 +1,18 @@
 use std::io;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::panic::AssertUnwindSafe;
 #[cfg(target_os = "macos")]
 use std::pin::pin;
 #[cfg(any(
-    target_os = "linux",
     target_os = "macos",
-    all(target_os = "freebsd", feature = "tokio-runtime"),
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "tokio-runtime"
+    ),
     test
 ))]
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(target_os = "macos")]
@@ -40,10 +42,7 @@ mod handoff;
 mod memory;
 #[cfg(all(
     feature = "tokio-runtime",
-    any(
-        all(target_os = "linux", feature = "unprivileged"),
-        target_os = "freebsd"
-    )
+    any(target_os = "linux", target_os = "freebsd")
 ))]
 mod rescue;
 #[cfg(feature = "tokio-runtime")]
@@ -83,9 +82,11 @@ impl BlockingReads {
 
     /// Registers a read, or returns `None` once closed so no read starts after shutdown.
     #[cfg(any(
-        target_os = "linux",
         target_os = "macos",
-        all(target_os = "freebsd", feature = "tokio-runtime")
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            feature = "tokio-runtime"
+        )
     ))]
     fn start(self: &Arc<Self>) -> Option<ReadGuard> {
         let mut state = self.state();
@@ -100,10 +101,7 @@ impl BlockingReads {
     /// already closed.
     #[cfg(all(
         feature = "tokio-runtime",
-        any(
-            all(target_os = "linux", feature = "unprivileged"),
-            target_os = "freebsd"
-        )
+        any(target_os = "linux", target_os = "freebsd")
     ))]
     fn on_close(&self, hook: impl Fn() + Send + Sync + 'static) {
         let already_closed = {
@@ -171,17 +169,21 @@ impl Drop for TestReadGuard {
 
 /// Owned by a blocking read closure; dropping it ends the read's registration.
 #[cfg(any(
-    target_os = "linux",
     target_os = "macos",
-    all(target_os = "freebsd", feature = "tokio-runtime")
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "tokio-runtime"
+    )
 ))]
 #[derive(Debug)]
 struct ReadGuard(Arc<BlockingReads>);
 
 #[cfg(any(
-    target_os = "linux",
     target_os = "macos",
-    all(target_os = "freebsd", feature = "tokio-runtime")
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "tokio-runtime"
+    )
 ))]
 impl Drop for ReadGuard {
     fn drop(&mut self) {
@@ -198,14 +200,14 @@ impl Drop for ReadGuard {
 }
 
 /// A value one thread hands to one async waiter.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub(crate) struct Slot<T> {
     value: Mutex<Option<T>>,
     filled: async_notify::Notify,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 impl<T> Default for Slot<T> {
     fn default() -> Self {
         Self {
@@ -215,7 +217,7 @@ impl<T> Default for Slot<T> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 impl<T> Slot<T> {
     pub(crate) fn put(&self, value: T) {
         *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
@@ -329,18 +331,18 @@ async fn combine_macos_handoff_error_with(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 type Job = Box<dyn FnOnce() + Send>;
 
 /// The thread that runs a blocking connection's device reads. A blocked read then never holds
 /// a runtime blocking-pool thread that `destroy` or other callbacks need.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct Reader {
     jobs: mpsc::Sender<Job>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 impl Reader {
     /// The thread exits once the connection drops this sender and the last job returns.
     fn new() -> io::Result<Self> {
@@ -372,11 +374,13 @@ impl Reader {
     }
 }
 
-/// Error a blocking read returns once its connection is shut down; dispatch treats it as the end.
+/// Error a blocking read or rescue registration returns once its connection is shut down.
 #[cfg(any(
-    target_os = "linux",
     target_os = "macos",
-    all(target_os = "freebsd", feature = "tokio-runtime")
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        feature = "tokio-runtime"
+    )
 ))]
 fn shut_down_error() -> io::Error {
     io::Error::from_raw_os_error(libc::ENODEV)
@@ -385,15 +389,17 @@ fn shut_down_error() -> io::Error {
 #[cfg(all(
     test,
     any(
-        target_os = "linux",
         target_os = "macos",
-        all(target_os = "freebsd", feature = "tokio-runtime")
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            feature = "tokio-runtime"
+        )
     )
 ))]
 pub(crate) mod test_util {
     use std::fs::File;
     use std::future::Future;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -410,7 +416,7 @@ pub(crate) mod test_util {
     }
 
     /// The bytes waiting on `file`, read without blocking.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn unread(file: File) -> Vec<u8> {
         let stream = UnixStream::from(OwnedFd::from(file));
         stream.set_nonblocking(true).expect("set nonblocking");
