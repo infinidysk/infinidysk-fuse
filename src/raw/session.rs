@@ -2164,8 +2164,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
     /// Mount the filesystem with root permission.
     ///
-    /// With `tokio-runtime`, the current Tokio runtime must have its I/O driver enabled
-    /// (`enable_io` / `enable_all`).
+    /// # Panics
+    ///
+    /// With `tokio-runtime`, panics before creating a mount if called outside a Tokio runtime or
+    /// on a Tokio runtime built without its I/O driver enabled (`enable_io` / `enable_all`).
     #[cfg(target_os = "linux")]
     pub async fn mount<P: AsRef<Path>>(mut self, fs: FS, mount_path: P) -> IoResult<MountHandle> {
         let mount_path = mount_path.as_ref();
