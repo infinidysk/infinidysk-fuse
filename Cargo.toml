@@ -46,7 +46,7 @@ version = "1.54"
 features = ["fs", "rt", "sync", "net", "macros", "process", "time"]
 optional = true
 
-# Linux unprivileged mounts and FreeBSD mounts watch `/dev/fuse` for Tokio driver stalls.
+# Linux and FreeBSD mounts watch `/dev/fuse` for Tokio driver stalls.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["event"] }
 

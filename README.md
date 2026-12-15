@@ -134,6 +134,10 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
 
 ## Session lifecycle and migration
 
+- **Tokio on Linux**: Direct `raw::Session::mount` and `path::Session::mount`
+  now require Tokio's I/O driver. If you build the runtime yourself, call
+  `enable_io()` or `enable_all()`. Without the driver, setup panics before
+  creating the mount.
 - **Mutable handle and retryable unmount**: `MountHandle` is `#[must_use]` and
   `MountHandle::unmount(&mut self)` borrows the handle instead of consuming it.
   If the OS refuses an unmount (for example with `EBUSY` while a file is open),
@@ -142,18 +146,31 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
   Cancelling a pending `unmount()` future does not abandon or duplicate an OS
   unmount attempt that has already started; calling `unmount()` again joins it.
 - **Explicit unmount before executor shutdown**: Dropping `MountHandle` only
-  signals the session owner to unmount on a best-effort basis without blocking
-  the dropping thread, and requires the owning executor to stay alive to finish
-  cleanly. Call `handle.unmount().await` before shutting down the runtime when
-  you need confirmed detach or error reporting.
+  signals the session owner to stop dispatch and attempt a non-lazy best-effort
+  unmount without blocking the dropping thread, and requires the owning
+  executor to stay alive to finish cleanly. Call `handle.unmount().await`
+  before shutting down the runtime when you need confirmed detach or error
+  reporting.
+- **Persistent `EBUSY` on Linux**: Before starting a new unmount attempt on
+  drop, the owner stops dispatch, calls `destroy` once if `init` succeeded,
+  and releases the filesystem. The filesystem can drop before OS cleanup
+  finishes. If a descriptor in another process or mount namespace keeps the
+  mount busy, the owner logs a warning and leaves it attached. Once the last
+  `/dev/fuse` descriptor closes, accesses fail with `ENOTCONN`. The mount
+  needs external cleanup. `Drop` never falls back to `MNT_DETACH` or
+  `fusermount3 -z`.
+- **Dropping during an unmount**: If a cancelled `unmount()` already started
+  an OS attempt, the owner waits up to two seconds after observing the drop
+  before requesting dispatch shutdown. The OS attempt can still be running.
+  The owner waits for its result before deciding whether to retry.
 - **Callback grace period**: During committed shutdown, new submissions from
   retained `Notify` clones are rejected with `ENODEV`. In-flight request
   handlers are given `MountOptions::callback_grace` (10 seconds by default;
   `Duration::ZERO` cancels immediately) while accepted notifications keep
   making progress, then remaining handlers are cancelled and joined, and any
   still-running notifications are waited on with a bounded drain before
-  `destroy` runs. The grace period applies only to filesystem callbacks, not
-  total shutdown time.
+  `destroy` runs. If the grace timer cannot start, cancellation begins
+  immediately. The grace period does not bound total shutdown time.
 
 ## Layers
 

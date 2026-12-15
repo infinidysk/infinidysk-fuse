@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::BorrowedFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 use std::process::ExitStatus;
@@ -171,6 +173,13 @@ impl OsMount {
         Self {
             inner: linux::LinuxMount::capture(canonical_path, pre_mount, fuse_fd, unprivileged),
         }
+    }
+
+    /// Verifies that the recorded Linux mount is still topmost at its path, closes `fuse_fd`,
+    /// and attempts a normal unmount in the calling thread's mount namespace.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rollback_failed_direct_mount(&self, fuse_fd: Arc<OwnedFd>) {
+        self.inner.rollback_failed_direct_mount(fuse_fd);
     }
 
     #[cfg(target_os = "freebsd")]
@@ -1308,6 +1317,7 @@ mod linux {
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use tracing::warn;
 
@@ -1456,6 +1466,33 @@ mod linux {
             let live = conn.upgrade_for_reprobe();
             let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
             self.probe(fuse_fd)
+        }
+
+        pub(super) fn rollback_failed_direct_mount(&self, fuse_fd: Arc<OwnedFd>) {
+            let probe = self.probe(Some(fuse_fd.as_fd()));
+            drop(fuse_fd);
+            match probe {
+                MountProbe::StillOurs => {
+                    // A lazy detach could also remove mounts below the verified mount.
+                    if let Err(err) =
+                        nix::mount::umount2(&self.path, nix::mount::MntFlags::UMOUNT_NOFOLLOW)
+                    {
+                        warn!(
+                            path = %self.path.display(),
+                            %err,
+                            "unmount after failed direct connection setup failed"
+                        );
+                    }
+                }
+                MountProbe::ConfirmedExternalUnmount => {}
+                MountProbe::Unknown { reason, .. } => {
+                    warn!(
+                        path = %self.path.display(),
+                        %reason,
+                        "skipping rollback unmount after failed direct setup; mount ownership could not be verified"
+                    );
+                }
+            }
         }
 
         pub(super) fn try_unmount(&self, mut conn: UnmountConnection) -> UnmountOutcome {

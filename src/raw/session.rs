@@ -68,11 +68,23 @@ use crate::{Errno, Inode, SetAttr};
 ///
 /// Call [`MountHandle::unmount`] to unmount explicitly while dispatch and notifications stay live.
 /// If the OS refuses the unmount (for example with `EBUSY`), dispatch keeps serving and you can
-/// retry [`MountHandle::unmount`] on the same handle.
+/// retry [`MountHandle::unmount`] on the same handle. On success the mount has detached,
+/// readers have exited, and the session has released its filesystem reference. The session
+/// calls `destroy` only if `init` succeeded.
 ///
-/// Dropping the handle signals the session owner to unmount on a best-effort basis without
-/// blocking the dropping thread. Explicit [`MountHandle::unmount`] before shutting down the
-/// owning runtime is recommended when you need to observe cleanup completion or errors.
+/// Dropping the handle signals the session owner to stop dispatch and attempt a non-lazy
+/// best-effort unmount without blocking the dropping thread. It never falls back to a lazy detach
+/// (`MNT_DETACH` / `fusermount3 -z`). Keep the runtime alive for teardown. The owner stops
+/// dispatch and releases the filesystem **before** starting a new drop-time unmount attempt.
+/// The filesystem can therefore drop while the mount is still attached.
+///
+/// If a cancelled [`MountHandle::unmount`] already started an OS attempt, the owner gives it
+/// up to two seconds after observing the drop before requesting dispatch shutdown. The attempt
+/// can still run after this deadline. A successful attempt prevents a second unmount.
+///
+/// On Linux, persistent `EBUSY` on drop leaves the mount attached. Once the last `/dev/fuse`
+/// descriptor closes, accesses fail with `ENOTCONN` until something else detaches the mount.
+/// Use [`MountHandle::unmount`] to observe cleanup completion or errors.
 #[must_use = "dropping a MountHandle starts unmounting the filesystem"]
 #[derive(Debug)]
 pub struct MountHandle {
@@ -677,6 +689,14 @@ impl RequestTasks {
 
     /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether any panicked.
     async fn settle(&mut self, grace: Duration) -> bool {
+        self.settle_with_deadline(grace, grace_expired(grace)).await
+    }
+
+    async fn settle_with_deadline(
+        &mut self,
+        grace: Duration,
+        deadline: impl Future<Output = ()>,
+    ) -> bool {
         self.running.retain(|(task, _)| !task.is_finished());
         if self.running.is_empty() {
             return self.panicked();
@@ -693,7 +713,7 @@ impl RequestTasks {
 
         let drained = {
             let join_all = pin!(self.join_all());
-            let expired = pin!(grace_expired(grace));
+            let expired = pin!(deadline);
             matches!(future::select(join_all, expired).await, Either::Left(_))
         };
 
@@ -709,12 +729,18 @@ impl RequestTasks {
     }
 }
 
-/// Completes after `grace`. A cancellable thread, not a runtime timer, because the runtime may
-/// have timers disabled.
+/// Completes after `grace`, or immediately if the timer thread cannot start so shutdown still
+/// cancels remaining request handlers instead of waiting without a deadline.
 async fn grace_expired(grace: Duration) {
-    if let Err(err) = cancellable_thread_deadline("fuse-shutdown-grace", grace).await {
-        warn!(%err, "no shutdown timer, waiting for request handlers without a deadline");
-        future::pending().await
+    grace_expired_from(cancellable_thread_deadline("fuse-shutdown-grace", grace)).await;
+}
+
+async fn grace_expired_from(deadline: impl Future<Output = IoResult<()>>) {
+    if let Err(err) = deadline.await {
+        warn!(
+            %err,
+            "no shutdown timer, cancelling remaining request handlers immediately"
+        );
     }
 }
 
@@ -741,6 +767,11 @@ fn session_result(result: Result<SessionExit, task::JoinError>) -> SessionExit {
 
 /// How long teardown waits, after the unmount, for blocking reads to return.
 const READER_EXIT: Duration = Duration::from_secs(10);
+
+/// How long `Drop` gives an already-running explicit unmount attempt to return before stopping
+/// dispatch anyway. Keeps `/dev/fuse` live for fast `EBUSY` follow-up ownership probes while
+/// bounding `destroy` and final filesystem drop behind a blocked unmount thread.
+const IN_FLIGHT_DROP_GRACE: Duration = Duration::from_secs(2);
 
 /// How long macOS teardown waits for the eager mount-identity capture task to finish.
 #[cfg(target_os = "macos")]
@@ -1067,6 +1098,39 @@ fn spawn_abandoned_outcome_finish(
     }
 }
 
+/// Unwind-safe rollback guard for direct Linux `mount(2)`. On error or panic before `disarm`,
+/// verifies ownership in the calling thread's mount namespace, closes `/dev/fuse`, and detaches
+/// only if the newly created mount is still ours.
+#[cfg(target_os = "linux")]
+struct DirectMountRollback {
+    state: Option<(OsMount, Arc<std::os::fd::OwnedFd>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectMountRollback {
+    fn new(os_mount: OsMount, fuse_fd: Arc<std::os::fd::OwnedFd>) -> Self {
+        Self {
+            state: Some((os_mount, fuse_fd)),
+        }
+    }
+
+    fn disarm(mut self) -> OsMount {
+        self.state
+            .take()
+            .expect("rollback guard is constructed with Some and disarm consumes self")
+            .0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirectMountRollback {
+    fn drop(&mut self) {
+        if let Some((os_mount, fuse_fd)) = self.state.take() {
+            os_mount.rollback_failed_direct_mount(fuse_fd);
+        }
+    }
+}
+
 /// Drives `fut` on the calling thread, without a runtime.
 pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     struct Unpark(std::thread::Thread);
@@ -1126,6 +1190,23 @@ async fn reads_exited_within(reads: &BlockingReads, limit: Duration) -> IoResult
     }
 }
 
+/// Completes after `grace`, or immediately if the timer thread cannot start so a dropped handle
+/// does not wait forever behind a stuck unmount attempt.
+async fn in_flight_drop_deadline(grace: Duration) {
+    if grace.is_zero() {
+        return;
+    }
+    if let Err(err) = cancellable_thread_deadline("fuse-drop-grace", grace).await {
+        warn!(%err, "no drop grace timer, stopping dispatch immediately");
+    }
+}
+
+enum InFlightDropWait {
+    DispatchExited(SessionExit),
+    UnmountDone,
+    GraceExpired,
+}
+
 /// Owns session lifecycle and serializes OS unmount attempts while dispatch stays live.
 #[derive(Debug)]
 struct SessionOwner {
@@ -1135,6 +1216,7 @@ struct SessionOwner {
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
     reader_exit_timeout: Duration,
+    in_flight_drop_grace: Duration,
     mount_target: Option<MountTarget>,
     unmount_done: Arc<async_notify::Notify>,
     in_flight_gen: Option<u64>,
@@ -1242,13 +1324,63 @@ impl SessionOwner {
                 // An unmount attempt is already in flight. Release any drop-captured strong
                 // handle so it cannot delay `/dev/fuse` close while dispatch finishes; the worker
                 // already carries its own `Live::probe` handle across the ownership probe.
-                let mut state = self.control.lock_state();
-                if state.dropped {
-                    let _ = state.drop_live_connection.take();
+                let dropped = {
+                    let mut state = self.control.lock_state();
+                    if state.dropped {
+                        let _ = state.drop_live_connection.take();
+                    }
+                    state.dropped
+                };
+                if dropped && self.dispatch.is_some() {
+                    self.wait_in_flight_on_drop().await;
+                    continue;
                 }
             }
 
             self.wait_for_event().await;
+        }
+    }
+
+    /// Gives an in-flight explicit unmount attempt a short grace window after `MountHandle::drop`
+    /// so fast refusals (`EBUSY`) keep `/dev/fuse` open for the follow-up drop ownership probe,
+    /// while a blocked unmount thread cannot delay `destroy` or final filesystem drop forever.
+    async fn wait_in_flight_on_drop(&mut self) {
+        if self.control.lock_state().in_flight_result.is_some() {
+            return;
+        }
+        let outcome = {
+            let Some(dispatch) = self.dispatch.as_mut() else {
+                return;
+            };
+            let control = &self.control;
+            let unmount_done = &self.unmount_done;
+            let done = pin!(async {
+                while control.lock_state().in_flight_result.is_none() {
+                    unmount_done.notified().await;
+                }
+            });
+            let deadline = pin!(in_flight_drop_deadline(self.in_flight_drop_grace));
+            let wait = pin!(future::select(done, deadline));
+            match future::select(dispatch, wait).await {
+                Either::Left((res, _)) => InFlightDropWait::DispatchExited(session_result(res)),
+                Either::Right((Either::Left(_), _)) => InFlightDropWait::UnmountDone,
+                Either::Right((Either::Right(_), _)) => InFlightDropWait::GraceExpired,
+            }
+        };
+
+        match outcome {
+            InFlightDropWait::DispatchExited(res) => {
+                self.dispatch = None;
+                self.record_dispatch_result(res);
+            }
+            InFlightDropWait::UnmountDone => {}
+            InFlightDropWait::GraceExpired => {
+                if self.control.lock_state().in_flight_result.is_some() {
+                    return;
+                }
+                warn!("in-flight unmount did not finish after handle drop; stopping dispatch");
+                self.stop_dispatch().await;
+            }
         }
     }
 
@@ -2032,19 +2164,26 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         Ok(self.start_handle(mount_target, connection_weak, notify, reads))
     }
 
-    /// mount the filesystem with root permission.
+    /// Mount the filesystem with root permission.
+    ///
+    /// # Panics
+    ///
+    /// With `tokio-runtime`, panics before creating a mount if called outside a Tokio runtime or
+    /// on a Tokio runtime built without its I/O driver enabled (`enable_io` / `enable_all`).
     #[cfg(target_os = "linux")]
     pub async fn mount<P: AsRef<Path>>(mut self, fs: FS, mount_path: P) -> IoResult<MountHandle> {
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
+        let fuse_fd = Arc::new(FuseConnection::open_dev_fuse()?);
+        // Keep the device open during both checks. Otherwise the preflight can use a
+        // descriptor that the device takes away from fdinfo capture or the rescue watcher.
+        FuseConnection::ensure_io_driver()?;
         let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
-
         let notify = Arc::new(async_notify::Notify::new());
-        let fuse_connection = FuseConnection::new(notify.clone())?;
 
-        let fd = fuse_connection.as_fd().as_raw_fd();
+        let fd = fuse_fd.as_raw_fd();
 
         let options = self.mount_options.build(fd);
 
@@ -2068,12 +2207,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             return Err(err.into());
         }
 
-        let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
-            canonical_path.clone(),
-            pre_mount,
-            fuse_connection.as_fd(),
-            false,
-        )));
+        let os_mount =
+            OsMount::capture_linux(canonical_path.clone(), pre_mount, fuse_fd.as_fd(), false);
+        let rollback = DirectMountRollback::new(os_mount, fuse_fd.clone());
+        let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, notify.clone())?;
+        let mount_target = MountTarget::Os(Box::new(rollback.disarm()));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
         let connection_weak = Arc::downgrade(&connection);
@@ -2166,6 +2304,25 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         reads: Arc<BlockingReads>,
         reader_exit_timeout: Duration,
     ) -> MountHandle {
+        self.start_handle_with_timeouts(
+            mount_target,
+            connection,
+            destroy_notify,
+            reads,
+            reader_exit_timeout,
+            IN_FLIGHT_DROP_GRACE,
+        )
+    }
+
+    fn start_handle_with_timeouts(
+        self,
+        mount_target: MountTarget,
+        connection: Weak<FuseConnection>,
+        destroy_notify: Arc<async_notify::Notify>,
+        reads: Arc<BlockingReads>,
+        reader_exit_timeout: Duration,
+        in_flight_drop_grace: Duration,
+    ) -> MountHandle {
         let dispatch = self.start();
         let control = Arc::new(OwnerControl::default());
         let owner = SessionOwner {
@@ -2175,6 +2332,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             destroy_notify,
             reads,
             reader_exit_timeout,
+            in_flight_drop_grace,
             mount_target: Some(mount_target),
             unmount_done: Arc::new(async_notify::Notify::new()),
             in_flight_gen: None,

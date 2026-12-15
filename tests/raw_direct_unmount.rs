@@ -1,29 +1,41 @@
-//! Opt-in Linux checks that a root `Session::mount` tears down while its blocking read waits.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime")
-))]
+//! Opt-in Linux teardown checks for direct `Session::mount` on both runtimes.
+#![cfg(target_os = "linux")]
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(feature = "tokio-runtime")]
 use infinidysk_fuse::raw::MountHandle;
-use infinidysk_fuse::{MountOptions, Result, raw::prelude::*};
+use infinidysk_fuse::{FileType, Inode, MountOptions, Result, Timestamp, raw::prelude::*};
+use nix::mount::{MntFlags, umount2};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
+mod common;
+use common::is_mounted;
+
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Serializes tests in this binary so process-wide `/proc/self/fd` counts and mount teardown
+/// watchdogs do not interfere across concurrent tests.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serialize() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Accepts INIT and nothing else. `destroy` needs the blocking pool, and waits for `hold` if set.
+#[cfg(feature = "tokio-runtime")]
 #[derive(Default)]
 struct Idle {
     hold: Option<Arc<Notify>>,
 }
 
+#[cfg(feature = "tokio-runtime")]
 impl Filesystem for Idle {
     async fn init(&self, _: Request) -> Result<ReplyInit> {
         Ok(ReplyInit::new(
@@ -72,17 +84,7 @@ impl Filesystem for Idle {
 
 /// A direct mount needs root and the FUSE device.
 fn can_mount() -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    root && Path::new("/dev/fuse").exists()
-}
-
-fn is_mounted(path: &Path) -> bool {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    let path = path.to_str().unwrap();
-    mountinfo
-        .lines()
-        .any(|line| line.split(' ').nth(4) == Some(path))
+    nix::unistd::geteuid().is_root() && Path::new("/dev/fuse").exists()
 }
 
 /// One blocking thread, so anything that holds it during teardown starves `destroy`.
@@ -114,6 +116,7 @@ fn watchdog<T>(what: &'static str, f: impl FnOnce() -> T) -> T {
 }
 
 /// Mounts `fs` and returns once a lookup round trip shows dispatch runs.
+#[cfg(feature = "tokio-runtime")]
 async fn mount_idle(fs: Idle, path: &Path) -> MountHandle {
     let mut options = MountOptions::default();
     options.fs_name("infinidysk-fuse-direct-unmount-test");
@@ -131,9 +134,11 @@ async fn mount_idle(fs: Idle, path: &Path) -> MountHandle {
     handle
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -151,9 +156,11 @@ fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
     watchdog("runtime drop", || drop(runtime));
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_the_handle_unmounts_and_the_runtime_drops_with_one_blocking_thread() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -177,15 +184,18 @@ fn dropping_the_handle_unmounts_and_the_runtime_drops_with_one_blocking_thread()
 }
 
 /// Waits on a plain thread until `path` is no longer mounted.
+#[cfg(feature = "tokio-runtime")]
 fn wait_unmounted(path: &Path) {
     while is_mounted(path) {
         thread::sleep(Duration::from_millis(20));
     }
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_the_handle_and_then_the_runtime_still_unmounts() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -205,9 +215,11 @@ fn dropping_the_handle_and_then_the_runtime_still_unmounts() {
     });
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn cancelled_unmount_still_unmounts() {
+    let _serial = serialize();
     if !can_mount() {
         eprintln!("skipped: needs root and /dev/fuse");
         return;
@@ -240,5 +252,204 @@ fn cancelled_unmount_still_unmounts() {
         })
     });
     drop(handle);
+    watchdog("runtime drop", || drop(runtime));
+}
+
+fn open_dev_fuse_fd_count() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_link(entry.path()).is_ok_and(|target| target == Path::new("/dev/fuse"))
+        })
+        .count()
+}
+
+#[cfg(feature = "tokio-runtime")]
+#[test]
+#[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
+fn disabled_io_driver_panics_without_leaving_a_mount() {
+    let _serial = serialize();
+    if !can_mount() {
+        eprintln!("skipped: needs root and /dev/fuse");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let before = open_dev_fuse_fd_count();
+    let result = std::panic::catch_unwind(|| {
+        runtime.block_on(Session::new(MountOptions::default()).mount(Idle::default(), &path))
+    });
+    assert!(result.is_err(), "mount requires the Tokio I/O driver");
+    assert!(!is_mounted(&path));
+    assert_eq!(open_dev_fuse_fd_count(), before);
+}
+
+struct BusyDirectFs {
+    ready: Arc<Notify>,
+    destroy_calls: Arc<AtomicUsize>,
+    _dropped: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Filesystem for BusyDirectFs {
+    async fn init(&self, _: Request) -> Result<ReplyInit> {
+        Ok(ReplyInit::new(
+            NonZeroU32::new(16 * 1024).expect("16 KiB is non-zero"),
+        ))
+    }
+
+    async fn ready(&self, _: infinidysk_fuse::notify::Notify) {
+        self.ready.notify_one();
+    }
+
+    async fn destroy(&self, _: Request) {
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn getattr(&self, _: Request, inode: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
+        if inode != 1 {
+            return Err(libc::ENOENT.into());
+        }
+        let time = Timestamp::new(0, 0);
+        Ok(ReplyAttr {
+            ttl: Duration::ZERO,
+            attr: FileAttr {
+                ino: 1,
+                size: 0,
+                blocks: 0,
+                atime: time,
+                mtime: time,
+                ctime: time,
+                kind: FileType::Directory,
+                perm: 0o755,
+                nlink: 2,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                blksize: 4096,
+            },
+        })
+    }
+
+    async fn opendir(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
+        if inode == 1 {
+            Ok(ReplyOpen { fh: 1, flags: 0 })
+        } else {
+            Err(libc::ENOENT.into())
+        }
+    }
+
+    async fn releasedir(&self, _: Request, _: Inode, _: u64, _: u32) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "file-lock")]
+    async fn getlk(
+        &self,
+        _: Request,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u32,
+    ) -> Result<ReplyLock> {
+        Err(libc::ENOSYS.into())
+    }
+
+    #[cfg(feature = "file-lock")]
+    async fn setlk(
+        &self,
+        _: Request,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u32,
+        _: u32,
+        _: bool,
+    ) -> Result<()> {
+        Err(libc::ENOSYS.into())
+    }
+}
+
+#[test]
+#[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
+fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
+    let _serial = serialize();
+    if !can_mount() {
+        eprintln!("skipped: needs root and /dev/fuse");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let canonical = std::fs::canonicalize(directory.path()).unwrap();
+    let runtime = one_blocking_thread();
+    let base_fuse_fds = open_dev_fuse_fd_count();
+
+    watchdog("direct busy drop closes /dev/fuse", || {
+        runtime.block_on(async {
+            let ready = Arc::new(Notify::new());
+            let destroy_calls = Arc::new(AtomicUsize::new(0));
+            let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+            let fs = BusyDirectFs {
+                ready: ready.clone(),
+                destroy_calls: destroy_calls.clone(),
+                _dropped: dropped_tx,
+            };
+
+            let mut options = MountOptions::default();
+            options.fs_name("infinidysk-fuse-direct-busy");
+            let mut handle = Session::new(options)
+                .mount(fs, &canonical)
+                .await
+                .expect("direct mount");
+            timeout(WAIT, ready.notified()).await.expect("direct ready");
+            assert_eq!(open_dev_fuse_fd_count(), base_fuse_fds + 1);
+
+            let open_path = canonical.clone();
+            let busy_dir = thread::spawn(move || std::fs::File::open(open_path))
+                .join()
+                .expect("open thread")
+                .expect("open root dir");
+
+            let err = timeout(WAIT, handle.unmount())
+                .await
+                .expect("busy unmount within timeout")
+                .expect_err("busy direct mount must refuse unmount");
+            assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+
+            drop(handle);
+            let _ = timeout(WAIT, dropped_rx)
+                .await
+                .expect("direct filesystem drops promptly");
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+
+            // With NonBlockFuseConnection, `/dev/fuse` closes immediately after drop-time EBUSY
+            // without waiting for a VFS access or process exit.
+            timeout(WAIT, async {
+                while open_dev_fuse_fd_count() > base_fuse_fds {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("/dev/fuse closes promptly after busy direct drop");
+            assert!(is_mounted(&canonical));
+
+            let stat_path = canonical.clone();
+            let err = thread::spawn(move || std::fs::metadata(stat_path))
+                .join()
+                .expect("stat thread")
+                .expect_err("disconnected mount must fail access");
+            assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
+
+            drop(busy_dir);
+            umount2(&canonical, MntFlags::UMOUNT_NOFOLLOW).expect("clean up disconnected mount");
+            assert!(!is_mounted(&canonical));
+        });
+    });
     watchdog("runtime drop", || drop(runtime));
 }

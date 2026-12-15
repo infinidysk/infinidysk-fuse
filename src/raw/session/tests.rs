@@ -14,7 +14,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use zerocopy::IntoBytes;
 
-use super::{MountHandle, Session, parse_batch_forget_entries};
+use super::{
+    MountHandle, READER_EXIT, RequestTasks, Session, grace_expired_from, parse_batch_forget_entries,
+};
 use crate::notify::Notify;
 use crate::raw::abi::*;
 use crate::raw::connection::{FuseConnection, KernelSide};
@@ -2091,6 +2093,172 @@ async fn dropping_handle_on_busy_refusal_commits_shutdown_and_runs_destroy_once(
         1,
         "destroy must run exactly once on drop refusal"
     );
+}
+
+#[tokio::test]
+async fn dropping_handle_while_unmount_stuck_stops_dispatch_and_drops_fs_after_grace() {
+    struct DropTrackedFs {
+        inner: Arc<TestFs>,
+        _dropped: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl Filesystem for DropTrackedFs {
+        async fn init(&self, req: Request) -> Result<ReplyInit> {
+            self.inner.init(req).await
+        }
+
+        async fn ready(&self, notify: Notify) {
+            self.inner.ready(notify).await;
+        }
+
+        async fn destroy(&self, req: Request) {
+            self.inner.destroy(req).await;
+        }
+
+        #[cfg(feature = "file-lock")]
+        async fn getlk(
+            &self,
+            req: Request,
+            inode: Inode,
+            fh: u64,
+            lock_owner: u64,
+            start: u64,
+            end: u64,
+            r#type: u32,
+            pid: u32,
+        ) -> Result<ReplyLock> {
+            self.inner
+                .getlk(req, inode, fh, lock_owner, start, end, r#type, pid)
+                .await
+        }
+
+        #[cfg(feature = "file-lock")]
+        async fn setlk(
+            &self,
+            req: Request,
+            inode: Inode,
+            fh: u64,
+            lock_owner: u64,
+            start: u64,
+            end: u64,
+            r#type: u32,
+            pid: u32,
+            block: bool,
+        ) -> Result<()> {
+            self.inner
+                .setlk(req, inode, fh, lock_owner, start, end, r#type, pid, block)
+                .await
+        }
+    }
+
+    // 1. Stuck in-flight unmount that eventually returns Unmounted: destroy and final FS drop
+    // complete after in_flight_drop_grace while unmount is still blocked, and destroy runs once.
+    for (outcomes, expected_gen, expected_calls) in [
+        (vec![UnmountOutcome::Unmounted], 1u64, 1usize),
+        (
+            vec![
+                UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+                UnmountOutcome::Unmounted,
+            ],
+            2u64,
+            2usize,
+        ),
+    ] {
+        let (mount, release) = GatedMount::new(outcomes);
+        let (connection, mut kernel) = FuseConnection::memory();
+        let fs = Arc::new(TestFs::default());
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let reads = connection.blocking_reads();
+        let destroy_notify = connection.unmount_notify();
+        let connection = Arc::new(connection);
+        let connection_weak = Arc::downgrade(&connection);
+        let mut session = Session::new(MountOptions::default());
+        session.fuse_connection = Some(connection);
+        session.filesystem = Some(Arc::new(DropTrackedFs {
+            inner: fs.clone(),
+            _dropped: dropped_tx,
+        }));
+        let mut handle = session.start_handle_with_timeouts(
+            MountTarget::Mock(mount.clone()),
+            connection_weak,
+            destroy_notify,
+            reads,
+            READER_EXIT,
+            Duration::from_millis(50),
+        );
+        let control = handle.control.clone();
+        init_reply(&mut kernel).await;
+
+        {
+            let entered = mount.entered.notified();
+            let unmount = handle.unmount();
+            tokio::pin!(entered);
+            tokio::pin!(unmount);
+            tokio::select! {
+                _ = &mut entered => {}
+                res = &mut unmount => panic!("gated unmount finished early: {res:?}"),
+                _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+            }
+        }
+
+        // Drop the handle while GatedMount stays blocked.
+        drop(handle);
+
+        // Both destroy and final FS drop must complete before GatedMount is released.
+        wait_destroyed(&fs).await;
+        let _ = timeout(WAIT, dropped_rx).await.expect(
+            "filesystem must drop after in-flight drop grace even while unmount is blocked",
+        );
+        assert_eq!(
+            fs.events().iter().filter(|&&e| e == "destroy").count(),
+            1,
+            "destroy must run once when in-flight drop grace expires"
+        );
+
+        // Now release the blocked unmount and confirm shutdown finishes without running destroy again.
+        release.send(()).expect("release gated unmount");
+        wait_owner_committed(&control, expected_gen).await;
+        assert_eq!(mount.calls(), expected_calls);
+        assert_eq!(
+            fs.events().iter().filter(|&&e| e == "destroy").count(),
+            1,
+            "destroy must still have run only once after the blocked unmount returns"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
+    let (connection, mut kernel) = FuseConnection::memory();
+    let mut tasks = RequestTasks::new(Arc::new(connection));
+    let entered = Arc::new(Signal::new());
+    let entered_tx = entered.clone();
+    tasks.spawn(Some(42), tracing::Span::none(), async move {
+        entered_tx.notify_one();
+        std::future::pending::<()>().await;
+    });
+    timeout(WAIT, entered.notified())
+        .await
+        .expect("handler entered within timeout");
+
+    let panicked = timeout(
+        WAIT,
+        tasks.settle_with_deadline(
+            Duration::from_secs(60),
+            grace_expired_from(async {
+                Err(std::io::Error::other("simulated thread spawn failure"))
+            }),
+        ),
+    )
+    .await
+    .expect("settle must not wait forever when the grace timer cannot start");
+    assert!(!panicked);
+
+    let reply = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("EINTR reply within timeout")
+        .expect("reply channel remains open");
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EINTR, 42));
 }
 
 #[tokio::test]

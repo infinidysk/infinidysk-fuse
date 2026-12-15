@@ -55,12 +55,18 @@ impl Session {
             .await
     }
 
-    /// mount the filesystem with root permission.
+    /// Mount the filesystem with root permission.
     ///
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
     /// [`MountOptions::export_support`] is enabled, which the path layer does not support.
+    ///
+    /// # Panics
+    ///
+    /// With `tokio-runtime`, panics if called outside a Tokio runtime or on a Tokio runtime built
+    /// without its I/O driver enabled (`enable_io` / `enable_all`). On Linux, this check runs
+    /// before creating the mount.
     pub async fn mount<P, FS>(self, fs: FS, mount_path: P) -> io::Result<raw::MountHandle>
     where
         P: AsRef<Path>,
