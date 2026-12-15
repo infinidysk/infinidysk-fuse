@@ -1512,20 +1512,18 @@ impl Drop for SharedParentMount {
     }
 }
 
-struct PeerIo {
-    stdin: std::process::ChildStdin,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
-}
-
 struct PeerNamespaceDirHolder {
     child: std::process::Child,
-    io: Option<PeerIo>,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
 }
 
 impl PeerNamespaceDirHolder {
     async fn spawn(mnt: &Path) -> Self {
-        use std::io::BufRead;
+        use std::os::fd::AsFd;
         use std::process::{Command, Stdio};
+
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
         let script = r#"
 set -e
@@ -1569,54 +1567,63 @@ done
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn peer namespace helper");
-        let io = PeerIo {
-            stdin: child.stdin.take().expect("peer stdin"),
-            stdout: std::io::BufReader::new(child.stdout.take().expect("peer stdout")),
+        let stdin = child.stdin.take().expect("peer stdin");
+        let stdout = child.stdout.take().expect("peer stdout");
+        let flags = OFlag::from_bits_truncate(
+            fcntl(stdout.as_fd(), FcntlArg::F_GETFL).expect("get peer stdout flags"),
+        );
+        fcntl(stdout.as_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+            .expect("set peer stdout nonblocking");
+
+        let mut holder = Self {
+            child,
+            stdin,
+            stdout,
         };
-        let mut holder = Self { child, io: None };
-        let read_start = tokio::task::spawn_blocking(move || {
-            let mut io = io;
-            let mut line = String::new();
-            io.stdout.read_line(&mut line).expect("peer start line");
-            (io, line)
-        });
-        let (io, line) = match timeout(WAIT, read_start).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => panic!("peer start reader failed: {err}"),
-            Err(_) => {
-                let _ = holder.child.kill();
-                let _ = holder.child.wait();
-                panic!("peer namespace helper did not print STARTED within {WAIT:?}");
-            }
-        };
-        assert_eq!(line.trim(), "STARTED");
-        holder.io = Some(io);
+        assert_eq!(
+            holder.read_line_bounded("waiting for STARTED").await,
+            "STARTED"
+        );
         holder
     }
 
-    async fn send_and_read(&mut self, cmd: &str) -> String {
-        use std::io::{BufRead, Write};
+    async fn read_line_bounded(&mut self, what: &str) -> String {
+        use std::io::Read;
 
-        let mut io = self.io.take().expect("peer io available");
-        let cmd_owned = cmd.to_owned();
-        let exchange = tokio::task::spawn_blocking(move || {
-            writeln!(io.stdin, "{cmd_owned}").expect("write peer command");
-            io.stdin.flush().expect("flush peer stdin");
-            let mut line = String::new();
-            io.stdout.read_line(&mut line).expect("read peer reply");
-            (io, line)
-        });
-        let (io, line) = match timeout(WAIT, exchange).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => panic!("peer exchange for {cmd} failed: {err}"),
-            Err(_) => {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                panic!("peer namespace helper timed out handling {cmd} within {WAIT:?}");
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stdout.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    buf.push(byte[0]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "peer namespace helper timed out {what} within {WAIT:?}"
+                    );
+                    sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("read peer stdout while {what}: {err}"),
             }
-        };
-        self.io = Some(io);
-        line.trim().to_owned()
+        }
+        String::from_utf8(buf)
+            .expect("peer stdout UTF-8")
+            .trim()
+            .to_owned()
+    }
+
+    async fn send_and_read(&mut self, cmd: &str) -> String {
+        use std::io::Write;
+
+        writeln!(self.stdin, "{cmd}").expect("write peer command");
+        self.stdin.flush().expect("flush peer stdin");
+        self.read_line_bounded(&format!("handling {cmd}")).await
     }
 
     async fn open_dir(&mut self) {
@@ -1633,13 +1640,38 @@ done
 
     async fn exit(mut self) {
         assert_eq!(self.send_and_read("EXIT").await, "EXITED");
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if tokio::time::Instant::now() < deadline => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                Ok(None) => {
+                    let _ = self.child.kill();
+                    panic!("peer namespace helper did not exit within {WAIT:?}");
+                }
+                Err(err) => panic!("wait for peer namespace helper: {err}"),
+            }
+        }
     }
 }
 
 impl Drop for PeerNamespaceDirHolder {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Bound reaping so a child still waiting in the kernel on a FUSE request cannot block
+        // unwinding before the handle teardown closes `/dev/fuse`.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
