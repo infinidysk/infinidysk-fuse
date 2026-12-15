@@ -102,7 +102,8 @@ impl FuseConnection {
 
     /// Verifies that the current Tokio runtime has its I/O driver enabled before `mount(2)`
     /// creates a kernel mount. Panics before mounting if the runtime was built without
-    /// `enable_io`, matching `mount_with_unprivileged` and FreeBSD `mount`.
+    /// `enable_io`. The pair also checks that two more descriptors are available for the
+    /// rescue watcher's epoll and eventfd. Another thread can still consume them later.
     #[cfg(target_os = "linux")]
     pub(crate) fn ensure_io_driver() -> io::Result<()> {
         let _ = tokio::net::UnixStream::pair()?;

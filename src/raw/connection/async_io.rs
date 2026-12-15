@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::env;
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+use std::ffi::OsString;
 #[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -13,13 +15,13 @@ use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::OwnedFd;
-use std::pin::pin;
-use std::sync::Arc;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
 ))]
-use std::{ffi::OsString, path::Path};
+use std::path::Path;
+use std::pin::pin;
+use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use async_io::Async;
@@ -31,8 +33,6 @@ use async_notify::Notify;
 ))]
 use async_process::Command;
 use futures_util::{FutureExt, select};
-#[cfg(target_os = "macos")]
-use futures_util::{join, try_join};
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
@@ -457,21 +457,14 @@ impl NonBlockFuseConnection {
             return Err(io::Error::other("fusermount run failed"));
         }
 
-        let fd = {
-            let binary_path = binary_path.clone();
-            let mount_path = mount_path.clone();
-            async_global_executor::spawn_blocking(move || {
-                handoff::recv_fd(our_end).inspect_err(|_| {
-                    handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
-                })
+        let fd = async_global_executor::spawn_blocking(move || {
+            handoff::recv_fd(our_end).inspect_err(|_| {
+                handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
             })
-            .await?
-        };
-
-        Self::from_fd_or_unmount(fd, move || {
-            handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
         })
-        .await
+        .await?;
+
+        Self::from_shared_fd(Arc::new(fd))
     }
 
     #[cfg(target_os = "linux")]
@@ -480,22 +473,6 @@ impl NonBlockFuseConnection {
             fd: Async::new(fd)?,
             read: Mutex::new(()),
         })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    async fn from_fd_or_unmount(
-        fd: OwnedFd,
-        unmount: impl FnOnce() + Send + 'static,
-    ) -> io::Result<Self> {
-        match Self::from_shared_fd(Arc::new(fd)) {
-            Ok(connection) => Ok(connection),
-            Err(err) => {
-                // `fd` was moved into `Async::new` and dropped on error, so the device is closed
-                // before unmounting the helper's mount.
-                async_global_executor::spawn_blocking(unmount).await;
-                Err(err)
-            }
-        }
     }
 
     async fn read_vectored<T: DerefMut<Target = [u8]> + Send + 'static>(

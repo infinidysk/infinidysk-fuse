@@ -76,7 +76,7 @@ impl RescueShared {
     }
 }
 
-/// Watches one non-blocking `/dev/fuse` descriptor on Linux helper mounts or FreeBSD mounts for
+/// Watches one non-blocking `/dev/fuse` descriptor on Linux or FreeBSD for
 /// Tokio I/O-driver stalls.
 pub(super) struct DriverRescue {
     shared: Arc<RescueShared>,

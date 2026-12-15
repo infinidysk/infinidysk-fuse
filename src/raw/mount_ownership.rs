@@ -176,8 +176,7 @@ impl OsMount {
     }
 
     /// Verifies that the recorded Linux mount is still topmost at its path, closes `fuse_fd`,
-    /// and lazily detaches it on the calling thread (in its mount namespace). Skips detachment
-    /// when ownership is externally unmounted or ambiguous.
+    /// and attempts a normal unmount in the calling thread's mount namespace.
     #[cfg(target_os = "linux")]
     pub(crate) fn rollback_failed_direct_mount(&self, fuse_fd: Arc<OwnedFd>) {
         self.inner.rollback_failed_direct_mount(fuse_fd);
@@ -1474,10 +1473,10 @@ mod linux {
             drop(fuse_fd);
             match probe {
                 MountProbe::StillOurs => {
-                    if let Err(err) = nix::mount::umount2(
-                        &self.path,
-                        nix::mount::MntFlags::UMOUNT_NOFOLLOW | nix::mount::MntFlags::MNT_DETACH,
-                    ) {
+                    // A lazy detach could also remove mounts below the verified mount.
+                    if let Err(err) =
+                        nix::mount::umount2(&self.path, nix::mount::MntFlags::UMOUNT_NOFOLLOW)
+                    {
                         warn!(
                             path = %self.path.display(),
                             %err,
