@@ -580,6 +580,8 @@ struct ProbeFs {
     destroy_calls: Arc<AtomicUsize>,
     notifier: Arc<Mutex<Option<infinidysk_fuse::notify::Notify>>>,
     entry_ttl: Duration,
+    /// Dropped last when the session releases its final `Arc<ProbeFs>`.
+    _dropped: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Default for ProbeFs {
@@ -594,6 +596,7 @@ impl Default for ProbeFs {
             destroy_calls: Arc::new(AtomicUsize::new(0)),
             notifier: Arc::new(Mutex::new(None)),
             entry_ttl: Duration::from_secs(1),
+            _dropped: None,
         }
     }
 }
@@ -692,6 +695,17 @@ impl Filesystem for ProbeFs {
     }
 
     async fn release(&self, _: Request, _: Inode, _: u64, _: u32, _: u64, _: bool) -> Result<()> {
+        Ok(())
+    }
+
+    async fn opendir(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
+        if inode == 1 {
+            return Ok(ReplyOpen { fh: 2, flags: 0 });
+        }
+        Err(libc::ENOENT.into())
+    }
+
+    async fn releasedir(&self, _: Request, _: Inode, _: u64, _: u32) -> Result<()> {
         Ok(())
     }
 
@@ -1367,4 +1381,401 @@ async fn drop_finishes_when_lookup_blocks_and_invalid_entry_runs_on_same_dir() {
     let _ = timeout(WAIT, lookup_done_rx)
         .await
         .expect("blocked lookup thread exited within timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn busy_unmount_drop_runs_destroy_drops_fs_and_disconnects_mount() {
+    let _guard = mount_test_guard().await;
+    let (_directory, path) = temp_mount_dir();
+    let _ = installed_drop_teardown_tracker();
+    let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+    let fs = ProbeFs {
+        _dropped: Some(dropped_tx),
+        ..Default::default()
+    };
+    let ready = fs.ready.clone();
+    let destroy_calls = fs.destroy_calls.clone();
+
+    let mut options = MountOptions::default();
+    options.fs_name("infinidysk-fuse-busy-drop");
+    let mut handle = Session::new(options)
+        .mount_with_unprivileged(fs, &path)
+        .await
+        .expect("explicitly requested kernel test requires working FUSE");
+    timeout(WAIT, ready.notified()).await.expect("fs ready");
+
+    // Hold a directory descriptor open so unmount keeps hitting EBUSY.
+    let busy_dir = bounded_open(path.clone(), WAIT, "open root dir to pin mount")
+        .await
+        .expect("open root dir");
+
+    for _ in 0..3 {
+        let err = timeout(WAIT, handle.unmount())
+            .await
+            .expect("busy unmount within timeout")
+            .expect_err("busy mount must refuse unmount");
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+    }
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        dropped_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    // Drop the handle while still busy: destroy runs once, FS drops, drop-time OS unmount fails
+    // with EBUSY, `/dev/fuse` closes, and the mount stays attached returning ENOTCONN.
+    drop(handle);
+    let _ = timeout(WAIT, dropped_rx)
+        .await
+        .expect("filesystem drops promptly after handle drop");
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+
+    timeout(WAIT, wait_for_drop_teardown(&path))
+        .await
+        .expect("drop teardown finishes within timeout");
+    assert!(is_mounted(&path), "busy mount must stay attached on drop");
+
+    let err = bounded_metadata(
+        path.join("probe"),
+        WAIT,
+        "access disconnected mount after busy drop",
+    )
+    .await
+    .expect_err("disconnected mount must fail access");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
+
+    // Closing the busy descriptor does not detach the disconnected mount by itself.
+    busy_dir.close(WAIT, "close busy dir descriptor").await;
+    assert!(
+        is_mounted(&path),
+        "disconnected mount stays attached until externally unmounted"
+    );
+
+    let cleanup_path = path.clone();
+    tokio::task::spawn_blocking(move || external_unmount(&cleanup_path))
+        .await
+        .expect("external cleanup unmount");
+    assert!(!is_mounted(&path));
+}
+
+fn can_setup_shared_peer_namespace() -> bool {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return false;
+    }
+    std::process::Command::new("unshare")
+        .args(["--mount", "--propagation", "unchanged", "true"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+struct SharedParentMount {
+    _tempdir: MountedTempDir,
+    parent: PathBuf,
+    mnt: PathBuf,
+}
+
+impl SharedParentMount {
+    fn new() -> Self {
+        let (tempdir, parent) = temp_mount_dir();
+        let bind = std::process::Command::new("mount")
+            .args([OsStr::new("--bind"), parent.as_os_str(), parent.as_os_str()])
+            .status()
+            .expect("mount --bind shared parent");
+        assert!(bind.success(), "mount --bind failed: {bind}");
+        let shared = std::process::Command::new("mount")
+            .args([OsStr::new("--make-shared"), parent.as_os_str()])
+            .status()
+            .expect("mount --make-shared");
+        assert!(shared.success(), "mount --make-shared failed: {shared}");
+        let mnt = parent.join("mnt");
+        std::fs::create_dir(&mnt).expect("create mount point inside shared parent");
+        Self {
+            _tempdir: tempdir,
+            parent,
+            mnt,
+        }
+    }
+}
+
+impl Drop for SharedParentMount {
+    fn drop(&mut self) {
+        for target in [&self.mnt, &self.parent] {
+            if let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) {
+                // SAFETY: `c_path` is a valid NUL-terminated path string.
+                unsafe {
+                    libc::umount2(c_path.as_ptr(), libc::UMOUNT_NOFOLLOW | libc::MNT_DETACH);
+                }
+            }
+        }
+    }
+}
+
+struct PeerNamespaceDirHolder {
+    child: std::process::Child,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl PeerNamespaceDirHolder {
+    fn spawn(mnt: &Path) -> Self {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let script = r#"
+set -e
+MNT="$1"
+echo "STARTED"
+read _
+exec 9< "$MNT"
+echo "OPENED"
+while read cmd; do
+    case "$cmd" in
+        IS_MOUNTED)
+            if grep -F " $MNT " /proc/self/mountinfo >/dev/null 2>&1; then
+                echo "MOUNTED"
+            else
+                echo "NOT_MOUNTED"
+            fi
+            ;;
+        CLOSE_FD)
+            exec 9<&-
+            echo "CLOSED_FD"
+            ;;
+        EXIT)
+            echo "EXITED"
+            break
+            ;;
+    esac
+done
+"#;
+        let mut child = Command::new("unshare")
+            .args([
+                OsStr::new("--mount"),
+                OsStr::new("--propagation"),
+                OsStr::new("unchanged"),
+                OsStr::new("sh"),
+                OsStr::new("-c"),
+                OsStr::new(script),
+                OsStr::new("peer"),
+                mnt.as_os_str(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn peer namespace helper");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("peer stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("peer start line");
+        assert_eq!(line.trim(), "STARTED");
+        Self { child, stdout }
+    }
+
+    fn send_and_read(&mut self, cmd: &str) -> String {
+        use std::io::{BufRead, Write};
+
+        let stdin = self.child.stdin.as_mut().expect("peer stdin");
+        writeln!(stdin, "{cmd}").expect("write peer command");
+        stdin.flush().expect("flush peer stdin");
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).expect("read peer reply");
+        line.trim().to_owned()
+    }
+
+    fn open_dir(&mut self) {
+        assert_eq!(self.send_and_read("OPEN"), "OPENED");
+    }
+
+    fn is_mounted(&mut self) -> bool {
+        self.send_and_read("IS_MOUNTED") == "MOUNTED"
+    }
+
+    fn close_dir(&mut self) {
+        assert_eq!(self.send_and_read("CLOSE_FD"), "CLOSED_FD");
+    }
+
+    fn exit(mut self) {
+        let _ = self.send_and_read("EXIT");
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PeerNamespaceDirHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn retry_unmount_ebusy(
+    handle: &mut MountHandle,
+    budget: Duration,
+    interval: Duration,
+) -> std::result::Result<usize, (std::io::Error, usize)> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match handle.unmount().await {
+            Ok(()) => return Ok(attempts),
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    return Err((err, attempts));
+                };
+                if remaining.is_zero() {
+                    return Err((err, attempts));
+                }
+                sleep(interval.min(remaining)).await;
+            }
+            Err(err) => return Err((err, attempts)),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, unshare, Linux /dev/fuse, and fusermount3; run explicitly with --ignored"]
+async fn shared_peer_namespace_busy_unmount_repro_and_control() {
+    let _guard = mount_test_guard().await;
+    if !can_setup_shared_peer_namespace() {
+        eprintln!("skipped: needs root and unshare --mount --propagation unchanged");
+        return;
+    }
+    let _ = installed_drop_teardown_tracker();
+
+    // 1. Control: peer namespace closes its directory descriptor during retries -> clean unmount
+    // detaches the mount from both namespaces, runs destroy once, and drops the filesystem.
+    {
+        let shared = SharedParentMount::new();
+        let mut peer = PeerNamespaceDirHolder::spawn(&shared.mnt);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let fs = ProbeFs {
+            _dropped: Some(dropped_tx),
+            ..Default::default()
+        };
+        let ready = fs.ready.clone();
+        let destroy_calls = fs.destroy_calls.clone();
+
+        let mut options = MountOptions::default();
+        options.fs_name("infinidysk-fuse-shared-control");
+        let mut handle = Session::new(options)
+            .mount_with_unprivileged(fs, &shared.mnt)
+            .await
+            .expect("mount shared control");
+        timeout(WAIT, ready.notified())
+            .await
+            .expect("control ready");
+
+        peer.open_dir();
+        assert!(is_mounted(&shared.mnt));
+        assert!(peer.is_mounted());
+
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            peer.close_dir();
+            peer
+        });
+
+        let attempts = timeout(
+            WAIT,
+            retry_unmount_ebusy(
+                &mut handle,
+                Duration::from_secs(2),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("control retry within timeout")
+        .expect("control unmount succeeds after peer closes descriptor");
+        assert!(attempts >= 2, "expected at least one EBUSY before close");
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+        let _ = timeout(WAIT, dropped_rx)
+            .await
+            .expect("control filesystem dropped");
+
+        let mut peer = closer.join().expect("peer closer thread");
+        assert!(!is_mounted(&shared.mnt));
+        assert!(
+            !peer.is_mounted(),
+            "shared unmount must propagate into peer mount namespace"
+        );
+        peer.exit();
+    }
+
+    // 2. Persistent EBUSY: peer namespace keeps the directory descriptor open past the retry
+    // budget -> drop runs destroy once, drops FS, and leaves the shared mount attached/ENOTCONN.
+    {
+        let shared = SharedParentMount::new();
+        let mut peer = PeerNamespaceDirHolder::spawn(&shared.mnt);
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+        let fs = ProbeFs {
+            _dropped: Some(dropped_tx),
+            ..Default::default()
+        };
+        let ready = fs.ready.clone();
+        let destroy_calls = fs.destroy_calls.clone();
+
+        let mut options = MountOptions::default();
+        options.fs_name("infinidysk-fuse-shared-busy");
+        let mut handle = Session::new(options)
+            .mount_with_unprivileged(fs, &shared.mnt)
+            .await
+            .expect("mount shared busy");
+        timeout(WAIT, ready.notified()).await.expect("busy ready");
+
+        peer.open_dir();
+        assert!(is_mounted(&shared.mnt));
+        assert!(peer.is_mounted());
+
+        let (err, attempts) = timeout(
+            WAIT,
+            retry_unmount_ebusy(
+                &mut handle,
+                Duration::from_millis(300),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("busy retry finishes within timeout")
+        .expect_err("persistent peer reader must exhaust retries with EBUSY");
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+        assert!(attempts >= 3, "expected multiple retries, got {attempts}");
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            dropped_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        drop(handle);
+        let _ = timeout(WAIT, dropped_rx)
+            .await
+            .expect("filesystem drops promptly after handle drop");
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+
+        timeout(WAIT, wait_for_drop_teardown(&shared.mnt))
+            .await
+            .expect("drop teardown finishes within timeout");
+        assert!(is_mounted(&shared.mnt));
+        assert!(peer.is_mounted());
+
+        let err = bounded_metadata(
+            shared.mnt.clone(),
+            WAIT,
+            "access disconnected shared mount after busy drop",
+        )
+        .await
+        .expect_err("disconnected shared mount must fail access");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
+
+        peer.close_dir();
+        assert!(is_mounted(&shared.mnt));
+        assert!(peer.is_mounted());
+        peer.exit();
+
+        let cleanup_path = shared.mnt.clone();
+        tokio::task::spawn_blocking(move || external_unmount(&cleanup_path))
+            .await
+            .expect("external cleanup unmount");
+        assert!(!is_mounted(&shared.mnt));
+    }
 }
