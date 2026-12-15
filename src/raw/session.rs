@@ -68,21 +68,23 @@ use crate::{Errno, Inode, SetAttr};
 ///
 /// Call [`MountHandle::unmount`] to unmount explicitly while dispatch and notifications stay live.
 /// If the OS refuses the unmount (for example with `EBUSY`), dispatch keeps serving and you can
-/// retry [`MountHandle::unmount`] on the same handle. When [`MountHandle::unmount`] returns
-/// `Ok(())`, OS detach, `destroy`, final filesystem drop, and reader exit have all completed.
+/// retry [`MountHandle::unmount`] on the same handle. On success the mount has detached,
+/// readers have exited, and the session has released its filesystem reference. The session
+/// calls `destroy` only if `init` succeeded.
 ///
 /// Dropping the handle signals the session owner to stop dispatch and attempt a non-lazy
 /// best-effort unmount without blocking the dropping thread. It never falls back to a lazy detach
-/// (`MNT_DETACH` / `fusermount3 -z`). On drop, dispatch stops, `destroy` runs (if `init`
-/// succeeded), and the library drops its last reference to the filesystem **before** the
-/// drop-time OS unmount runs. Observing filesystem drop therefore confirms `destroy` and callback
-/// teardown, not that drop-time OS cleanup has finished.
+/// (`MNT_DETACH` / `fusermount3 -z`). Keep the runtime alive for teardown. The owner stops
+/// dispatch and releases the filesystem **before** starting a new drop-time unmount attempt.
+/// The filesystem can therefore drop while the mount is still attached.
 ///
-/// If the drop-time unmount still fails (for example persistent `EBUSY` from a descriptor held in
-/// another process or mount namespace), `Drop` logs a warning, closes `/dev/fuse` on Linux, and
-/// leaves the mount attached and disconnected (`ENOTCONN` on subsequent access) until external or
-/// next-startup cleanup detaches it. Explicit [`MountHandle::unmount`] before shutting down the
-/// owning runtime is recommended when you need confirmed detach or error reporting.
+/// If a cancelled [`MountHandle::unmount`] already started an OS attempt, the owner gives it
+/// up to two seconds after observing the drop before requesting dispatch shutdown. The attempt
+/// can still run after this deadline. A successful attempt prevents a second unmount.
+///
+/// On Linux, persistent `EBUSY` on drop leaves the mount attached. Once the last `/dev/fuse`
+/// descriptor closes, accesses fail with `ENOTCONN` until something else detaches the mount.
+/// Use [`MountHandle::unmount`] to observe cleanup completion or errors.
 #[must_use = "dropping a MountHandle starts unmounting the filesystem"]
 #[derive(Debug)]
 pub struct MountHandle {
