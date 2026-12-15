@@ -142,10 +142,21 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
   Cancelling a pending `unmount()` future does not abandon or duplicate an OS
   unmount attempt that has already started; calling `unmount()` again joins it.
 - **Explicit unmount before executor shutdown**: Dropping `MountHandle` only
-  signals the session owner to unmount on a best-effort basis without blocking
-  the dropping thread, and requires the owning executor to stay alive to finish
-  cleanly. Call `handle.unmount().await` before shutting down the runtime when
-  you need confirmed detach or error reporting.
+  signals the session owner to stop dispatch and attempt a non-lazy best-effort
+  unmount without blocking the dropping thread, and requires the owning
+  executor to stay alive to finish cleanly. Call `handle.unmount().await`
+  before shutting down the runtime when you need confirmed detach or error
+  reporting.
+- **Persistent `EBUSY` on drop**: `Drop` never falls back to a lazy detach
+  (`MNT_DETACH` / `fusermount3 -z`). On drop, dispatch stops, `destroy` runs
+  once, and the library drops its last reference to the filesystem before the
+  drop-time OS unmount runs. Observing filesystem drop therefore confirms
+  `destroy` and callback teardown, not that drop-time OS cleanup has finished.
+  If the OS still refuses the drop-time unmount (for example `EBUSY` from a
+  descriptor held in another process or mount namespace), `Drop` logs a
+  warning, closes `/dev/fuse` on Linux, and leaves the mount attached and
+  disconnected (`ENOTCONN` on subsequent access) until external or next-startup
+  cleanup detaches it.
 - **Callback grace period**: During committed shutdown, new submissions from
   retained `Notify` clones are rejected with `ENODEV`. In-flight request
   handlers are given `MountOptions::callback_grace` (10 seconds by default;
