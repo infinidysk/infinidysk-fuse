@@ -192,6 +192,19 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
 CI builds all three. The mount point must be empty unless you set
 `MountOptions::nonempty`.
 
+On Linux, the calling thread needs a readable `mountinfo` under `/proc`.
+The library checks mount ownership there without opening the new mount point
+before `FUSE_INIT`. This avoids a startup deadlock when Linux audit requests
+file capabilities. On Linux 6.8 and later, allow both `listmount` and
+`statmount` so cleanup can distinguish mounts by their unique IDs.
+
+If either syscall is unavailable or denied, cleanup requires a live FUSE
+connection and matching device and legacy mount IDs. Linux can reuse a
+legacy ID. If you keep a bind mount of the same filesystem, unmount the
+original, then bind it back at the same path, the old handle can detach
+the replacement if Linux reuses that ID. Other errors during identity
+capture prevent automatic unmount.
+
 ## Supported
 
 - Unprivileged mounts through `fusermount3`.
