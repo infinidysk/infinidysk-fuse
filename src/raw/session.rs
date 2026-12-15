@@ -677,6 +677,14 @@ impl RequestTasks {
 
     /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether any panicked.
     async fn settle(&mut self, grace: Duration) -> bool {
+        self.settle_with_deadline(grace, grace_expired(grace)).await
+    }
+
+    async fn settle_with_deadline(
+        &mut self,
+        grace: Duration,
+        deadline: impl Future<Output = ()>,
+    ) -> bool {
         self.running.retain(|(task, _)| !task.is_finished());
         if self.running.is_empty() {
             return self.panicked();
@@ -693,7 +701,7 @@ impl RequestTasks {
 
         let drained = {
             let join_all = pin!(self.join_all());
-            let expired = pin!(grace_expired(grace));
+            let expired = pin!(deadline);
             matches!(future::select(join_all, expired).await, Either::Left(_))
         };
 
@@ -709,12 +717,18 @@ impl RequestTasks {
     }
 }
 
-/// Completes after `grace`. A cancellable thread, not a runtime timer, because the runtime may
-/// have timers disabled.
+/// Completes after `grace`, or immediately if the timer thread cannot start so shutdown still
+/// cancels remaining request handlers instead of waiting without a deadline.
 async fn grace_expired(grace: Duration) {
-    if let Err(err) = cancellable_thread_deadline("fuse-shutdown-grace", grace).await {
-        warn!(%err, "no shutdown timer, waiting for request handlers without a deadline");
-        future::pending().await
+    resolve_grace_deadline(cancellable_thread_deadline("fuse-shutdown-grace", grace).await);
+}
+
+fn resolve_grace_deadline(res: IoResult<()>) {
+    if let Err(err) = res {
+        warn!(
+            %err,
+            "no shutdown timer, cancelling remaining request handlers immediately"
+        );
     }
 }
 
@@ -741,6 +755,11 @@ fn session_result(result: Result<SessionExit, task::JoinError>) -> SessionExit {
 
 /// How long teardown waits, after the unmount, for blocking reads to return.
 const READER_EXIT: Duration = Duration::from_secs(10);
+
+/// How long `Drop` gives an already-running explicit unmount attempt to return before stopping
+/// dispatch anyway. Keeps `/dev/fuse` live for fast `EBUSY` follow-up ownership probes while
+/// bounding `destroy` and final filesystem drop behind a blocked unmount thread.
+const IN_FLIGHT_DROP_GRACE: Duration = Duration::from_secs(2);
 
 /// How long macOS teardown waits for the eager mount-identity capture task to finish.
 #[cfg(target_os = "macos")]
@@ -1142,6 +1161,23 @@ async fn reads_exited_within(reads: &BlockingReads, limit: Duration) -> IoResult
     }
 }
 
+/// Completes after `grace`, or immediately if the timer thread cannot start so a dropped handle
+/// does not wait forever behind a stuck unmount attempt.
+async fn in_flight_drop_deadline(grace: Duration) {
+    if grace.is_zero() {
+        return;
+    }
+    if let Err(err) = cancellable_thread_deadline("fuse-drop-grace", grace).await {
+        warn!(%err, "no drop grace timer, stopping dispatch immediately");
+    }
+}
+
+enum InFlightDropWait {
+    DispatchExited(SessionExit),
+    UnmountDone,
+    GraceExpired,
+}
+
 /// Owns session lifecycle and serializes OS unmount attempts while dispatch stays live.
 #[derive(Debug)]
 struct SessionOwner {
@@ -1151,6 +1187,7 @@ struct SessionOwner {
     destroy_notify: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
     reader_exit_timeout: Duration,
+    in_flight_drop_grace: Duration,
     mount_target: Option<MountTarget>,
     unmount_done: Arc<async_notify::Notify>,
     in_flight_gen: Option<u64>,
@@ -1258,13 +1295,63 @@ impl SessionOwner {
                 // An unmount attempt is already in flight. Release any drop-captured strong
                 // handle so it cannot delay `/dev/fuse` close while dispatch finishes; the worker
                 // already carries its own `Live::probe` handle across the ownership probe.
-                let mut state = self.control.lock_state();
-                if state.dropped {
-                    let _ = state.drop_live_connection.take();
+                let dropped = {
+                    let mut state = self.control.lock_state();
+                    if state.dropped {
+                        let _ = state.drop_live_connection.take();
+                    }
+                    state.dropped
+                };
+                if dropped && self.dispatch.is_some() {
+                    self.wait_in_flight_on_drop().await;
+                    continue;
                 }
             }
 
             self.wait_for_event().await;
+        }
+    }
+
+    /// Gives an in-flight explicit unmount attempt a short grace window after `MountHandle::drop`
+    /// so fast refusals (`EBUSY`) keep `/dev/fuse` open for the follow-up drop ownership probe,
+    /// while a blocked unmount thread cannot delay `destroy` or final filesystem drop forever.
+    async fn wait_in_flight_on_drop(&mut self) {
+        if self.control.lock_state().in_flight_result.is_some() {
+            return;
+        }
+        let outcome = {
+            let Some(dispatch) = self.dispatch.as_mut() else {
+                return;
+            };
+            let control = &self.control;
+            let unmount_done = &self.unmount_done;
+            let done = pin!(async {
+                while control.lock_state().in_flight_result.is_none() {
+                    unmount_done.notified().await;
+                }
+            });
+            let deadline = pin!(in_flight_drop_deadline(self.in_flight_drop_grace));
+            let wait = pin!(future::select(done, deadline));
+            match future::select(dispatch, wait).await {
+                Either::Left((res, _)) => InFlightDropWait::DispatchExited(session_result(res)),
+                Either::Right((Either::Left(_), _)) => InFlightDropWait::UnmountDone,
+                Either::Right((Either::Right(_), _)) => InFlightDropWait::GraceExpired,
+            }
+        };
+
+        match outcome {
+            InFlightDropWait::DispatchExited(res) => {
+                self.dispatch = None;
+                self.record_dispatch_result(res);
+            }
+            InFlightDropWait::UnmountDone => {}
+            InFlightDropWait::GraceExpired => {
+                if self.control.lock_state().in_flight_result.is_some() {
+                    return;
+                }
+                warn!("in-flight unmount did not finish after handle drop; stopping dispatch");
+                self.stop_dispatch().await;
+            }
         }
     }
 
@@ -2188,6 +2275,25 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         reads: Arc<BlockingReads>,
         reader_exit_timeout: Duration,
     ) -> MountHandle {
+        self.start_handle_with_timeouts(
+            mount_target,
+            connection,
+            destroy_notify,
+            reads,
+            reader_exit_timeout,
+            IN_FLIGHT_DROP_GRACE,
+        )
+    }
+
+    fn start_handle_with_timeouts(
+        self,
+        mount_target: MountTarget,
+        connection: Weak<FuseConnection>,
+        destroy_notify: Arc<async_notify::Notify>,
+        reads: Arc<BlockingReads>,
+        reader_exit_timeout: Duration,
+        in_flight_drop_grace: Duration,
+    ) -> MountHandle {
         let dispatch = self.start();
         let control = Arc::new(OwnerControl::default());
         let owner = SessionOwner {
@@ -2197,6 +2303,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             destroy_notify,
             reads,
             reader_exit_timeout,
+            in_flight_drop_grace,
             mount_target: Some(mount_target),
             unmount_done: Arc::new(async_notify::Notify::new()),
             in_flight_gen: None,
