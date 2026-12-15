@@ -25,6 +25,9 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
+mod common;
+use common::{escape_mountinfo_path, is_mounted, mountinfo_contains, try_is_mounted};
+
 const WAIT: Duration = Duration::from_secs(10);
 const PRE_INIT_CHILD_ENV: &str = "INFINIDYSK_PRE_INIT_CHILD";
 const PRE_INIT_DIR_ENV: &str = "INFINIDYSK_PRE_INIT_DIR";
@@ -111,7 +114,7 @@ impl Subscriber for &'static DropTeardownTracker {
 
 fn installed_drop_teardown_tracker() -> &'static DropTeardownTracker {
     static INSTALLED: OnceLock<&'static DropTeardownTracker> = OnceLock::new();
-    *INSTALLED.get_or_init(|| {
+    INSTALLED.get_or_init(|| {
         let leaked: &'static DropTeardownTracker = Box::leak(Box::new(DropTeardownTracker {
             next_id: AtomicU64::new(1),
             completed: Mutex::new(HashSet::new()),
@@ -188,34 +191,6 @@ impl Filesystem for FailingInit {
     ) -> Result<()> {
         Err(libc::ENOSYS.into())
     }
-}
-
-/// Escapes a path the way Linux `fs/seq_file.c` (`seq_path` / `mangle_path`) formats mountpoint
-/// fields in `/proc/self/mountinfo`.
-fn escape_mountinfo_path(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
-            b' ' => out.extend_from_slice(b"\\040"),
-            b'\t' => out.extend_from_slice(b"\\011"),
-            b'\n' => out.extend_from_slice(b"\\012"),
-            b'\\' => out.extend_from_slice(b"\\134"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn try_is_mounted(canonical_path: &Path) -> std::io::Result<bool> {
-    let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-    let expected = escape_mountinfo_path(canonical_path.as_os_str().as_bytes());
-    Ok(mountinfo
-        .split(|&b| b == b'\n')
-        .any(|line| line.split(|&b| b == b' ').nth(4) == Some(expected.as_slice())))
-}
-
-fn is_mounted(canonical_path: &Path) -> bool {
-    try_is_mounted(canonical_path).expect("read /proc/self/mountinfo")
 }
 
 /// Guard around [`tempfile::TempDir`] that leaves the directory in place on drop when its
@@ -1383,9 +1358,17 @@ async fn drop_finishes_when_lookup_blocks_and_invalid_entry_runs_on_same_dir() {
         .expect("blocked lookup thread exited within timeout");
 }
 
+fn helper_available() -> bool {
+    Path::new("/dev/fuse").exists() && which::which("fusermount3").is_ok()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn busy_unmount_drop_runs_destroy_drops_fs_and_disconnects_mount() {
+    if !helper_available() {
+        eprintln!("skipped: needs /dev/fuse and fusermount3");
+        return;
+    }
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
     let _ = installed_drop_teardown_tracker();
@@ -1460,8 +1443,7 @@ async fn busy_unmount_drop_runs_destroy_drops_fs_and_disconnects_mount() {
 }
 
 fn can_setup_shared_peer_namespace() -> bool {
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
+    if !nix::unistd::geteuid().is_root() || !helper_available() || which::which("mount").is_err() {
         return false;
     }
     std::process::Command::new("unshare")
@@ -1484,30 +1466,29 @@ impl SharedParentMount {
             .status()
             .expect("mount --bind shared parent");
         assert!(bind.success(), "mount --bind failed: {bind}");
+        // Arm cleanup as soon as the bind succeeds, including on later setup failures.
+        let shared_parent = Self {
+            _tempdir: tempdir,
+            mnt: parent.join("mnt"),
+            parent,
+        };
         let shared = std::process::Command::new("mount")
-            .args([OsStr::new("--make-shared"), parent.as_os_str()])
+            .arg("--make-shared")
+            .arg(&shared_parent.parent)
             .status()
             .expect("mount --make-shared");
         assert!(shared.success(), "mount --make-shared failed: {shared}");
-        let mnt = parent.join("mnt");
-        std::fs::create_dir(&mnt).expect("create mount point inside shared parent");
-        Self {
-            _tempdir: tempdir,
-            parent,
-            mnt,
-        }
+        std::fs::create_dir(&shared_parent.mnt).expect("create mount point inside shared parent");
+        shared_parent
     }
 }
 
 impl Drop for SharedParentMount {
     fn drop(&mut self) {
+        use nix::mount::{MntFlags, umount2};
+
         for target in [&self.mnt, &self.parent] {
-            if let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) {
-                // SAFETY: `c_path` is a valid NUL-terminated path string.
-                unsafe {
-                    libc::umount2(c_path.as_ptr(), libc::UMOUNT_NOFOLLOW | libc::MNT_DETACH);
-                }
-            }
+            let _ = umount2(target, MntFlags::UMOUNT_NOFOLLOW | MntFlags::MNT_DETACH);
         }
     }
 }
@@ -1534,13 +1515,6 @@ exec 9< "$MNT"
 echo "OPENED"
 while read cmd; do
     case "$cmd" in
-        IS_MOUNTED)
-            if grep -F " $MNT " /proc/self/mountinfo >/dev/null 2>&1; then
-                echo "MOUNTED"
-            else
-                echo "NOT_MOUNTED"
-            fi
-            ;;
         CLOSE_FD)
             exec 9<&-
             echo "CLOSED_FD"
@@ -1630,8 +1604,11 @@ done
         assert_eq!(self.send_and_read("OPEN").await, "OPENED");
     }
 
-    async fn is_mounted(&mut self) -> bool {
-        self.send_and_read("IS_MOUNTED").await == "MOUNTED"
+    fn is_mounted(&self, path: &Path) -> bool {
+        // `unshare` without --fork execs the shell in the same process.
+        let mountinfo = std::fs::read(format!("/proc/{}/mountinfo", self.child.id()))
+            .expect("read peer mountinfo");
+        mountinfo_contains(&mountinfo, path)
     }
 
     async fn close_dir(&mut self) {
@@ -1680,7 +1657,7 @@ impl Drop for PeerNamespaceDirHolder {
 async fn shared_peer_namespace_busy_unmount_repro_and_control() {
     let _guard = mount_test_guard().await;
     if !can_setup_shared_peer_namespace() {
-        eprintln!("skipped: needs root and unshare --mount --propagation unchanged");
+        eprintln!("skipped: needs root, /dev/fuse, fusermount3, mount and a mount namespace");
         return;
     }
     let _ = installed_drop_teardown_tracker();
@@ -1710,7 +1687,7 @@ async fn shared_peer_namespace_busy_unmount_repro_and_control() {
 
         peer.open_dir().await;
         assert!(is_mounted(&shared.mnt));
-        assert!(peer.is_mounted().await);
+        assert!(peer.is_mounted(&shared.mnt));
 
         let err = timeout(WAIT, handle.unmount())
             .await
@@ -1731,7 +1708,7 @@ async fn shared_peer_namespace_busy_unmount_repro_and_control() {
             .expect("control filesystem dropped");
         assert!(!is_mounted(&shared.mnt));
         assert!(
-            !peer.is_mounted().await,
+            !peer.is_mounted(&shared.mnt),
             "shared unmount must propagate into peer mount namespace"
         );
         peer.exit().await;
@@ -1760,7 +1737,7 @@ async fn shared_peer_namespace_busy_unmount_repro_and_control() {
 
         peer.open_dir().await;
         assert!(is_mounted(&shared.mnt));
-        assert!(peer.is_mounted().await);
+        assert!(peer.is_mounted(&shared.mnt));
 
         for _ in 0..2 {
             let err = timeout(WAIT, handle.unmount())
@@ -1785,7 +1762,7 @@ async fn shared_peer_namespace_busy_unmount_repro_and_control() {
             .await
             .expect("drop teardown finishes within timeout");
         assert!(is_mounted(&shared.mnt));
-        assert!(peer.is_mounted().await);
+        assert!(peer.is_mounted(&shared.mnt));
 
         let err = bounded_metadata(
             shared.mnt.clone(),
@@ -1798,7 +1775,7 @@ async fn shared_peer_namespace_busy_unmount_repro_and_control() {
 
         peer.close_dir().await;
         assert!(is_mounted(&shared.mnt));
-        assert!(peer.is_mounted().await);
+        assert!(peer.is_mounted(&shared.mnt));
         peer.exit().await;
 
         let cleanup_path = shared.mnt.clone();

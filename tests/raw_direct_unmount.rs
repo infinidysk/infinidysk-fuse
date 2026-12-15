@@ -1,23 +1,22 @@
-//! Opt-in Linux checks that a root `Session::mount` tears down while its blocking read waits.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime")
-))]
-use std::ffi::CString;
+//! Opt-in Linux teardown checks for direct `Session::mount` on both runtimes.
+#![cfg(target_os = "linux")]
 use std::num::NonZeroU32;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(feature = "tokio-runtime")]
 use infinidysk_fuse::raw::MountHandle;
 use infinidysk_fuse::{FileType, Inode, MountOptions, Result, Timestamp, raw::prelude::*};
+use nix::mount::{MntFlags, umount2};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
+
+mod common;
+use common::is_mounted;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -30,11 +29,13 @@ fn serialize() -> MutexGuard<'static, ()> {
 }
 
 /// Accepts INIT and nothing else. `destroy` needs the blocking pool, and waits for `hold` if set.
+#[cfg(feature = "tokio-runtime")]
 #[derive(Default)]
 struct Idle {
     hold: Option<Arc<Notify>>,
 }
 
+#[cfg(feature = "tokio-runtime")]
 impl Filesystem for Idle {
     async fn init(&self, _: Request) -> Result<ReplyInit> {
         Ok(ReplyInit::new(
@@ -83,17 +84,7 @@ impl Filesystem for Idle {
 
 /// A direct mount needs root and the FUSE device.
 fn can_mount() -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    root && Path::new("/dev/fuse").exists()
-}
-
-fn is_mounted(path: &Path) -> bool {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    let path = path.to_str().unwrap();
-    mountinfo
-        .lines()
-        .any(|line| line.split(' ').nth(4) == Some(path))
+    nix::unistd::geteuid().is_root() && Path::new("/dev/fuse").exists()
 }
 
 /// One blocking thread, so anything that holds it during teardown starves `destroy`.
@@ -125,6 +116,7 @@ fn watchdog<T>(what: &'static str, f: impl FnOnce() -> T) -> T {
 }
 
 /// Mounts `fs` and returns once a lookup round trip shows dispatch runs.
+#[cfg(feature = "tokio-runtime")]
 async fn mount_idle(fs: Idle, path: &Path) -> MountHandle {
     let mut options = MountOptions::default();
     options.fs_name("infinidysk-fuse-direct-unmount-test");
@@ -142,6 +134,7 @@ async fn mount_idle(fs: Idle, path: &Path) -> MountHandle {
     handle
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
@@ -163,6 +156,7 @@ fn unmount_returns_and_the_runtime_drops_with_one_blocking_thread() {
     watchdog("runtime drop", || drop(runtime));
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_the_handle_unmounts_and_the_runtime_drops_with_one_blocking_thread() {
@@ -190,12 +184,14 @@ fn dropping_the_handle_unmounts_and_the_runtime_drops_with_one_blocking_thread()
 }
 
 /// Waits on a plain thread until `path` is no longer mounted.
+#[cfg(feature = "tokio-runtime")]
 fn wait_unmounted(path: &Path) {
     while is_mounted(path) {
         thread::sleep(Duration::from_millis(20));
     }
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn dropping_the_handle_and_then_the_runtime_still_unmounts() {
@@ -219,6 +215,7 @@ fn dropping_the_handle_and_then_the_runtime_still_unmounts() {
     });
 }
 
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
 fn cancelled_unmount_still_unmounts() {
@@ -266,6 +263,27 @@ fn open_dev_fuse_fd_count() -> usize {
             std::fs::read_link(entry.path()).is_ok_and(|target| target == Path::new("/dev/fuse"))
         })
         .count()
+}
+
+#[cfg(feature = "tokio-runtime")]
+#[test]
+#[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
+fn disabled_io_driver_panics_without_leaving_a_mount() {
+    let _serial = serialize();
+    if !can_mount() {
+        eprintln!("skipped: needs root and /dev/fuse");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let before = open_dev_fuse_fd_count();
+    let result = std::panic::catch_unwind(|| {
+        runtime.block_on(Session::new(MountOptions::default()).mount(Idle::default(), &path))
+    });
+    assert!(result.is_err(), "mount requires the Tokio I/O driver");
+    assert!(!is_mounted(&path));
+    assert_eq!(open_dev_fuse_fd_count(), before);
 }
 
 struct BusyDirectFs {
@@ -429,16 +447,7 @@ fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
             assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN), "{err}");
 
             drop(busy_dir);
-            let c_path = CString::new(canonical.as_os_str().as_bytes()).unwrap();
-            // SAFETY: `c_path` is a valid NUL-terminated path string.
-            let rc =
-                unsafe { libc::umount2(c_path.as_ptr(), libc::UMOUNT_NOFOLLOW | libc::MNT_DETACH) };
-            assert_eq!(
-                rc,
-                0,
-                "cleanup umount2: {}",
-                std::io::Error::last_os_error()
-            );
+            umount2(&canonical, MntFlags::UMOUNT_NOFOLLOW).expect("clean up disconnected mount");
             assert!(!is_mounted(&canonical));
         });
     });
