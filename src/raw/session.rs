@@ -2178,7 +2178,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let canonical_path = canonicalize_mount_path(mount_path)?;
         let fuse_fd = Arc::new(FuseConnection::open_dev_fuse()?);
         // Keep the device open during both checks. Otherwise the preflight can use a
-        // descriptor that the device takes away from fdinfo capture or the rescue watcher.
+        // descriptor that the device takes away from mountinfo capture or the rescue watcher.
         FuseConnection::ensure_io_driver()?;
         let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
         let notify = Arc::new(async_notify::Notify::new());

@@ -805,6 +805,9 @@ fn mountinfo_capture_stat(
 #[cfg(any(target_os = "linux", test))]
 fn mountinfo_probe_stat(lookup: MountinfoLookup) -> io::Result<LinuxPathStat> {
     match lookup {
+        MountinfoLookup::Found(mount) if !mount.at_target => Err(io::Error::other(
+            "the saved path is no longer a mount point",
+        )),
         MountinfoLookup::Found(mount) => Ok(LinuxPathStat {
             dev: mount.dev,
             legacy_mount_id: mount.mnt_id,
@@ -1133,7 +1136,7 @@ mod linux {
     #[cfg(feature = "unprivileged")]
     use std::ffi::OsStr;
     use std::io::{self, Read};
-    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1359,7 +1362,7 @@ mod linux {
             mountinfo_pre_mount_stat(
                 lookup_mountinfo_path(table, canonical_path.as_os_str().as_bytes()),
                 || {
-                    let dev = nix::sys::stat::stat(canonical_path)?.st_dev;
+                    let dev = nix::sys::stat::lstat(canonical_path)?.st_dev;
                     let major = u32::try_from(nix::sys::stat::major(dev))
                         .map_err(|_| io::Error::other("device major number does not fit in u32"))?;
                     let minor = u32::try_from(nix::sys::stat::minor(dev))
@@ -1410,6 +1413,10 @@ mod linux {
                     return Ok(identity);
                 }
                 Ok(_) => all_denied = false,
+                // ENOSYS applies to the syscall. Never downgrade after a successful query.
+                Err(err) if all_denied && err.raw_os_error() == Some(libc::ENOSYS) => {
+                    return Ok(identity);
+                }
                 Err(err) if mount_api_unavailable(&err) => continue,
                 Err(err) => return Err(err),
             }
@@ -1541,23 +1548,34 @@ mod linux {
     }
 
     fn list_mounts(mount_count: usize) -> io::Result<Vec<u64>> {
-        let req = mount_request(u64::MAX, 0); // LSMT_ROOT
+        // Linux 6.13 fs/namespace.c limits each listmount request to one million IDs.
+        const MAX_IDS: usize = 1_000_000;
+        let mut req = mount_request(u64::MAX, 0); // LSMT_ROOT
         let mut ids = vec![0u64; mount_count];
-        // SAFETY: req is a valid v0 mnt_id_req. ids has room for ids.len() u64s.
-        let n = unsafe {
-            libc::syscall(
-                __NR_listmount as libc::c_long,
-                &raw const req,
-                ids.as_mut_ptr(),
-                ids.len(),
-                0 as libc::c_uint,
-            )
-        };
-        let count = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-        if count > ids.len() {
-            return Err(io::Error::other("invalid mount count from listmount"));
+        let mut total = 0;
+        for page in ids.chunks_mut(MAX_IDS) {
+            // SAFETY: req is a valid v0 mnt_id_req. page has room for page.len() u64s.
+            let n = unsafe {
+                libc::syscall(
+                    __NR_listmount as libc::c_long,
+                    &raw const req,
+                    page.as_mut_ptr(),
+                    page.len(),
+                    0 as libc::c_uint,
+                )
+            };
+            let count = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+            if count > page.len() {
+                return Err(io::Error::other("invalid mount count from listmount"));
+            }
+            total += count;
+            if count < page.len() {
+                break;
+            }
+            // A full chunk is nonempty. Resume after its last unique ID.
+            req.param = page[count - 1];
         }
-        ids.truncate(count);
+        ids.truncate(total);
         Ok(ids)
     }
 
@@ -1592,6 +1610,7 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::raw::mount_ownership::MountinfoLookup;
 
         #[test]
         fn capture_before_init_uses_legacy_ids_only_when_mount_apis_are_unavailable() {
@@ -1629,6 +1648,12 @@ mod linux {
                 capture_from_table(&table, &path, before, list, |_| Err(denied())).unwrap(),
                 legacy
             );
+            let unavailable = || io::Error::from_raw_os_error(libc::ENOSYS);
+            let missing = capture_from_table(&table, &path, before, list, |id| {
+                assert_eq!(id, 102, "do not retry an unavailable syscall");
+                Err(unavailable())
+            });
+            assert_eq!(missing.unwrap(), legacy);
 
             let identity = capture_from_table(&table, &path, before, list, |id| {
                 if id == 102 { Err(denied()) } else { Ok(stat) }
@@ -1645,6 +1670,14 @@ mod linux {
                 ..stat
             };
             assert!(capture_from_table(&table, &path, before, list, |_| Ok(other)).is_err());
+            let partial = capture_from_table(&table, &path, before, list, |id| {
+                if id == 102 {
+                    Ok(other)
+                } else {
+                    Err(unavailable())
+                }
+            });
+            assert!(partial.is_err());
         }
 
         #[test]
@@ -1663,15 +1696,15 @@ mod linux {
                 else {
                     return; // Linux < 3.15
                 };
-                let ps = read_mountinfo(|table| {
-                    mountinfo_probe_stat(lookup_mountinfo_path(
-                        table,
-                        canonical.as_os_str().as_bytes(),
-                    ))
+                let id = read_mountinfo(|table| {
+                    match lookup_mountinfo_path(table, canonical.as_os_str().as_bytes()) {
+                        MountinfoLookup::Found(mount) => Ok(mount.mnt_id),
+                        _ => Err(io::Error::other("expected a covering mount")),
+                    }
                 })
                 .unwrap();
                 assert_eq!(
-                    ps.legacy_mount_id,
+                    id,
                     kernel.trim().parse::<u64>().unwrap(),
                     "{}",
                     canonical.display()
@@ -3205,6 +3238,8 @@ mod tests {
         );
         mountinfo_probe_stat(MountinfoLookup::NotCovered)
             .expect_err("an uncovered path cannot verify ownership");
+        mountinfo_probe_stat(lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media/child"))
+            .expect_err("the same mount at an ancestor cannot verify the saved mount point");
         mountinfo_probe_stat(MountinfoLookup::Invalid)
             .expect_err("an invalid table cannot verify ownership");
     }
