@@ -195,15 +195,23 @@ CI builds all three. The mount point must be empty unless you set
 On Linux, the calling thread needs a readable `mountinfo` under `/proc`.
 The library checks mount ownership there without opening the new mount point
 before `FUSE_INIT`. This avoids a startup deadlock when Linux audit requests
-file capabilities. On Linux 6.8 and later, allow both `listmount` and
-`statmount` so cleanup can distinguish mounts by their unique IDs.
+file capabilities. Linux 6.8 and later provide `listmount` and `statmount`
+so cleanup can distinguish mounts by their unique IDs.
 
-If either syscall is unavailable or denied, cleanup requires a live FUSE
+On **all Linux versions**, configure seccomp to allow both calls or return
+`ENOSYS`, `EPERM`, or `EACCES`. A kill action can terminate the daemon
+after the mount is attached, even on a kernel that lacks these calls.
+
+If `listmount` is unavailable or denied, or no listed mount can be queried
+because `statmount` is unavailable or denied, cleanup requires a live FUSE
 connection and matching device and legacy mount IDs. Linux can reuse a
 legacy ID. If you keep a bind mount of the same filesystem, unmount the
 original, then bind it back at the same path, the old handle can detach
-the replacement if Linux reuses that ID. Other errors during identity
-capture prevent automatic unmount.
+the replacement if Linux reuses that ID.
+
+If some mounts are readable but the FUSE mount cannot be identified,
+the library refuses to detach it. This includes a denial specific to
+the FUSE mount. Other identity capture errors also require manual cleanup.
 
 ## Supported
 
