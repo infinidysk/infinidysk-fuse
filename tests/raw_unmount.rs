@@ -6,10 +6,10 @@
     feature = "unprivileged"
 ))]
 use std::collections::HashSet;
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -337,25 +337,71 @@ impl Drop for DetachedCloseFile {
     }
 }
 
-/// Pins `path` with an `O_PATH` descriptor so `fusermount3 -u` returns `EBUSY` without sending
-/// any FUSE request (safe even while `FUSE_INIT` is gated).
-fn open_mount_busy_fd(path: &Path) -> OwnedFd {
-    let c_path = CString::new(path.as_os_str().as_bytes()).expect("mount path has no NUL");
-    // SAFETY: `c_path` is NUL-terminated; `O_PATH` opens a mount reference without FUSE I/O.
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+fn fusectl_dir(path: &Path) -> Option<PathBuf> {
+    let mountinfo = std::fs::read("/proc/self/mountinfo").ok()?;
+    let expected = escape_mountinfo_path(path.as_os_str().as_bytes());
+    mountinfo.split(|&b| b == b'\n').find_map(|line| {
+        let mut fields = line.split(|&b| b == b' ');
+        let device = fields.nth(2)?;
+        if fields.nth(1)? != expected {
+            return None;
+        }
+        let minor = std::str::from_utf8(device).ok()?.strip_prefix("0:")?;
+        Some(Path::new("/sys/fs/fuse/connections").join(minor))
+    })
+}
+
+/// Hold a mount reference across the failed INIT so automatic cleanup sees EBUSY.
+/// Audit can block O_PATH in FUSE_GETXATTR. In that case the kernel already holds
+/// the reference, but open cannot return until we release INIT.
+async fn pin_mount_and_release_init(path: &Path, gate: &Notify) -> OwnedFd {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+
+    let connection = fusectl_dir(path);
+    let waiting = || {
+        std::fs::read_to_string(connection.as_ref()?.join("waiting"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
     };
-    assert!(
-        raw_fd >= 0,
-        "open O_PATH on {}: {}",
-        path.display(),
-        std::io::Error::last_os_error()
-    );
-    // SAFETY: `raw_fd` was just returned by `open` and is exclusively owned here.
-    unsafe { OwnedFd::from_raw_fd(raw_fd) }
+    let before = waiting();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let path = path.to_owned();
+    let mut opening = pin!(bounded_fs_call("fuse-pin", WAIT, "pin mount", move || {
+        let _ = tx.send(std::fs::canonicalize("/proc/thread-self/wchan").ok());
+        open(
+            &path,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+    }));
+    let blocked_in_fuse = async {
+        let wchan = rx.await.expect("pin thread started");
+        loop {
+            // INIT is gated and the pin is the only other request on this mount.
+            if before.zip(waiting()).is_some_and(|(n, now)| now > n)
+                || wchan
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .is_some_and(|w| w.contains("fuse_") || w.contains("request_wait_answer"))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let result = tokio::select! {
+        fd = &mut opening => Some(fd),
+        () = blocked_in_fuse => None,
+    };
+    gate.notify_one();
+    match result {
+        Some(fd) => fd,
+        None => opening.await,
+    }
+    .expect("open O_PATH to keep the mount busy")
 }
 
 /// Mounts [`FailingInit`] and returns once INIT reached it.
@@ -408,7 +454,7 @@ async fn mount_failing_gated(path: &Path) -> (MountHandle, Arc<Notify>) {
 async fn unmount_after_a_session_error_unmounts() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let has_unique_ids = supports_unique_mount_ids();
     let mut handle = mount_failing(&path).await;
 
     let err = timeout(WAIT, handle.unmount())
@@ -416,10 +462,10 @@ async fn unmount_after_a_session_error_unmounts() {
         .expect("unmount within the timeout")
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
-    if has_statmount {
+    if has_unique_ids {
         assert!(!is_mounted(&path));
     } else if is_mounted(&path) {
-        // On Linux < 6.8, whether teardown raced before or after the session closed `/dev/fuse`
+        // Without unique IDs, whether teardown raced before or after the session closed `/dev/fuse`
         // determines whether the mount detached or failed closed; clean up if still mounted.
         let path_for_unmount = path.clone();
         tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
@@ -434,7 +480,7 @@ async fn unmount_after_a_session_error_unmounts() {
 async fn awaiting_handle_after_session_error_detaches_automatically() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let has_unique_ids = supports_unique_mount_ids();
     let mut handle = mount_failing(&path).await;
 
     let err = timeout(WAIT, &mut handle)
@@ -443,7 +489,7 @@ async fn awaiting_handle_after_session_error_detaches_automatically() {
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
 
-    if has_statmount {
+    if has_unique_ids {
         assert!(
             !is_mounted(&path),
             "automatic cleanup must detach dead mount before handle future resolves"
@@ -457,7 +503,7 @@ async fn awaiting_handle_after_session_error_detaches_automatically() {
         let err = timeout(WAIT, handle.unmount())
             .await
             .expect("unmount within timeout")
-            .expect_err("unmount fails closed on Linux < 6.8 after fd closed");
+            .expect_err("unmount fails closed without a unique ID after fd closed");
         assert_eq!(err.kind(), std::io::ErrorKind::Other, "{err}");
         let path_for_unmount = path.clone();
         tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
@@ -472,13 +518,12 @@ async fn awaiting_handle_after_session_error_detaches_automatically() {
 async fn unmount_after_polled_session_error_handles_closed_descriptor() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let has_unique_ids = supports_unique_mount_ids();
     let (mut handle, gate) = mount_failing_gated(&path).await;
 
     // Pin the mount so automatic cleanup hits EBUSY and leaves the failed mount attached while
     // the session exits and drops `/dev/fuse`.
-    let busy_fd = open_mount_busy_fd(&path);
-    gate.notify_one();
+    let busy_fd = pin_mount_and_release_init(&path, &gate).await;
 
     let err = timeout(WAIT, &mut handle)
         .await
@@ -491,11 +536,12 @@ async fn unmount_after_polled_session_error_handles_closed_descriptor() {
     let unmount_result = timeout(WAIT, handle.unmount())
         .await
         .expect("unmount within the timeout");
-    if has_statmount {
-        unmount_result.expect("unmount detaches failed mount on Linux >= 6.8");
+    if has_unique_ids {
+        unmount_result.expect("unmount detaches failed mount with a unique ID");
         assert!(!is_mounted(&path));
     } else {
-        let err = unmount_result.expect_err("unmount fails closed on Linux < 6.8 after fd closed");
+        let err =
+            unmount_result.expect_err("unmount fails closed without a unique ID after fd closed");
         assert_eq!(err.kind(), std::io::ErrorKind::Other, "{err}");
         assert!(is_mounted(&path));
         let path_for_unmount = path.clone();
@@ -511,13 +557,12 @@ async fn unmount_after_polled_session_error_handles_closed_descriptor() {
 async fn dropping_the_handle_after_a_session_error_unmounts() {
     let _guard = mount_test_guard().await;
     let (_directory, canonical_path) = temp_mount_dir();
-    let has_statmount = supports_unique_mount_id_and_statmount(&canonical_path);
+    let has_unique_ids = supports_unique_mount_ids();
     let _ = installed_drop_teardown_tracker();
     let (mut handle, gate) = mount_failing_gated(&canonical_path).await;
 
     // Pin the mount across automatic cleanup so dropping the handle performs the final cleanup.
-    let busy_fd = open_mount_busy_fd(&canonical_path);
-    gate.notify_one();
+    let busy_fd = pin_mount_and_release_init(&canonical_path, &gate).await;
 
     let err = timeout(WAIT, &mut handle)
         .await
@@ -531,7 +576,7 @@ async fn dropping_the_handle_after_a_session_error_unmounts() {
     timeout(WAIT, wait_for_drop_teardown(&canonical_path))
         .await
         .expect("drop teardown finishes within the timeout");
-    if has_statmount {
+    if has_unique_ids {
         assert!(!is_mounted(&canonical_path));
     } else {
         assert!(is_mounted(&canonical_path));
@@ -729,88 +774,50 @@ fn external_unmount(path: &Path) {
     );
 }
 
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "riscv64",
-    target_arch = "riscv32"
-))]
-fn supports_unique_mount_id_and_statmount(path: &Path) -> bool {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-
-    const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x0000_4000;
-    const SYS_STATMOUNT: libc::c_long = 457;
-    const MNT_ID_REQ_SIZE_VER0: u32 = 24;
-
-    #[repr(C)]
-    struct MntIdReq {
-        size: u32,
-        spare: u32,
-        mnt_id: u64,
-        param: u64,
-    }
-
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
+/// Both syscalls are needed to confirm ownership after the connection dies. Containers
+/// can filter either syscall independently of the host kernel version.
+fn supports_unique_mount_ids() -> bool {
+    use linux_raw_sys::general::{
+        __NR_listmount, __NR_statmount, MNT_ID_REQ_SIZE_VER0, STATMOUNT_MNT_BASIC,
+        STATMOUNT_SB_BASIC, mnt_id_req, statmount,
     };
-    // SAFETY: `c_path` is NUL-terminated.
-    let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if raw_fd < 0 {
-        return false;
-    }
-    // SAFETY: `raw_fd` was just returned by `open`.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    // SAFETY: `libc::statx` is a C POD struct where all zeros is valid.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is valid, `c""` is NUL-terminated, and `stx` is writable.
-    let res = unsafe {
-        libc::statx(
-            fd.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-            STATX_MNT_ID_UNIQUE,
-            &mut stx,
-        )
-    };
-    drop(fd);
-    if res < 0 || (stx.stx_mask & STATX_MNT_ID_UNIQUE) == 0 {
-        return false;
-    }
 
-    let req = MntIdReq {
+    let mut req = mnt_id_req {
         size: MNT_ID_REQ_SIZE_VER0,
         spare: 0,
-        mnt_id: stx.stx_mnt_id,
+        mnt_id: u64::MAX, // LSMT_ROOT
         param: 0,
+        mnt_ns_id: 0,
     };
-    let mut buf = [0u64; 64];
-    // SAFETY: `req` matches Linux v6.8 `struct mnt_id_req` and `buf` is writable.
+    let mut id = 0u64;
+    // SAFETY: req is a valid v0 mnt_id_req and id has room for one mount ID.
+    let count = unsafe {
+        libc::syscall(
+            __NR_listmount as libc::c_long,
+            &raw const req,
+            &raw mut id,
+            1usize,
+            0 as libc::c_uint,
+        )
+    };
+    if count != 1 {
+        return false;
+    }
+
+    req.mnt_id = id;
+    req.param = u64::from(STATMOUNT_MNT_BASIC | STATMOUNT_SB_BASIC);
+    let mut buf = std::mem::MaybeUninit::<statmount>::uninit();
+    // SAFETY: req selects only fixed-size fields and buf has room for a statmount.
     let res = unsafe {
         libc::syscall(
-            SYS_STATMOUNT,
-            &req as *const MntIdReq,
+            __NR_statmount as libc::c_long,
+            &raw const req,
             buf.as_mut_ptr(),
             size_of_val(&buf),
             0 as libc::c_uint,
         )
     };
     res == 0
-}
-
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "riscv64",
-    target_arch = "riscv32"
-)))]
-fn supports_unique_mount_id_and_statmount(_path: &Path) -> bool {
-    false
 }
 
 /// Panics in INIT without sending a reply, so only closing `/dev/fuse` wakes pending kernel access.
@@ -860,6 +867,8 @@ impl Filesystem for PanickingInit {
     }
 }
 
+/// Run in a disposable VM with an openat audit rule to exercise the FUSE_GETXATTR
+/// path, even when the rule watches a file outside the mount.
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn mount_identity_capture_does_not_block_before_init() {
@@ -946,12 +955,34 @@ async fn mount_identity_capture_does_not_block_before_init() {
     assert!(!is_mounted(&path));
 }
 
+/// No client has looked up the root yet. With Linux audit enabled, fusermount3 -u can be
+/// the first process to request its file capabilities after dispatch has stopped.
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn dropping_an_untouched_mount_detaches_it() {
+    let _guard = mount_test_guard().await;
+    let (_directory, path) = temp_mount_dir();
+    let _ = installed_drop_teardown_tracker();
+    let fs = ProbeFs::default();
+    let ready = fs.ready.clone();
+    let handle = Session::new(MountOptions::default())
+        .mount_with_unprivileged(fs, &path)
+        .await
+        .expect("mount");
+    timeout(WAIT, ready.notified()).await.expect("ready");
+    drop(handle);
+    timeout(WAIT, wait_for_drop_teardown(&path))
+        .await
+        .expect("drop teardown must finish without dispatch");
+    assert!(!is_mounted(&path));
+}
+
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let has_unique_ids = supports_unique_mount_ids();
 
     let fs_a = ProbeFs::default();
     let ready_a = fs_a.ready.clone();
@@ -981,12 +1012,12 @@ async fn cleanup_of_externally_unmounted_a_does_not_detach_replacement_b() {
         .expect("mount B");
     timeout(WAIT, ready_b.notified()).await.expect("B ready");
 
-    // Finishing cleanup for A must confirm external unmount on Linux >= 6.8 (or fail closed
+    // Finishing cleanup for A must confirm external unmount with a unique ID (or fail closed
     // without unique mount ID / statmount on older kernels) and always leave B untouched.
     let cleanup_a = timeout(WAIT, handle_a.unmount())
         .await
         .expect("cleanup A within timeout");
-    if has_statmount {
+    if has_unique_ids {
         cleanup_a.expect("cleanup A succeeds without detaching B");
     } else {
         let err =
@@ -1021,8 +1052,7 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
 
     let (mut handle_a, gate_a) = mount_failing_gated(&path).await;
     // Pin A while INIT fails so automatic cleanup hits EBUSY and drop(handle_a) runs against B.
-    let busy_fd = open_mount_busy_fd(&path);
-    gate_a.notify_one();
+    let busy_fd = pin_mount_and_release_init(&path, &gate_a).await;
 
     let err = timeout(WAIT, &mut handle_a)
         .await
@@ -1082,7 +1112,7 @@ async fn dropping_handle_after_session_error_does_not_detach_replacement_b() {
 async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_statmount = supports_unique_mount_id_and_statmount(&path);
+    let has_unique_ids = supports_unique_mount_ids();
 
     let init_called = Arc::new(Notify::new());
     let gate = Arc::new(Notify::new());
@@ -1102,8 +1132,7 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
     timeout(WAIT, init_called.notified())
         .await
         .expect("INIT within timeout");
-    let busy_fd = open_mount_busy_fd(&path);
-    gate.notify_one();
+    let busy_fd = pin_mount_and_release_init(&path, &gate).await;
 
     let err = timeout(WAIT, &mut handle)
         .await
@@ -1129,8 +1158,8 @@ async fn retained_handle_after_init_panic_does_not_hang_mount_access() {
     let unmount_result = timeout(WAIT, handle.unmount())
         .await
         .expect("unmount within timeout");
-    if has_statmount {
-        unmount_result.expect("unmount detaches dead mount on Linux >= 6.8");
+    if has_unique_ids {
+        unmount_result.expect("unmount detaches dead mount with a unique ID");
     } else {
         let err =
             unmount_result.expect_err("unmount fails closed without unique mount ID and statmount");
@@ -1244,23 +1273,10 @@ struct AbortOnPanic(PathBuf);
 
 impl Drop for AbortOnPanic {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let Ok(mountinfo) = std::fs::read("/proc/self/mountinfo") else {
-                return;
-            };
-            let expected = escape_mountinfo_path(self.0.as_os_str().as_bytes());
-            let Some(device) = mountinfo.split(|&b| b == b'\n').find_map(|line| {
-                let mut fields = line.split(|&b| b == b' ');
-                let device = fields.nth(2)?;
-                let mount_point = fields.nth(1)?;
-                (mount_point == expected.as_slice())
-                    .then(|| String::from_utf8_lossy(device).into_owned())
-            }) else {
-                return;
-            };
-            if let Some(minor) = device.split(':').nth(1) {
-                let _ = std::fs::write(format!("/sys/fs/fuse/connections/{minor}/abort"), "1");
-            }
+        if std::thread::panicking()
+            && let Some(dir) = fusectl_dir(&self.0)
+        {
+            let _ = std::fs::write(dir.join("abort"), "1");
         }
     }
 }
