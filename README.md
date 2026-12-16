@@ -192,7 +192,9 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
 CI builds all three. The mount point must be empty unless you set
 `MountOptions::nonempty`.
 
-On Linux, the calling thread needs a readable `mountinfo` under `/proc`.
+On Linux, the calling thread needs access to its `fd` links and `mountinfo`
+under `/proc`. The library reads the original directory's descriptor link
+before mounting to get the kernel's spelling on case-insensitive filesystems.
 The library checks mount ownership there without opening the new mount point
 before `FUSE_INIT`. This avoids a startup deadlock when Linux audit requests
 file capabilities. Linux 6.8 and later provide `listmount` and `statmount`

@@ -23,7 +23,11 @@ use std::time::Duration;
 
 use crate::raw::connection::FuseConnection;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::canonicalize_mount_path;
+
 /// Canonicalizes `path` before mounting, while it is still an ordinary local directory.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn canonicalize_mount_path(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(path)
 }
@@ -1355,6 +1359,18 @@ mod linux {
         }
     }
 
+    /// Use the kernel's spelling for bytewise comparisons with mountinfo. On a
+    /// case-insensitive filesystem realpath can retain the caller's spelling.
+    /// Open only the original target and close it before mounting over it.
+    pub(crate) fn canonicalize_mount_path(path: &Path) -> io::Result<PathBuf> {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+
+        let fd = open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())?;
+        let dir = thread_mountinfo()?.with_file_name("fd");
+        std::fs::read_link(dir.join(fd.as_raw_fd().to_string()))
+    }
+
     pub(super) fn snapshot_pre_mount(canonical_path: &Path) -> io::Result<LinuxPreMount> {
         // Preflight the same mount table that capture and teardown will use. In a plain
         // chroot the covering mount can be invisible. Only then stat the still-local path.
@@ -1445,9 +1461,9 @@ mod linux {
     /// Number of attempts to sample a consistent mount table.
     const MOUNTINFO_READ_ATTEMPTS: usize = 8;
 
-    /// Procfs path of the calling thread's `mountinfo`, or `None` when it cannot be named safely.
+    /// Procfs path of the calling thread's `mountinfo`, or an error if it cannot be named safely.
     /// See [`thread_mountinfo_path`].
-    fn thread_mountinfo() -> Option<String> {
+    fn thread_mountinfo() -> io::Result<PathBuf> {
         let has_thread_self = Path::new("/proc/thread-self/mountinfo").exists();
         let procfs_pid = std::fs::read_link("/proc/self")
             .ok()
@@ -1456,6 +1472,12 @@ mod linux {
         // `syscall` because the glibc `gettid` wrapper needs glibc 2.30.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
         thread_mountinfo_path(has_thread_self, procfs_pid, std::process::id(), tid)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                io::Error::other(
+                    "cannot locate calling thread's mountinfo across mismatched /proc PID namespace",
+                )
+            })
     }
 
     /// Reads the calling thread's `mountinfo` and returns it only if the mount namespace did not
@@ -1477,11 +1499,7 @@ mod linux {
     fn read_mountinfo<T>(
         sample: impl FnMut(&MountinfoTable<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let path = thread_mountinfo().ok_or_else(|| {
-            io::Error::other(
-                "cannot locate calling thread's mountinfo across mismatched /proc PID namespace",
-            )
-        })?;
+        let path = thread_mountinfo()?;
         read_consistent_mountinfo_with(
             MOUNTINFO_READ_ATTEMPTS,
             || {
@@ -1687,7 +1705,7 @@ mod linux {
                 &std::env::temp_dir(),
                 &std::env::current_dir().unwrap(),
             ] {
-                let canonical = std::fs::canonicalize(dir).unwrap();
+                let canonical = canonicalize_mount_path(dir).unwrap();
                 let file = std::fs::File::open(&canonical).unwrap();
                 let fdinfo =
                     std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
