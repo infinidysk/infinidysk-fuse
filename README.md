@@ -122,7 +122,12 @@ filesystem, so all default to off on `MountOptions`:
 | `no_open_dir_support` | `FUSE_NO_OPENDIR_SUPPORT` | Allow zero-message directory opens when the kernel supports it. |
 | `dont_mask` | `FUSE_DONT_MASK` | Do not apply the caller's umask to modes on create operations. |
 | `handle_killpriv` | `FUSE_HANDLE_KILLPRIV` | Clear `suid`/`sgid`/capabilities in the filesystem on write, chown, and truncate. |
-| `force_readdir_plus` | `FUSE_DO_READDIRPLUS` | Force `readdirplus` only instead of automatic `FUSE_READDIRPLUS_AUTO`. |
+
+By contrast, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO` are negotiated
+by default whenever the kernel offers them. Setting
+`MountOptions::force_readdir_plus(true)` changes the mode rather than enabling
+`FUSE_DO_READDIRPLUS` for the first time: it forces `FUSE_DO_READDIRPLUS` and
+disables `FUSE_READDIRPLUS_AUTO`, so the kernel uses `readdirplus` only.
 
 ```rust
 let mut options = MountOptions::default();
@@ -165,8 +170,11 @@ FreeBSD ignores both background fields.
   has already started; calling `unmount()` again joins it. Cleanup verifies
   mount ownership before detaching so it does not unmount a replacement mount
   at the same path.
-- **Awaiting the handle**: `handle.await` resolves after the session stops,
-  `destroy` runs (if `init` succeeded), and automatic OS cleanup finishes.
+- **Awaiting the handle**: On normal completion, `handle.await` resolves after
+  the session stops, `destroy` runs (if `init` succeeded), and automatic OS
+  cleanup finishes. If the session owner is abandoned (for example because the
+  mounting runtime shuts down while the handle is still held), `handle.await`
+  can wake with an error before `destroy` or fallback OS cleanup finishes.
 - **Explicit unmount before executor shutdown**: Dropping `MountHandle` only
   signals the session owner to stop dispatch and attempt a non-lazy best-effort
   unmount without blocking the dropping thread, and requires the owning
@@ -216,13 +224,15 @@ an error and signal session teardown. Submissions after committed shutdown
 starts return `ENODEV`. Notification failures never send an ordinary error
 reply with request ID zero.
 
-For changed file bytes, await `notify.clone().invalid_inode(inode, 0, 0)` and
-check the result before finalizing publication (a negative offset invalidates
-attributes only; a zero length invalidates all cached data from `offset`
-onward). Coordinate in-flight reads too: invalidation alone does not stop an
-old reply from filling the cache again. For `retrieve`, success means the
-request was sent; data arrives later through `notify_reply`. A failed `store`
-can leave partially stored data.
+For changed file bytes, prevent reads from caching old bytes across the
+transition: either expose the new bytes to reads before awaiting
+`notify.clone().invalid_inode(inode, 0, 0)` (and coordinate older in-flight
+reads so their replies cannot refill the cache), or block reads across
+invalidation and publication. Check the result before reporting publication
+complete. A negative offset invalidates attributes only; a zero length
+invalidates all cached data from `offset` onward. For `retrieve`, success means
+the request was sent; data arrives later through `notify_reply`. A failed
+`store` can leave partially stored data.
 
 ## Platforms
 
