@@ -337,26 +337,69 @@ impl Drop for DetachedCloseFile {
     }
 }
 
+fn fusectl_dir(path: &Path) -> Option<PathBuf> {
+    let mountinfo = std::fs::read("/proc/self/mountinfo").ok()?;
+    let expected = escape_mountinfo_path(path.as_os_str().as_bytes());
+    mountinfo.split(|&b| b == b'\n').find_map(|line| {
+        let mut fields = line.split(|&b| b == b' ');
+        let device = fields.nth(2)?;
+        if fields.nth(1)? != expected {
+            return None;
+        }
+        let minor = std::str::from_utf8(device).ok()?.strip_prefix("0:")?;
+        Some(Path::new("/sys/fs/fuse/connections").join(minor))
+    })
+}
+
 /// Hold a mount reference across the failed INIT so automatic cleanup sees EBUSY.
-/// Linux audit can request file capabilities during O_PATH. The kernel already holds the
-/// mount reference while waiting for INIT, so release the gate even if open has not returned.
+/// Audit can block O_PATH in FUSE_GETXATTR. In that case the kernel already holds
+/// the reference, but open cannot return until we release INIT.
 async fn pin_mount_and_release_init(path: &Path, gate: &Notify) -> OwnedFd {
     use nix::fcntl::{OFlag, open};
     use nix::sys::stat::Mode;
 
+    let connection = fusectl_dir(path);
+    let waiting = || {
+        std::fs::read_to_string(connection.as_ref()?.join("waiting"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let before = waiting();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let path = path.to_owned();
     let mut opening = pin!(bounded_fs_call("fuse-pin", WAIT, "pin mount", move || {
+        let _ = tx.send(std::fs::canonicalize("/proc/thread-self/wchan").ok());
         open(
             &path,
             OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
     }));
-    let result = timeout(Duration::from_secs(1), &mut opening).await;
+    let blocked_in_fuse = async {
+        let wchan = rx.await.expect("pin thread started");
+        loop {
+            // INIT is gated and the pin is the only other request on this mount.
+            if before.zip(waiting()).is_some_and(|(n, now)| now > n)
+                || wchan
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .is_some_and(|w| w.contains("fuse_") || w.contains("request_wait_answer"))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let result = tokio::select! {
+        fd = &mut opening => Some(fd),
+        () = blocked_in_fuse => None,
+    };
     gate.notify_one();
     match result {
-        Ok(result) => result,
-        Err(_) => opening.await,
+        Some(fd) => fd,
+        None => opening.await,
     }
     .expect("open O_PATH to keep the mount busy")
 }
@@ -1230,23 +1273,10 @@ struct AbortOnPanic(PathBuf);
 
 impl Drop for AbortOnPanic {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let Ok(mountinfo) = std::fs::read("/proc/self/mountinfo") else {
-                return;
-            };
-            let expected = escape_mountinfo_path(self.0.as_os_str().as_bytes());
-            let Some(device) = mountinfo.split(|&b| b == b'\n').find_map(|line| {
-                let mut fields = line.split(|&b| b == b' ');
-                let device = fields.nth(2)?;
-                let mount_point = fields.nth(1)?;
-                (mount_point == expected.as_slice())
-                    .then(|| String::from_utf8_lossy(device).into_owned())
-            }) else {
-                return;
-            };
-            if let Some(minor) = device.split(':').nth(1) {
-                let _ = std::fs::write(format!("/sys/fs/fuse/connections/{minor}/abort"), "1");
-            }
+        if std::thread::panicking()
+            && let Some(dir) = fusectl_dir(&self.0)
+        {
+            let _ = std::fs::write(dir.join("abort"), "1");
         }
     }
 }
