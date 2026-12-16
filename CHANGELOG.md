@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.13.0...v0.14.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **session:** With `tokio-runtime`, direct Linux `raw::Session::mount` and `path::Session::mount` now require Tokio's I/O driver (`enable_io` / `enable_all`), matching `mount_with_unprivileged` and FreeBSD `mount`, and panic before creating a mount if it is disabled.
+
+### Bug Fixes
+
+* **deps:** bump the cargo-minor-patch group with 3 updates ([#95](https://github.com/infinidysk/infinidysk-fuse/issues/95)) ([@dependabot](https://github.com/dependabot)[bot]) ([26f6093](https://github.com/infinidysk/infinidysk-fuse/commit/26f60931bdc0519c83930aaa00a803dada28b4f8))
+* **mount:** prevent Linux mounts from hanging when audit is enabled ([#96](https://github.com/infinidysk/infinidysk-fuse/issues/96)) ([@hoivikaj](https://github.com/hoivikaj)) ([46bdf8c](https://github.com/infinidysk/infinidysk-fuse/commit/46bdf8cf2e04662c3729b1e645b4da0e84a80da1))
+* **mount:** use the kernel path spelling for Linux mount ownership ([#98](https://github.com/infinidysk/infinidysk-fuse/issues/98)) ([@hoivikaj](https://github.com/hoivikaj)) ([37a7b89](https://github.com/infinidysk/infinidysk-fuse/commit/37a7b899b2eb0b5a179b044fefc86311b46020fe))
+* **session:** shut down busy Linux mounts without waiting for another read ([#94](https://github.com/infinidysk/infinidysk-fuse/issues/94)) ([@hoivikaj](https://github.com/hoivikaj)) ([fe44971](https://github.com/infinidysk/infinidysk-fuse/commit/fe449715cdcf87af14c0b69de630b0a73cd73120))
+
 ## [0.13.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.12.0...v0.13.0) (2026-12-10)
 
 
