@@ -824,14 +824,17 @@ fn mountinfo_probe_stat(lookup: MountinfoLookup) -> io::Result<LinuxPathStat> {
 
 /// Classifies a non-zero `fusermount3 -u` exit (run with `LC_ALL=C`).
 ///
-/// Only an explicit busy error at the end of the C-locale diagnostic (`: Device or resource busy`)
-/// maps to `EBUSY`, so a mount path containing that phrase (even with embedded newlines) does not
-/// mask another error such as permission denied. All other failures preserve the exit status and
-/// stderr message.
+/// Only an explicit busy error at the end of the C-locale diagnostic (`: Device or resource busy`
+/// with glibc, `: Resource busy` with musl) maps to `EBUSY`, so a mount path containing that phrase
+/// (even with embedded newlines) does not mask another error such as permission denied. All other
+/// failures preserve the exit status and stderr message.
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 fn classify_fusermount3_failure(status: ExitStatus, stderr: &str) -> io::Error {
     let trimmed = stderr.trim();
-    if trimmed == "Device or resource busy" || trimmed.ends_with(": Device or resource busy") {
+    let last = trimmed
+        .rsplit_once(": ")
+        .map_or(trimmed, |(_, message)| message);
+    if matches!(last, "Device or resource busy" | "Resource busy") {
         return io::Error::from_raw_os_error(libc::EBUSY);
     }
     if trimmed.is_empty() {
@@ -3368,11 +3371,27 @@ mod tests {
     fn fusermount3_failure_maps_only_busy_to_ebusy() {
         let status = ExitStatus::from_raw(1 << 8);
 
-        let busy = classify_fusermount3_failure(
-            status,
+        for busy in [
             "fusermount3: failed to unmount /tmp/mnt: Device or resource busy\n",
-        );
-        assert_eq!(busy.raw_os_error(), Some(libc::EBUSY));
+            "Device or resource busy\n",
+            // musl, seen on Alpine with fuse3 3.18.3.
+            "fusermount3: failed to unmount /tmp/mnt: Resource busy\n",
+            "Resource busy\n",
+        ] {
+            let err = classify_fusermount3_failure(status, busy);
+            assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{busy}");
+        }
+
+        // The mount path ends in the musl text, but the error is another one.
+        for other in [
+            "fusermount3: failed to unmount /tmp/x: Resource busy: Operation not permitted\n",
+            "fusermount3: failed to unmount /tmp/x: Resource busy\nmnt: Operation not permitted\n",
+            "fusermount3: entry for /tmp/Resource busy not found in /etc/mtab\n",
+            "fusermount3: Not Resource busy\n",
+        ] {
+            let err = classify_fusermount3_failure(status, other);
+            assert_eq!(err.raw_os_error(), None, "{other}");
+        }
 
         let perm = classify_fusermount3_failure(
             status,
