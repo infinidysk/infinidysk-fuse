@@ -627,9 +627,10 @@ mod linux_helper_tests {
         let held = mount_error(&format!("{print}; sleep 10 <&- >&- & exit 1")).await;
         assert_eq!(held, expected);
 
-        // More than a pipe holds.
+        // More than a pipe holds. How much arrives depends on the kernel's pipe limit for the user.
         let flood = mount_error("head -c 200000 /dev/zero | tr '\\0' x >&2; exit 1").await;
-        assert!(flood.starts_with("fusermount3 failed (exit status: 1): ...xxx"));
+        assert!(flood.starts_with("fusermount3 failed (exit status: 1): "));
+        assert!(flood.ends_with("xxx"));
         assert!(flood.len() < 5000, "{}", flood.len());
 
         let locale = mount_error(r#"echo "$LC_ALL" >&2; exit 1"#).await;

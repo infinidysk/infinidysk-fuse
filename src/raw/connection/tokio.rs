@@ -516,7 +516,7 @@ impl NonBlockFuseConnection {
             Command::from(command).stderr(helper_stderr).spawn()
         })?;
 
-        handoff::check_mount_helper(child.wait().await?, stderr)?;
+        handoff::check_mount_helper(helper, child.wait().await?, stderr)?;
 
         let fd = {
             let helper = helper.to_owned();

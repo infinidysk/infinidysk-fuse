@@ -456,7 +456,7 @@ impl NonBlockFuseConnection {
             Command::from(command).stderr(helper_stderr).spawn()
         })?;
 
-        handoff::check_mount_helper(child.status().await?, stderr)?;
+        handoff::check_mount_helper(helper, child.status().await?, stderr)?;
 
         let helper = helper.to_owned();
         let fd = async_global_executor::spawn_blocking(move || {
