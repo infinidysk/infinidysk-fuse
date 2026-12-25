@@ -49,6 +49,8 @@ use crate::raw::connection::BlockingReads;
 use crate::raw::connection::FuseConnection;
 #[cfg(target_os = "macos")]
 use crate::raw::connection::Slot;
+#[cfg(target_os = "linux")]
+use crate::raw::connection::reject_requests;
 use crate::raw::filesystem::Filesystem;
 #[cfg(target_os = "linux")]
 use crate::raw::mount_ownership::snapshot_linux_pre_mount;
@@ -245,9 +247,13 @@ impl NotificationGate {
         self.lock_state().closed = true;
     }
 
+    fn idle(&self) -> bool {
+        self.lock_state().in_flight == 0
+    }
+
     async fn drain(&self) {
         loop {
-            if self.lock_state().in_flight == 0 {
+            if self.idle() {
                 return;
             }
             self.drained.notified().await;
@@ -255,7 +261,7 @@ impl NotificationGate {
     }
 
     async fn drain_within(&self, limit: Duration) -> IoResult<()> {
-        if self.lock_state().in_flight == 0 {
+        if self.idle() {
             return Ok(());
         }
         #[cfg(test)]
@@ -266,7 +272,7 @@ impl NotificationGate {
             Either::Left(_) => Ok(()),
             Either::Right((deadline, _)) => {
                 deadline?;
-                if self.lock_state().in_flight == 0 {
+                if self.idle() {
                     return Ok(());
                 }
                 Err(IoError::other(
@@ -560,13 +566,93 @@ const NOTIFICATION_DRAIN: Duration = Duration::from_secs(10);
 /// Spawned handlers are kept until this many are tracked, then finished ones are dropped.
 const REAP_AT: usize = 64;
 
+/// The unique ID of a request that expects a reply, and whether it got one.
+type ReplyState = Option<(u64, Arc<AtomicBool>)>;
+
+fn unanswered(reply_state: &ReplyState) -> Option<u64> {
+    reply_state
+        .as_ref()
+        .and_then(|(unique, done)| (!done.load(Ordering::SeqCst)).then_some(*unique))
+}
+
+/// The thread that answers requests once the session stopped serving them.
+///
+/// It is not a task, because it has to outlive a dropped runtime. It ends within one tick after the
+/// session released it and nothing needs answers any more, or at once when the connection ends. It
+/// never blocks in the kernel, so it cannot hold up process exit.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct Rejecter {
+    released: Arc<AtomicBool>,
+    exited: Arc<async_notify::Notify>,
+}
+
+/// Whether a kernel call of the library can still wait for a request, without the session. The
+/// notification write in flight, and the unmount helper until its `exec` is done, also keep the
+/// device open, so the kernel does not end that request by itself.
+#[cfg(target_os = "linux")]
+fn needs_answers(connection: &FuseConnection, notifications: &NotificationGate) -> bool {
+    !notifications.idle()
+        || connection
+            .blocking_reads()
+            .unmounting
+            .load(Ordering::SeqCst)
+}
+
+#[cfg(target_os = "linux")]
+impl Rejecter {
+    fn spawn(
+        connection: Arc<FuseConnection>,
+        notifications: Arc<NotificationGate>,
+    ) -> Option<Self> {
+        // The in-memory test connection has no descriptor.
+        connection.as_fd_opt()?;
+
+        let released = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(async_notify::Notify::new());
+        let rejecter = Self {
+            released: released.clone(),
+            exited: exited.clone(),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("fuse-reject".into())
+            .spawn(move || {
+                if let Some(fd) = connection.as_fd_opt() {
+                    reject_requests(fd, || {
+                        released.load(Ordering::SeqCst)
+                            && !needs_answers(&connection, &notifications)
+                    });
+                }
+                // Whoever waits for the exit expects the device to be released.
+                drop(connection);
+                exited.notify();
+            });
+        match spawned {
+            Ok(_) => Some(rejecter),
+            Err(err) => {
+                warn!(%err, "no thread to answer late requests, they wait until the device closes");
+                None
+            }
+        }
+    }
+
+    /// Lets the thread end as soon as nothing needs answers.
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The request handlers a session spawned, so shutdown can settle them before `destroy`.
 #[derive(Debug)]
 struct RequestTasks {
-    running: Vec<(JoinHandle<()>, Option<(u64, Arc<AtomicBool>)>)>,
+    running: Vec<(JoinHandle<()>, ReplyState)>,
     /// Reap when `running` reaches this length; doubling keeps reaping amortized O(1) per spawn.
     reap_at: usize,
     shared: Arc<RequestTasksShared>,
+    #[cfg(target_os = "linux")]
+    notifications: Arc<NotificationGate>,
+    #[cfg(target_os = "linux")]
+    rejecter: Option<Rejecter>,
 }
 
 #[derive(Debug)]
@@ -575,8 +661,53 @@ struct RequestTasksShared {
     panicked: AtomicBool,
 }
 
+impl RequestTasksShared {
+    async fn reply_eintr(&self, unique: u64) {
+        let _ = self
+            .connection
+            .write_vectored(&[IoSlice::new(eintr_reply(unique).as_bytes())])
+            .await;
+    }
+}
+
+/// Runs when the session ends, and also when a stopping runtime drops the session future.
+#[cfg(target_os = "linux")]
+impl Drop for RequestTasks {
+    fn drop(&mut self) {
+        self.notifications.close();
+        // The kernel does not end these while anything else keeps the device open: a notification
+        // in flight, the teardown, or an unmount helper that has not finished `exec`.
+        for unique in self
+            .running
+            .iter()
+            .filter_map(|(_, state)| unanswered(state))
+        {
+            let _ = self
+                .shared
+                .connection
+                .write_vectored_blocking(&[IoSlice::new(eintr_reply(unique).as_bytes())]);
+        }
+        if needs_answers(&self.shared.connection, &self.notifications) {
+            self.start_rejecting();
+        }
+        if let Some(rejecter) = &self.rejecter {
+            rejecter.release();
+        }
+    }
+}
+
+fn eintr_reply(unique: u64) -> fuse_out_header {
+    fuse_out_header {
+        len: FUSE_OUT_HEADER_SIZE as u32,
+        error: -libc::EINTR,
+        unique,
+    }
+}
+
 impl RequestTasks {
-    fn new(connection: Arc<FuseConnection>) -> Self {
+    fn new(connection: Arc<FuseConnection>, notifications: Arc<NotificationGate>) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = notifications;
         Self {
             running: Vec::new(),
             reap_at: REAP_AT,
@@ -584,7 +715,41 @@ impl RequestTasks {
                 connection,
                 panicked: AtomicBool::new(false),
             }),
+            #[cfg(target_os = "linux")]
+            notifications,
+            #[cfg(target_os = "linux")]
+            rejecter: None,
         }
+    }
+
+    /// Answers further requests with an error from now on. The session must not read any more.
+    #[cfg(target_os = "linux")]
+    fn start_rejecting(&mut self) {
+        if self.rejecter.is_none() {
+            self.rejecter =
+                Rejecter::spawn(self.shared.connection.clone(), self.notifications.clone());
+        }
+    }
+
+    /// Releases the device, unless a notification or an unmount attempt is still in flight. The
+    /// rejecting thread then goes on until that one returns.
+    #[cfg(target_os = "linux")]
+    async fn stop_rejecting(&mut self) {
+        // Not in `self` any more. A released thread can end at any moment, so `drop` starts a new one
+        // if an unmount attempt has begun by then. Two of them do not disturb each other.
+        if let Some(rejecter) = self.rejecter.take() {
+            rejecter.release();
+            if !needs_answers(&self.shared.connection, &self.notifications) {
+                rejecter.exited.notified().await;
+            }
+        }
+    }
+
+    /// Drops finished handlers. A runtime that stops can cancel a handler before it drops the
+    /// session, so a finished handler without a reply stays.
+    fn reap(&mut self) {
+        self.running
+            .retain(|(task, state)| !task.is_finished() || unanswered(state).is_some());
     }
 
     fn panicked(&self) -> bool {
@@ -598,7 +763,7 @@ impl RequestTasks {
         F: Future<Output = ()> + Send + 'static,
     {
         if self.running.len() >= self.reap_at {
-            self.running.retain(|(task, _)| !task.is_finished());
+            self.reap();
             self.reap_at = (self.running.len() * 2).max(REAP_AT);
         }
 
@@ -634,61 +799,40 @@ impl RequestTasks {
         self.running.push((task::spawn(fut), reply_state));
     }
 
+    /// Joins the handlers. Replies `EINTR` to a request whose handler was cancelled before it
+    /// replied, so the kernel releases its locks. An entry stays in `running` until then, so
+    /// dropping this future loses no request.
     async fn join_all(&mut self) {
-        while let Some((task, _)) = self.running.last_mut() {
-            // The handler catches its own panic, so the join has nothing to report.
-            let _ = task.await;
+        while let Some((task, state)) = self.running.last_mut() {
+            // The handler catches its own panic, so the join has nothing to report. A joined entry
+            // is still here when a caller dropped this future during the reply below.
+            if !task.is_finished() {
+                let _ = task.await;
+            }
+            if let Some(unique) = unanswered(state) {
+                self.shared.reply_eintr(unique).await;
+            }
             self.running.pop();
         }
     }
 
-    /// Awaits cancellation, so a cancelled handler no longer runs when this returns, then replies
-    /// `EINTR` to any cancelled request that expected a reply so the kernel releases its locks.
+    /// Awaits cancellation, so a cancelled handler no longer runs when this returns.
     #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
     async fn cancel_all(&mut self) {
         for (task, _) in &self.running {
             task.abort();
         }
-        let mut cancelled_uniques = Vec::new();
-        while let Some((task, reply_state)) = self.running.pop() {
-            let _ = task.await;
-            if let Some((unique, done)) = reply_state
-                && !done.load(Ordering::SeqCst)
-            {
-                cancelled_uniques.push(unique);
-            }
-        }
-        self.reply_eintr(&cancelled_uniques).await;
+        self.join_all().await;
     }
 
-    /// Awaits cancellation, so a cancelled handler no longer runs when this returns, then replies
-    /// `EINTR` to any cancelled request that expected a reply so the kernel releases its locks.
+    /// Awaits cancellation, so a cancelled handler no longer runs when this returns.
     #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
     async fn cancel_all(&mut self) {
-        let mut cancelled_uniques = Vec::new();
-        for (task, reply_state) in self.running.drain(..) {
+        while let Some((task, state)) = self.running.pop() {
             let _ = task.cancel().await;
-            if let Some((unique, done)) = reply_state
-                && !done.load(Ordering::SeqCst)
-            {
-                cancelled_uniques.push(unique);
+            if let Some(unique) = unanswered(&state) {
+                self.shared.reply_eintr(unique).await;
             }
-        }
-        self.reply_eintr(&cancelled_uniques).await;
-    }
-
-    async fn reply_eintr(&self, uniques: &[u64]) {
-        for &unique in uniques {
-            let header = fuse_out_header {
-                len: FUSE_OUT_HEADER_SIZE as u32,
-                error: -libc::EINTR,
-                unique,
-            };
-            let _ = self
-                .shared
-                .connection
-                .write_vectored(&[IoSlice::new(header.as_bytes())])
-                .await;
         }
     }
 
@@ -702,7 +846,7 @@ impl RequestTasks {
         grace: Duration,
         deadline: impl Future<Output = ()>,
     ) -> bool {
-        self.running.retain(|(task, _)| !task.is_finished());
+        self.reap();
         if self.running.is_empty() {
             return self.panicked();
         }
@@ -903,6 +1047,7 @@ fn finish_or_deliver_unmount(
                 UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount
             )
         {
+            reads.unmounting.store(true, Ordering::SeqCst);
             #[cfg(target_os = "macos")]
             block_on(mount_target.wait_for_capture(MACOS_CAPTURE_WAIT));
             let (mount_target, drop_outcome) =
@@ -930,6 +1075,7 @@ fn finish_abandoned_outcome(
     on_drop: bool,
     session_failed: bool,
 ) {
+    reads.unmounting.store(false, Ordering::SeqCst);
     let ok = match outcome {
         UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount => {
             match block_on(reads_exited(reads)) {
@@ -1002,6 +1148,7 @@ fn spawn_unmount_attempt(
             };
             let (mount_target, outcome) =
                 run_try_unmount_catching_panic(payload.mount_target, payload.conn);
+            payload.reads.unmounting.store(false, Ordering::SeqCst);
             finish_or_deliver_unmount(
                 payload.control,
                 payload.unmount_done,
@@ -1041,6 +1188,7 @@ fn spawn_drop_teardown(payload: FallbackTeardown) {
             let Ok(payload) = received.recv() else {
                 return;
             };
+            payload.reads.unmounting.store(true, Ordering::SeqCst);
             let FallbackTeardown {
                 mount_target,
                 live_connection,
@@ -1486,6 +1634,7 @@ impl SessionOwner {
         self.in_flight_gen = Some(generation);
         self.in_flight_on_drop = on_drop;
         self.in_flight_automatic = automatic;
+        self.reads.unmounting.store(true, Ordering::SeqCst);
 
         match spawn_unmount_attempt(UnmountAttemptPayload {
             mount_target,
@@ -1498,6 +1647,7 @@ impl SessionOwner {
         }) {
             Ok(()) => None,
             Err((mount_target, conn, spawn_err)) => {
+                self.reads.unmounting.store(false, Ordering::SeqCst);
                 // Never run a live unmount syscall inline on the executor thread: on a
                 // current-thread runtime, FreeBSD and macOS `unmount(2)` can wait for
                 // `FUSE_DESTROY`, which dispatch cannot process while the thread is blocked.
@@ -2422,9 +2572,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             runtime: tokio::runtime::Handle::current(),
         });
         self.response_sender.replace(sender.clone());
-        self.tasks.replace(RequestTasks::new(connection.clone()));
+        self.tasks.replace(RequestTasks::new(
+            connection.clone(),
+            sender.notifications.clone(),
+        ));
 
         let result = self.dispatch().await;
+        #[cfg(target_os = "linux")]
+        self.request_tasks().stop_rejecting().await;
         connection.shut_down();
 
         if sender.failed.load(Ordering::SeqCst) {
@@ -2434,24 +2589,32 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         result
     }
 
+    fn request_tasks(&mut self) -> &mut RequestTasks {
+        self.tasks
+            .as_mut()
+            .expect("run_session creates the request tasks before dispatch")
+    }
+
+    /// Refuses new notifications. Linux also answers requests with an error from now on, because a
+    /// notification in flight can wait for one of them.
+    fn stop_serving(&mut self) {
+        self.response_sender().notifications.close();
+        #[cfg(target_os = "linux")]
+        self.request_tasks().start_rejecting();
+    }
+
     fn spawn<F>(&mut self, span: Span, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.tasks
-            .as_mut()
-            .expect("inner_mount creates the request tasks before dispatch")
-            .spawn(None, span, fut);
+        self.request_tasks().spawn(None, span, fut);
     }
 
     fn spawn_reply<F>(&mut self, unique: u64, span: Span, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.tasks
-            .as_mut()
-            .expect("inner_mount creates the request tasks before dispatch")
-            .spawn(Some(unique), span, fut);
+        self.request_tasks().spawn(Some(unique), span, fut);
     }
 
     #[instrument(level = "debug", skip(self, fs, fuse_connection), ret, err)]
@@ -2668,7 +2831,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 return Ok(());
             }
             Ok(Err(err)) => {
-                self.response_sender().notifications.close();
+                self.stop_serving();
                 if let Err(drain_err) = self
                     .response_sender()
                     .notifications
@@ -2685,7 +2848,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             }
             Err(_) => {
                 error!("fuse session panicked");
-                self.response_sender().notifications.close();
+                self.stop_serving();
                 if let Err(drain_err) = self
                     .response_sender()
                     .notifications
@@ -2728,13 +2891,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         // Stop accepting new submissions from retained `Notify` clones, then settle request
         // handlers while in-flight notifications keep making progress, then bound any remaining
         // notification wait before calling `destroy`.
-        self.response_sender().notifications.close();
+        self.stop_serving();
 
-        let tasks = self
-            .tasks
-            .as_mut()
-            .expect("inner_mount creates the request tasks before dispatch");
-        if tasks.settle(self.callback_grace).await && result.is_ok() {
+        let grace = self.callback_grace;
+        if self.request_tasks().settle(grace).await && result.is_ok() {
             result = Err(IoError::other("request handler panicked"));
         }
 

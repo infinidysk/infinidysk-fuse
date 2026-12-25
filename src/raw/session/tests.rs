@@ -2230,7 +2230,7 @@ async fn dropping_handle_while_unmount_stuck_stops_dispatch_and_drops_fs_after_g
 #[tokio::test]
 async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
     let (connection, mut kernel) = FuseConnection::memory();
-    let mut tasks = RequestTasks::new(Arc::new(connection));
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
     let entered = Arc::new(Signal::new());
     let entered_tx = entered.clone();
     tasks.spawn(Some(42), tracing::Span::none(), async move {
@@ -2253,6 +2253,33 @@ async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
     .await
     .expect("settle must not wait forever when the grace timer cannot start");
     assert!(!panicked);
+
+    let reply = timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("EINTR reply within timeout")
+        .expect("reply channel remains open");
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EINTR, 42));
+}
+
+/// Only on macOS and FreeBSD can a reply write suspend.
+#[cfg(all(not(target_os = "linux"), not(feature = "async-io-runtime")))]
+#[tokio::test]
+async fn settle_does_not_join_a_finished_handler_twice() {
+    let (connection, mut kernel) = FuseConnection::memory();
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
+    tasks.spawn(Some(42), tracing::Span::none(), std::future::pending());
+    // A stopping runtime also cancels a handler before the session joins it.
+    tasks.running[0].0.abort();
+
+    // The grace period ends while the handler is joined but its EINTR reply is not written yet.
+    let gate = kernel.gate_next_async_write();
+    let grace_ends = async { gate.entered.await.expect("the reply write starts") };
+    timeout(
+        WAIT,
+        tasks.settle_with_deadline(Duration::from_secs(60), grace_ends),
+    )
+    .await
+    .expect("settle within timeout");
 
     let reply = timeout(WAIT, kernel.replies.recv())
         .await

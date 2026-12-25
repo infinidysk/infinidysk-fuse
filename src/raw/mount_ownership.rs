@@ -1164,7 +1164,7 @@ mod linux {
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
-    use crate::raw::connection::FuseConnection;
+    use crate::raw::connection::{FuseConnection, reject_during};
 
     #[derive(Debug)]
     pub(super) struct LinuxMount {
@@ -1297,12 +1297,28 @@ mod linux {
                 MountProbe::StillOurs => {}
             }
 
+            // `Owned` keeps the device open after the session ended, so nobody else answers. The
+            // unmount can wait for an answer: when the forked helper calls `exec`, the kernel
+            // flushes files that this process has open on the mount.
+            let unserved = match &conn {
+                UnmountConnection::Owned(owned) => {
+                    owned.as_deref().and_then(FuseConnection::as_fd_opt)
+                }
+                UnmountConnection::Live { .. } => None,
+            };
+            match unserved {
+                Some(fd) => reject_during(fd, || self.unmount(&conn)),
+                None => self.unmount(&conn),
+            }
+        }
+
+        fn unmount(&self, conn: &UnmountConnection) -> UnmountOutcome {
             #[cfg(feature = "unprivileged")]
             if self.unprivileged {
-                return self.unmount_fusermount3(&conn);
+                return self.unmount_fusermount3(conn);
             }
 
-            self.unmount_direct(&conn)
+            self.unmount_direct(conn)
         }
 
         fn unmount_direct(&self, conn: &UnmountConnection) -> UnmountOutcome {

@@ -12,6 +12,7 @@ use std::pin::pin;
     test
 ))]
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -30,6 +31,8 @@ pub use tokio::FuseConnection;
 
 #[cfg(test)]
 pub(crate) use memory::KernelSide;
+#[cfg(target_os = "linux")]
+pub(crate) use reject::{reject_during, reject_requests};
 
 #[cfg(feature = "async-io-runtime")]
 mod async_io;
@@ -40,6 +43,8 @@ mod async_io;
 mod handoff;
 #[cfg(test)]
 mod memory;
+#[cfg(target_os = "linux")]
+mod reject;
 #[cfg(all(
     feature = "tokio-runtime",
     any(target_os = "linux", target_os = "freebsd")
@@ -56,6 +61,9 @@ pub(crate) type CompleteIoResult<T, U> = (T, io::Result<U>);
 pub(crate) struct BlockingReads {
     state: Mutex<ReadsState>,
     exited: async_notify::Notify,
+    /// True while an OS unmount attempt runs. It lives here because the connection and the
+    /// attempt share this value also when the runtime, and with it the session, is gone.
+    pub(crate) unmounting: AtomicBool,
 }
 
 #[derive(Default)]
