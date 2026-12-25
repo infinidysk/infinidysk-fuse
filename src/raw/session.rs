@@ -733,13 +733,11 @@ impl RequestTasks {
     /// rejecting thread then goes on until that one returns.
     #[cfg(target_os = "linux")]
     async fn stop_rejecting(&mut self) {
+        // Not in `self` any more. A released thread can end at any moment, so `drop` starts a new one
+        // if an unmount attempt has begun by then. Two of them do not disturb each other.
         if let Some(rejecter) = self.rejecter.take() {
             rejecter.release();
-            if needs_answers(&self.shared.connection, &self.notifications) {
-                self.rejecter = Some(rejecter);
-            } else {
-                // Not in `self` any more, so `drop` starts a new thread for an unmount attempt that
-                // begins after this one has ended.
+            if !needs_answers(&self.shared.connection, &self.notifications) {
                 rejecter.exited.notified().await;
             }
         }
