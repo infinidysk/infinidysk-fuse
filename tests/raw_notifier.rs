@@ -256,6 +256,11 @@ async fn delete_cached_entry_without_poll() {
 // Keep blocking filesystem calls off the runtime workers serving FUSE requests,
 // and unmount even when an assertion in the probe fails.
 async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'static) {
+    // One mount at a time: between fork and exec, a `fusermount3` child of another test holds a
+    // copy of this test's open file, and the unmount then fails with EBUSY.
+    static MOUNTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = MOUNTS.lock().await;
+
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(State {
         content: Mutex::new(b"before".to_vec()),

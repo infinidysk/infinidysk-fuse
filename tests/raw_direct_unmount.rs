@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "tokio-runtime")]
 use infinidysk_fuse::raw::MountHandle;
@@ -265,6 +265,19 @@ fn open_dev_fuse_fd_count() -> usize {
         .count()
 }
 
+/// Waits for the descriptors of earlier tests to close, because a mount can disappear before the
+/// detached owner closes its device.
+fn wait_no_dev_fuse_fd() {
+    let deadline = Instant::now() + WAIT;
+    while open_dev_fuse_fd_count() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "an earlier test leaked its /dev/fuse descriptor"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
@@ -277,13 +290,13 @@ fn disabled_io_driver_panics_without_leaving_a_mount() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let runtime = Builder::new_current_thread().build().unwrap();
-    let before = open_dev_fuse_fd_count();
+    wait_no_dev_fuse_fd();
     let result = std::panic::catch_unwind(|| {
         runtime.block_on(Session::new(MountOptions::default()).mount(Idle::default(), &path))
     });
     assert!(result.is_err(), "mount requires the Tokio I/O driver");
     assert!(!is_mounted(&path));
-    assert_eq!(open_dev_fuse_fd_count(), before);
+    assert_eq!(open_dev_fuse_fd_count(), 0);
 }
 
 struct BusyDirectFs {
@@ -387,7 +400,7 @@ fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
     let directory = tempfile::tempdir().unwrap();
     let canonical = std::fs::canonicalize(directory.path()).unwrap();
     let runtime = one_blocking_thread();
-    let base_fuse_fds = open_dev_fuse_fd_count();
+    wait_no_dev_fuse_fd();
 
     watchdog("direct busy drop closes /dev/fuse", || {
         runtime.block_on(async {
@@ -407,7 +420,7 @@ fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
                 .await
                 .expect("direct mount");
             timeout(WAIT, ready.notified()).await.expect("direct ready");
-            assert_eq!(open_dev_fuse_fd_count(), base_fuse_fds + 1);
+            assert_eq!(open_dev_fuse_fd_count(), 1);
 
             let open_path = canonical.clone();
             let busy_dir = thread::spawn(move || std::fs::File::open(open_path))
@@ -431,7 +444,7 @@ fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
             // With NonBlockFuseConnection, `/dev/fuse` closes immediately after drop-time EBUSY
             // without waiting for a VFS access or process exit.
             timeout(WAIT, async {
-                while open_dev_fuse_fd_count() > base_fuse_fds {
+                while open_dev_fuse_fd_count() > 0 {
                     sleep(Duration::from_millis(10)).await;
                 }
             })
