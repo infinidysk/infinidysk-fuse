@@ -1544,7 +1544,11 @@ mod linux {
         read_consistent_mountinfo_with(
             MOUNTINFO_READ_ATTEMPTS,
             || {
-                let mut file = std::fs::File::open(&path)?;
+                // `NotFound` is only for a table without our mount, see `mountinfo_probe_stat`.
+                let mut file = std::fs::File::open(&path).map_err(|err| match err.kind() {
+                    io::ErrorKind::NotFound => io::Error::other(err),
+                    _ => err,
+                })?;
                 let mut content = Vec::new();
                 file.read_to_end(&mut content)?;
                 Ok((content, move || mount_table_changed(file.as_fd())))
