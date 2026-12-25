@@ -87,6 +87,16 @@ jobs:
           cargo test --locked -p infinidysk-fuse --test raw_reader_progress --test raw_shutdown_hang --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-asyncio.log
 
+      # These tests filter two system calls, which would take the setuid right of fusermount3.
+      - name: Mounted tests without unique mount IDs (root)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: |
+          set -o pipefail
+          cargo test --locked -p infinidysk-fuse --test raw_unmount --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture without_unique_mount_ids 2>&1 | tee mounted-root.log
+          grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-root.log
+          if grep 'skipped: needs root' mounted-root.log; then exit 1; fi
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
