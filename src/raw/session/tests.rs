@@ -2728,6 +2728,7 @@ async fn dropping_the_handle_runs_mount_cleanup() {
 }
 
 /// The unmount attempt decides when the device of a failed session closes.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dropping_the_handle_of_a_failed_session_does_not_keep_the_connection() {
     let (handle, mut kernel, _fs) = mount_handle(TestFs::default());

@@ -198,9 +198,10 @@ impl Drop for MountHandle {
             let mut state = self.control.lock_state();
             state.dropped = true;
             // Upgrade synchronously before returning from `Drop` so an immediate `drop(runtime)`
-            // cannot drop the last `Arc<FuseConnection>` before the ownership probe runs. The
-            // connection of a failed session belongs to the unmount attempt, which closes it.
-            if state.drop_live_connection.is_none() && !state.session_failed {
+            // cannot drop the last `Arc<FuseConnection>` before the ownership probe runs. On Linux,
+            // the connection of a failed session belongs to the unmount attempt, which closes it.
+            let failed_on_linux = cfg!(target_os = "linux") && state.session_failed;
+            if state.drop_live_connection.is_none() && !failed_on_linux {
                 state.drop_live_connection = self.connection.upgrade();
             }
             state.poll_waker = None;
@@ -753,8 +754,8 @@ struct SessionExit {
     /// True when the kernel sent `FUSE_DESTROY`, proving irreversible kernel-initiated unmount
     /// (past `vflush`) on platforms like FreeBSD and macOS.
     kernel_destroyed: bool,
-    /// The connection of a failed session on Linux. While it is open, the ownership check can
-    /// trust the device and mount ID without a unique mount ID (Linux before 6.8).
+    /// The connection of a failed session on Linux without unique mount IDs (before 6.8). While it
+    /// is open, the ownership check can trust the device and the reusable mount ID.
     connection: Option<Arc<FuseConnection>>,
 }
 
@@ -1422,13 +1423,9 @@ impl SessionOwner {
         if exit.kernel_destroyed {
             self.kernel_destroyed = true;
         }
-        // Otherwise the device closes now, because that ends the pending requests, which can keep
-        // the mount busy. An attempt in flight has the mount target and its own handle.
-        self.failed_connection = exit.connection.filter(|_| {
-            self.mount_target
-                .as_ref()
-                .is_some_and(MountTarget::needs_live_connection)
-        });
+        // An attempt in flight has the mount target and its own handle. It could wait for a request
+        // that only closing the device ends.
+        self.failed_connection = exit.connection.filter(|_| self.mount_target.is_some());
         self.session_outcome = Some(exit.result);
     }
 
@@ -1754,6 +1751,8 @@ impl SessionOwner {
             // `Session::inner_mount` has already dropped the last `Arc<FuseConnection>` and is
             // completing its `JoinHandle`; await its result so a refusal right as the session
             // fails still reports the session error instead of treating a dead session as live.
+            // Linux without unique mount IDs does not get here: the failed session returns its
+            // connection. The refusal counts as live, and the owner sees the failure next.
             if let Some(dispatch) = self.dispatch.take() {
                 let res = session_result(dispatch.await);
                 self.record_dispatch_result(res);
@@ -2387,7 +2386,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         reader_exit_timeout: Duration,
         in_flight_drop_grace: Duration,
     ) -> MountHandle {
-        let dispatch = self.start();
+        let dispatch = self.start(mount_target.needs_live_connection());
         let control = Arc::new(OwnerControl::default());
         let owner = SessionOwner {
             control: control.clone(),
@@ -2421,11 +2420,12 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         }
     }
 
-    /// Spawns the session. A panic in it becomes the session error.
-    fn start(mut self) -> JoinHandle<SessionExit> {
+    /// Spawns the session. A panic in it becomes the session error. The device of a
+    /// failed session closes at once and ends the pending requests, unless the unmount needs it.
+    fn start(mut self, unmount_needs_connection: bool) -> JoinHandle<SessionExit> {
         // Outside the caught future, so a panic does not close it.
         let connection = self.fuse_connection.clone();
-        let connection = connection.filter(|_| cfg!(target_os = "linux"));
+        let connection = connection.filter(|_| unmount_needs_connection);
         let session = AssertUnwindSafe(async move {
             let result = self.run_session().await;
             (result, self.kernel_destroyed)

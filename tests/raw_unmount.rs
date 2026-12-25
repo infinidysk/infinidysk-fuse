@@ -979,8 +979,17 @@ fn without_unique_mount_ids_an_external_unmount_is_not_an_error() {
 /// serves the device any more, so the unmount must not keep it open: the helper inherits the open
 /// file, and `exec` waits for the reply to its flush.
 #[test]
-#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
-fn dropping_the_runtime_after_a_session_error_closes_the_device() {
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_dropping_the_runtime_closes_the_device() {
+    // On its own thread, which inherits the filter, because it blocks on its own runtimes.
+    run_without_unique_mount_ids(|| async {
+        std::thread::spawn(drop_the_runtime_after_a_session_error)
+            .join()
+            .unwrap();
+    });
+}
+
+fn drop_the_runtime_after_a_session_error() {
     let _ = installed_drop_teardown_tracker();
     let checks = tokio::runtime::Runtime::new().unwrap();
     let _guard = checks.block_on(mount_test_guard());
