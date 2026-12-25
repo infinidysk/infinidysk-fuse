@@ -199,8 +199,9 @@ impl Notify {
     ///
     /// On Linux, invalidating data waits for the reads in flight on those pages. Nothing can
     /// interrupt this wait. A process that is killed during it stays until every read gets a reply
-    /// or somebody aborts the FUSE connection. Stop dispatch before you end the process: drop the
-    /// [`MountHandle`](crate::raw::MountHandle), or unmount successfully. The handlers then have
+    /// or somebody aborts the FUSE connection. Stop dispatch before you end the process: unmount
+    /// successfully, or drop the [`MountHandle`](crate::raw::MountHandle), keep the runtime running
+    /// and wait until this call returns. The drop itself does not wait. The handlers then have
     /// [`callback_grace`](crate::MountOptions::callback_grace) to finish. After that they are
     /// cancelled, and each read gets a reply when its handler has stopped. A refused unmount does
     /// not stop dispatch, and a blocked reader keeps its file open, so

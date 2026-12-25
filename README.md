@@ -239,8 +239,9 @@ invalidation and publication. Check the result before reporting publication
 complete. A negative offset invalidates attributes only; a zero length
 invalidates all cached data from `offset` onward. On Linux, invalidating data
 waits for the reads in flight on those pages, and not even `SIGKILL` interrupts
-that wait. Stop dispatch before you end the process: drop the handle, or unmount
-successfully. A refused unmount does not stop dispatch. For `retrieve`, success
+that wait. Stop dispatch before you end the process: unmount successfully, or
+drop the handle, keep the runtime running and wait until `invalid_inode`
+returns. A refused unmount does not stop dispatch. For `retrieve`, success
 means the request was sent; data arrives later through `notify_reply`. A failed
 `store` can leave partially stored data.
 
