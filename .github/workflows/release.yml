@@ -37,8 +37,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" \
-            --jq '.[] | select(.object.sha == env.GITHUB_SHA) | .ref')
+          # Only the tag of the version in this commit counts, not any other `v*` tag.
+          version=$(gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$GITHUB_SHA" --jq '."."')
+          export TAG="refs/tags/v$version"
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" \
+            --jq '.[] | select(.ref == env.TAG and .object.sha == env.GITHUB_SHA) | .ref')
           if [ -n "$tag" ]; then echo "on_commit=true" >> "$GITHUB_OUTPUT"; fi
 
   # Skipped when CI fails or is cancelled. The tag and the GitHub release exist by then. If the
