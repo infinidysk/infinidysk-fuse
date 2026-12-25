@@ -89,8 +89,8 @@ pub(super) fn stderr_pipe() -> io::Result<(Stdio, File)> {
 /// it after the helper exited, when all its output is in the pipe.
 #[cfg(target_os = "linux")]
 pub(super) fn check_mount_helper(status: ExitStatus, stderr: File) -> io::Result<()> {
-    /// More than the few lines that the helper prints.
-    const LIMIT: u64 = 4096;
+    /// What a pipe holds. A child of the helper could go on writing.
+    const LIMIT: u64 = 64 * 1024;
 
     let mut output = Vec::new();
     // `WouldBlock` means that another process still holds the pipe. `output` keeps what came before.
@@ -110,9 +110,12 @@ pub(super) fn check_mount_helper(status: ExitStatus, stderr: File) -> io::Result
 }
 
 /// Joins the lines of the helper's stderr into one, without the program name in front of each.
+/// Keeps the end of a long text, because the reason for a refusal is the last line.
 #[cfg(target_os = "linux")]
 fn helper_message(stderr: &str) -> String {
-    stderr
+    const MAX_CHARS: usize = 4096;
+
+    let mut message = stderr
         .lines()
         .map(|line| {
             // libfuse 3.18 util/fusermount.c prints `argv[0]`, which is the full path here.
@@ -120,16 +123,20 @@ fn helper_message(stderr: &str) -> String {
                 .split_once("fusermount3: ")
                 .map_or(line, |(_, message)| message);
             // It also quotes any line of /etc/fuse.conf that it does not know. Drop that quote.
-            if line.starts_with("unknown parameter in ") {
-                line.split(": ").next().unwrap_or(line)
-            } else {
-                line
+            match line.find("unknown parameter in ") {
+                Some(start) => line[start..].split(": ").next().unwrap_or_default(),
+                None => line,
             }
             .trim()
         })
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("; ");
+    if let Some((last_cut, _)) = message.char_indices().rev().nth(MAX_CHARS) {
+        let kept = message.ceil_char_boundary(last_cut + 1);
+        message.replace_range(..kept, "...");
+    }
+    message
 }
 
 /// Unmounts `mount_path` after `fusermount3` mounted it but the descriptor handoff failed.
@@ -217,7 +224,7 @@ fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{ErrorKind, IoSlice, Read};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
@@ -234,7 +241,7 @@ mod tests {
     /// close-on-exec (macOS), a child spawned by one test can inherit another test's descriptor.
     static SPAWN: Mutex<()> = Mutex::new(());
 
-    fn serialize() -> MutexGuard<'static, ()> {
+    pub(crate) fn serialize() -> MutexGuard<'static, ()> {
         SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -345,6 +352,17 @@ mod tests {
             "unknown parameter in /etc/fuse.conf at line 3; mount failed: Operation not permitted"
         );
         assert_eq!(helper_message("\n"), "");
+
+        // The helper's own path can contain its name, and many warnings can come first.
+        let quote = "/x/fusermount3: y/fusermount3: unknown parameter in /etc/fuse.conf at line 3: 'pw: x'\n";
+        let refused = "/usr/bin/fusermount3: mount failed: Operation not permitted\n";
+        let message = helper_message(&(quote.repeat(200) + refused));
+        assert!(!message.contains("pw"), "{message}");
+        assert!(message.starts_with("..."), "{message}");
+        assert!(
+            message.ends_with("; mount failed: Operation not permitted"),
+            "{message}"
+        );
     }
 
     #[test]

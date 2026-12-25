@@ -562,13 +562,16 @@ mod macos_tests {
 mod linux_helper_tests {
     use std::process::Command;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::FuseConnection;
+    use super::handoff::tests::serialize;
     use crate::MountOptions;
 
     /// The error of a mount through a fake `fusermount3` with this shell script as its body.
     async fn mount_error(script: &str) -> String {
+        const LIMIT: Duration = Duration::from_secs(5);
+
         let dir = tempfile::tempdir().expect("temporary directory");
         let helper = dir.path().join("fusermount3");
         // A child writes the file. A descriptor of this process could leak into a child of
@@ -584,21 +587,34 @@ mod linux_helper_tests {
             .expect("run sh");
         assert!(written.success());
 
+        let started = Instant::now();
         let mount = FuseConnection::new_with_unprivileged(
             &helper,
             MountOptions::default(),
             dir.path(),
             Arc::new(async_notify::Notify::new()),
         );
-        tokio::time::timeout(Duration::from_secs(5), mount)
+        let error = tokio::time::timeout(LIMIT, mount)
             .await
             .expect("the mount call does not wait for the pipe")
-            .expect_err("the helper refused")
-            .to_string()
+            .expect_err("the helper refused");
+        // The timeout does not see a read that blocks the thread.
+        assert!(started.elapsed() < LIMIT, "the read waited for the pipe");
+        error.to_string()
     }
 
-    #[tokio::test]
-    async fn refused_mount_reports_what_the_helper_printed() {
+    #[test]
+    fn refused_mount_reports_what_the_helper_printed() {
+        // The children must not hold copies of another test's descriptors.
+        let _serial = serialize();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime")
+            .block_on(refused_mounts());
+    }
+
+    async fn refused_mounts() {
         const REASON: &str =
             "option allow_other only allowed if 'user_allow_other' is set in /etc/fuse.conf";
         let print = format!(r#"echo "$0: {REASON}" >&2"#);
@@ -613,7 +629,7 @@ mod linux_helper_tests {
 
         // More than a pipe holds.
         let flood = mount_error("head -c 200000 /dev/zero | tr '\\0' x >&2; exit 1").await;
-        assert!(flood.starts_with("fusermount3 failed (exit status: 1): xxx"));
+        assert!(flood.starts_with("fusermount3 failed (exit status: 1): ...xxx"));
         assert!(flood.len() < 5000, "{}", flood.len());
 
         let locale = mount_error(r#"echo "$LC_ALL" >&2; exit 1"#).await;
