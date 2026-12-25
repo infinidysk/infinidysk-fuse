@@ -10,10 +10,16 @@
 
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use std::io::{self, IoSliceMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{ExitStatus, Stdio};
 
 use nix::sys::socket::{self, AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockType};
 
@@ -64,6 +70,66 @@ pub(super) fn spawn_helper<T>(
     let spawned = spawn(command);
     drop(helper_end);
     spawned
+}
+
+/// A pipe for the stderr of `fusermount3`: `(helper end, our end)`.
+///
+/// Both ends are non-blocking, so nobody waits for the other side. A helper that prints more than
+/// the pipe holds loses the rest, and [`check_mount_helper`] does not wait for a child of the
+/// helper that keeps the pipe open.
+#[cfg(target_os = "linux")]
+pub(super) fn stderr_pipe() -> io::Result<(Stdio, File)> {
+    use nix::fcntl::OFlag;
+
+    let (ours, helper_end) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+    Ok((helper_end.into(), ours.into()))
+}
+
+/// Returns an error with the helper's own message unless `fusermount3` exited with success. Call
+/// it after the helper exited, when all its output is in the pipe.
+#[cfg(target_os = "linux")]
+pub(super) fn check_mount_helper(status: ExitStatus, stderr: File) -> io::Result<()> {
+    /// More than the few lines that the helper prints.
+    const LIMIT: u64 = 4096;
+
+    let mut output = Vec::new();
+    // `WouldBlock` means that another process still holds the pipe. `output` keeps what came before.
+    let _ = stderr.take(LIMIT).read_to_end(&mut output);
+    let message = helper_message(&String::from_utf8_lossy(&output));
+
+    if !status.success() {
+        let separator = if message.is_empty() { "" } else { ": " };
+        return Err(io::Error::other(format!(
+            "fusermount3 failed ({status}){separator}{message}"
+        )));
+    }
+    if !message.is_empty() {
+        tracing::warn!(%message, "fusermount3 mounted with a warning");
+    }
+    Ok(())
+}
+
+/// Joins the lines of the helper's stderr into one, without the program name in front of each.
+#[cfg(target_os = "linux")]
+fn helper_message(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(|line| {
+            // libfuse 3.18 util/fusermount.c prints `argv[0]`, which is the full path here.
+            let line = line
+                .split_once("fusermount3: ")
+                .map_or(line, |(_, message)| message);
+            // It also quotes any line of /etc/fuse.conf that it does not know. Drop that quote.
+            if line.starts_with("unknown parameter in ") {
+                line.split(": ").next().unwrap_or(line)
+            } else {
+                line
+            }
+            .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Unmounts `mount_path` after `fusermount3` mounted it but the descriptor handoff failed.
@@ -266,6 +332,19 @@ mod tests {
         // The helper exited and the parent's copy was closed by spawn_helper.
         let ours = UnixStream::from(ours);
         assert!(peer_closed(&ours), "spawn_helper kept the helper end open");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_message_is_one_line_without_program_names_or_config_contents() {
+        let stderr = "/usr/bin/fusermount3: unknown parameter in /etc/fuse.conf at line 3: 'pw: x'\n\
+            \n\
+            /usr/bin/fusermount3: mount failed: Operation not permitted\n";
+        assert_eq!(
+            helper_message(stderr),
+            "unknown parameter in /etc/fuse.conf at line 3; mount failed: Operation not permitted"
+        );
+        assert_eq!(helper_message("\n"), "");
     }
 
     #[test]

@@ -557,3 +557,71 @@ mod macos_tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
+mod linux_helper_tests {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::FuseConnection;
+    use crate::MountOptions;
+
+    /// The error of a mount through a fake `fusermount3` with this shell script as its body.
+    async fn mount_error(script: &str) -> String {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let helper = dir.path().join("fusermount3");
+        // A child writes the file. A descriptor of this process could leak into a child of
+        // another test, and the exec would then fail with ETXTBSY.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod +x "$0""#,
+            ])
+            .arg(&helper)
+            .arg(script)
+            .status()
+            .expect("run sh");
+        assert!(written.success());
+
+        let mount = FuseConnection::new_with_unprivileged(
+            &helper,
+            MountOptions::default(),
+            dir.path(),
+            Arc::new(async_notify::Notify::new()),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mount)
+            .await
+            .expect("the mount call does not wait for the pipe")
+            .expect_err("the helper refused")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn refused_mount_reports_what_the_helper_printed() {
+        const REASON: &str =
+            "option allow_other only allowed if 'user_allow_other' is set in /etc/fuse.conf";
+        let print = format!(r#"echo "$0: {REASON}" >&2"#);
+        let expected = format!("fusermount3 failed (exit status: 1): {REASON}");
+
+        let refused = mount_error(&format!("{print}; exit 1")).await;
+        assert_eq!(refused, expected);
+
+        // A child of the helper keeps the pipe open.
+        let held = mount_error(&format!("{print}; sleep 10 <&- >&- & exit 1")).await;
+        assert_eq!(held, expected);
+
+        // More than a pipe holds.
+        let flood = mount_error("head -c 200000 /dev/zero | tr '\\0' x >&2; exit 1").await;
+        assert!(flood.starts_with("fusermount3 failed (exit status: 1): xxx"));
+        assert!(flood.len() < 5000, "{}", flood.len());
+
+        let locale = mount_error(r#"echo "$LC_ALL" >&2; exit 1"#).await;
+        assert_eq!(locale, "fusermount3 failed (exit status: 1): C");
+
+        assert_eq!(
+            mount_error("exit 1").await,
+            "fusermount3 failed (exit status: 1)"
+        );
+    }
+}

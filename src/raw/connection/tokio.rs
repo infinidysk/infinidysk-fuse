@@ -77,8 +77,6 @@ use super::{Slot, combine_macos_handoff_error};
     target_os = "macos"
 ))]
 use crate::MountOptions;
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
-use crate::find_fusermount3;
 
 #[derive(Debug)]
 pub struct FuseConnection {
@@ -139,14 +137,19 @@ impl FuseConnection {
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     pub async fn new_with_unprivileged(
+        helper: &Path,
         mount_options: MountOptions,
         mount_path: impl AsRef<Path>,
         unmount_notify: Arc<Notify>,
     ) -> io::Result<Self> {
         let reads = Arc::default();
-        let connection =
-            NonBlockFuseConnection::new_with_unprivileged(mount_options, mount_path, &reads)
-                .await?;
+        let connection = NonBlockFuseConnection::new_with_unprivileged(
+            helper,
+            mount_options,
+            mount_path,
+            &reads,
+        )
+        .await?;
 
         Ok(Self {
             unmount_notify,
@@ -488,13 +491,14 @@ impl NonBlockFuseConnection {
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     async fn new_with_unprivileged(
+        helper: &Path,
         mount_options: MountOptions,
         mount_path: impl AsRef<Path>,
         reads: &Arc<BlockingReads>,
     ) -> io::Result<Self> {
         let (helper_end, our_end) = handoff::comm_pair(SockType::SeqPacket)?;
 
-        let binary_path = find_fusermount3()?;
+        let (helper_stderr, stderr) = handoff::stderr_pipe()?;
 
         let options = mount_options.build_with_unprivileged();
 
@@ -502,32 +506,33 @@ impl NonBlockFuseConnection {
 
         let mount_path = mount_path.as_ref().as_os_str().to_os_string();
 
-        let mut command = std::process::Command::new(&binary_path);
-        command.args([OsString::from("-o"), options, mount_path.clone()]);
+        let mut command = std::process::Command::new(helper);
+        command
+            .env("LC_ALL", "C")
+            .args([OsString::from("-o"), options, mount_path.clone()]);
         // Our copy of the helper end closes once spawned, so the receive below ends when the
         // helper exits without sending.
         let mut child = handoff::spawn_helper(command, helper_end, |command| {
-            Command::from(command).spawn()
+            Command::from(command).stderr(helper_stderr).spawn()
         })?;
 
-        if !child.wait().await?.success() {
-            return Err(io::Error::other("fusermount run failed"));
-        }
+        handoff::check_mount_helper(child.wait().await?, stderr)?;
 
         let fd = {
-            let binary_path = binary_path.clone();
+            let helper = helper.to_owned();
             let mount_path = mount_path.clone();
             task::spawn_blocking(move || {
                 handoff::recv_fd(our_end).inspect_err(|_| {
-                    handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
+                    handoff::unmount_after_failed_handoff(&helper, &mount_path);
                 })
             })
             .await
             .map_err(io::Error::other)??
         };
 
+        let helper = helper.to_owned();
         Self::from_fd_or_unmount(fd, reads, move || {
-            handoff::unmount_after_failed_handoff(&binary_path, &mount_path);
+            handoff::unmount_after_failed_handoff(&helper, &mount_path);
         })
         .await
     }

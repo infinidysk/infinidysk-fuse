@@ -39,6 +39,8 @@ use tracing::{Instrument, Span, debug, debug_span, error, instrument, warn};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::MountOptions;
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+use crate::find_fusermount3;
 use crate::helper::*;
 use crate::notify::Notify;
 use crate::raw::abi::*;
@@ -2143,6 +2145,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let notify = Arc::new(async_notify::Notify::new());
         let fuse_connection = FuseConnection::new_with_unprivileged(
+            &find_fusermount3()?,
             self.mount_options.clone(),
             &canonical_path,
             notify.clone(),
