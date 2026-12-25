@@ -204,13 +204,13 @@ FreeBSD ignores both background fields.
   `FUSE_DESTROY`, the session replies after `destroy` completes. If the grace
   timer cannot start, cancellation begins immediately. The grace period does
   not bound total shutdown time.
-- **Requests during shutdown (Linux)**: Dispatch stops when the handle is
-  dropped, when an unmount succeeds, or when the session fails. From then on
-  until the device closes, new requests are answered with `ENOTCONN` and do
-  not reach the filesystem. For buffered reads, some kernels report `EIO` to
-  the application instead. This also holds when the runtime is dropped while a
-  notification or an unmount is already in flight. A refused unmount, for
-  example with `EBUSY`, does not stop dispatch.
+- **Requests during shutdown (Linux)**: Dispatch stops when the session owner
+  sees that the handle was dropped, when an unmount succeeds, or when the
+  session fails. From then on until the device closes, new requests are
+  answered with `ENOTCONN` and do not reach the filesystem. For buffered reads,
+  some kernels report `EIO` to the application instead. This also holds when
+  the runtime is dropped while a notification or an unmount is already in
+  flight. A refused unmount, for example with `EBUSY`, does not stop dispatch.
 
 ## Notifications
 
