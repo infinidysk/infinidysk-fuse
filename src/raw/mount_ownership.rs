@@ -301,7 +301,7 @@ struct LinuxPathStat {
 #[cfg(any(target_os = "linux", test))]
 fn probe_linux_with(
     identity: Option<LinuxIdentity>,
-    stat_path: impl FnOnce() -> io::Result<LinuxPathStat>,
+    stat_path: impl Fn() -> io::Result<LinuxPathStat>,
     poll_err: impl FnOnce() -> io::Result<bool>,
     statmount: impl FnOnce(u64) -> io::Result<()>,
 ) -> MountProbe {
@@ -337,8 +337,12 @@ fn probe_linux_with(
         }
     } else if has_pollerr {
         // The device and legacy mount ID can both be recycled after disconnect. A match is good
-        // enough to report the mount, but not to detach it.
-        if path_stat.is_ok_and(|ps| ps == identity.stat) {
+        // enough to report the mount, but not to detach it. An external unmount can end the
+        // connection after the first sample. It removes the mount from the table before that, so a
+        // second sample shows it.
+        let matches =
+            |sample: io::Result<LinuxPathStat>| sample.is_ok_and(|ps| ps == identity.stat);
+        if matches(path_stat) && matches(stat_path()) {
             return MountProbe::unknown(
                 "the fuse connection ended, and a mount with our device and mount ID is still at \
                  the path; without a unique mount ID it can be our dead mount or a replacement",
@@ -2734,12 +2738,27 @@ mod tests {
             legacy_mount_id: TEST_MOUNT.legacy_mount_id + 1,
             ..TEST_MOUNT
         };
-        // A mount that is still attached must not pass for one that is gone.
-        for (path_stat, gone) in [(TEST_MOUNT, false), (other, true)] {
+        // A mount that is still attached must not pass for one that is gone. It can also go away
+        // between the first sample and the poll.
+        for (before_poll, after_poll, gone) in [
+            (TEST_MOUNT, TEST_MOUNT, false),
+            (TEST_MOUNT, other, true),
+            (other, other, true),
+        ] {
+            let polled = std::cell::Cell::new(false);
             let probe = probe_linux_with(
                 id,
-                || Ok(path_stat),
-                || Ok(true),
+                || {
+                    Ok(if polled.get() {
+                        after_poll
+                    } else {
+                        before_poll
+                    })
+                },
+                || {
+                    polled.set(true);
+                    Ok(true)
+                },
                 |_| unreachable!("no unique mount ID"),
             );
             assert!(matches!(
