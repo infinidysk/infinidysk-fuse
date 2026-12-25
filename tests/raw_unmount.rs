@@ -454,7 +454,6 @@ async fn mount_failing_gated(path: &Path) -> (MountHandle, Arc<Notify>) {
 async fn unmount_after_a_session_error_unmounts() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_unique_ids = supports_unique_mount_ids();
     let mut handle = mount_failing(&path).await;
 
     let err = timeout(WAIT, handle.unmount())
@@ -462,17 +461,7 @@ async fn unmount_after_a_session_error_unmounts() {
         .expect("unmount within the timeout")
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
-    if has_unique_ids {
-        assert!(!is_mounted(&path));
-    } else if is_mounted(&path) {
-        // Without unique IDs, whether teardown raced before or after the session closed `/dev/fuse`
-        // determines whether the mount detached or failed closed; clean up if still mounted.
-        let path_for_unmount = path.clone();
-        tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
-            .await
-            .unwrap();
-        assert!(!is_mounted(&path));
-    }
+    assert!(!is_mounted(&path));
 }
 
 #[tokio::test]
@@ -480,7 +469,6 @@ async fn unmount_after_a_session_error_unmounts() {
 async fn awaiting_handle_after_session_error_detaches_automatically() {
     let _guard = mount_test_guard().await;
     let (_directory, path) = temp_mount_dir();
-    let has_unique_ids = supports_unique_mount_ids();
     let mut handle = mount_failing(&path).await;
 
     let err = timeout(WAIT, &mut handle)
@@ -489,28 +477,14 @@ async fn awaiting_handle_after_session_error_detaches_automatically() {
         .expect_err("init failed");
     assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
 
-    if has_unique_ids {
-        assert!(
-            !is_mounted(&path),
-            "automatic cleanup must detach dead mount before handle future resolves"
-        );
-        timeout(WAIT, handle.unmount())
-            .await
-            .expect("idempotent unmount within timeout")
-            .expect("idempotent unmount succeeds");
-    } else {
-        assert!(is_mounted(&path));
-        let err = timeout(WAIT, handle.unmount())
-            .await
-            .expect("unmount within timeout")
-            .expect_err("unmount fails closed without a unique ID after fd closed");
-        assert_eq!(err.kind(), std::io::ErrorKind::Other, "{err}");
-        let path_for_unmount = path.clone();
-        tokio::task::spawn_blocking(move || external_unmount(&path_for_unmount))
-            .await
-            .unwrap();
-        assert!(!is_mounted(&path));
-    }
+    assert!(
+        !is_mounted(&path),
+        "automatic cleanup must detach dead mount before handle future resolves"
+    );
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("idempotent unmount within timeout")
+        .expect("idempotent unmount succeeds");
 }
 
 #[tokio::test]
@@ -594,6 +568,7 @@ struct ProbeFs {
     init_gate: Option<Arc<Notify>>,
     lookup_gate: Option<Arc<Notify>>,
     lookup_entered: Arc<Notify>,
+    panic_on_lookup: bool,
     ready: Arc<Notify>,
     destroyed: Arc<Notify>,
     lookups: Arc<AtomicUsize>,
@@ -610,6 +585,7 @@ impl Default for ProbeFs {
             init_gate: None,
             lookup_gate: None,
             lookup_entered: Arc::new(Notify::new()),
+            panic_on_lookup: false,
             ready: Arc::new(Notify::new()),
             destroyed: Arc::new(Notify::new()),
             lookups: Arc::new(AtomicUsize::new(0)),
@@ -695,6 +671,10 @@ impl Filesystem for ProbeFs {
         if parent == 1 && name == "probe" {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.lookup_entered.notify_one();
+            assert!(
+                !self.panic_on_lookup,
+                "handler panic for the regression test"
+            );
             if let Some(gate) = &self.lookup_gate {
                 gate.notified().await;
             }
@@ -818,6 +798,144 @@ fn supports_unique_mount_ids() -> bool {
         )
     };
     res == 0
+}
+
+/// Runs `test` on a thread where `listmount` and `statmount` return ENOSYS, as on Linux before
+/// 6.8. Needs root, because without it the filter also takes the setuid right of `fusermount3`.
+fn run_without_unique_mount_ids<F: Future<Output = ()> + 'static>(test: fn() -> F) {
+    use linux_raw_sys::general::{__NR_listmount, __NR_statmount};
+
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+
+    let run = move || {
+        let op = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        // Load the syscall number, then return ENOSYS for the two calls and allow the others.
+        let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        let ret = libc::BPF_RET | libc::BPF_K;
+        let mut filter = [
+            op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+            op(equal, __NR_statmount, 1, 0),
+            op(equal, __NR_listmount, 0, 1),
+            op(ret, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32, 0, 0),
+            op(ret, libc::SECCOMP_RET_ALLOW, 0, 0),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: `program` points to `filter`, and both live until the call returns. The filter
+        // applies to this thread and to the threads and processes that it starts.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                0,
+                &raw const program,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        assert!(!supports_unique_mount_ids());
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test());
+    };
+    std::thread::spawn(run).join().unwrap();
+}
+
+async fn mount_probe_fs(fs: ProbeFs, path: &Path) -> MountHandle {
+    let ready = fs.ready.clone();
+    let mut options = MountOptions::default();
+    options.fs_name("infinidysk-fuse-no-unique-id");
+    let handle = Session::new(options)
+        .mount_with_unprivileged(fs, path)
+        .await
+        .expect("explicitly requested kernel test requires working FUSE");
+    timeout(WAIT, ready.notified()).await.expect("ready");
+    handle
+}
+
+#[test]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_a_handler_panic_unmounts() {
+    run_without_unique_mount_ids(|| async {
+        let _guard = mount_test_guard().await;
+        let (_directory, path) = temp_mount_dir();
+        let fs = ProbeFs {
+            panic_on_lookup: true,
+            ..Default::default()
+        };
+        let mut handle = mount_probe_fs(fs, &path).await;
+
+        bounded_metadata(path.join("probe"), WAIT, "lookup that panics")
+            .await
+            .expect_err("the handler panicked");
+        timeout(WAIT, &mut handle)
+            .await
+            .expect("the session ends within the timeout")
+            .expect_err("a handler panicked");
+        assert!(!is_mounted(&path));
+        timeout(WAIT, handle.unmount())
+            .await
+            .expect("unmount within the timeout")
+            .expect("the mount is already gone");
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_an_aborted_connection_is_an_error() {
+    run_without_unique_mount_ids(|| async {
+        let _guard = mount_test_guard().await;
+        let (_directory, path) = temp_mount_dir();
+        let mut handle = mount_probe_fs(ProbeFs::default(), &path).await;
+
+        let connection = fusectl_dir(&path).expect("the mount is in mountinfo");
+        std::fs::write(connection.join("abort"), "1").expect("abort the connection of this mount");
+        let result = timeout(WAIT, &mut handle)
+            .await
+            .expect("the session ends within the timeout");
+        // The ID could belong to another mount by now, so the library must not detach it.
+        assert!(is_mounted(&path));
+        result.expect_err("the dead mount is still attached");
+        timeout(WAIT, handle.unmount())
+            .await
+            .expect("unmount within the timeout")
+            .expect_err("the ownership cannot be verified");
+        assert!(is_mounted(&path));
+
+        external_unmount(&path);
+        assert!(!is_mounted(&path));
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_an_external_unmount_is_not_an_error() {
+    run_without_unique_mount_ids(|| async {
+        let _guard = mount_test_guard().await;
+        let (_directory, path) = temp_mount_dir();
+        let handle = mount_probe_fs(ProbeFs::default(), &path).await;
+
+        let mount_path = path.clone();
+        tokio::task::spawn_blocking(move || external_unmount(&mount_path))
+            .await
+            .unwrap();
+        timeout(WAIT, handle)
+            .await
+            .expect("the session ends within the timeout")
+            .expect("the mount is gone");
+    });
 }
 
 /// Panics in INIT without sending a reply, so only closing `/dev/fuse` wakes pending kernel access.

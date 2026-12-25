@@ -262,10 +262,14 @@ after the mount is attached, even on a kernel that lacks these calls.
 
 If `listmount` is unavailable or denied, or no listed mount can be queried
 because `statmount` is unavailable or denied, cleanup requires a live FUSE
-connection and matching device and legacy mount IDs. Linux can reuse a
-legacy ID. If you keep a bind mount of the same filesystem, unmount the
-original, then bind it back at the same path, the old handle can detach
-the replacement if Linux reuses that ID.
+connection and matching device and legacy mount IDs. If the connection ends
+first, for example through `umount -f` on a busy mount, the library does not
+detach the mount. If the mount is still attached then, `handle.await` returns
+an error, and the mount needs external cleanup.
+
+Linux can reuse a legacy ID. If you keep a bind mount of the same filesystem,
+unmount the original, then bind it back at the same path, the old handle can
+detach the replacement if Linux reuses that ID.
 
 If some mounts are readable but the FUSE mount cannot be identified,
 the library refuses to detach it. This includes a denial specific to

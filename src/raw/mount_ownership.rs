@@ -44,9 +44,10 @@ pub(crate) enum MountProbe {
         reason: String,
         /// Set when the FUSE device connection is already dead or closed and the OS provides no
         /// non-recyclable mount-instance ID (Linux without `listmount` and `statmount`, FreeBSD
-        /// and macOS with 16-bit wrapping FSIDs). Explicit `unmount()` still returns an error;
-        /// `Drop` logs at debug level for clean external unmounts and warn level after session
-        /// failure.
+        /// and macOS with 16-bit wrapping FSIDs). Not set when Linux still shows our device and
+        /// mount ID at the path, because the mount is then most likely still attached. Explicit
+        /// `unmount()` still returns an error; `Drop` logs at debug level for clean external
+        /// unmounts and warn level after session failure.
         unverifiable_dead_conn: bool,
     },
 }
@@ -322,7 +323,14 @@ fn probe_linux_with(
             }
         }
     } else if has_pollerr {
-        // The device and legacy mount ID can both be recycled after disconnect.
+        // The device and legacy mount ID can both be recycled after disconnect. A match is good
+        // enough to report the mount, but not to detach it.
+        if path_stat.is_ok_and(|ps| ps == identity.stat) {
+            return MountProbe::unknown(
+                "the fuse connection ended, but the mount is still attached and its ownership \
+                 cannot be verified without a unique mount ID",
+            );
+        }
         return MountProbe::Unknown {
             reason: "cannot verify mount ownership after POLLERR without a unique mount ID".into(),
             unverifiable_dead_conn: true,
@@ -2705,19 +2713,26 @@ mod tests {
             stat: TEST_MOUNT,
             unique_mount_id: None,
         });
-        let probe = probe_linux_with(
-            id,
-            || Ok(TEST_MOUNT),
-            || Ok(true),
-            |_| unreachable!("no unique mount ID"),
-        );
-        assert!(matches!(
-            probe,
-            MountProbe::Unknown {
-                unverifiable_dead_conn: true,
-                ..
-            }
-        ));
+        let other = LinuxPathStat {
+            legacy_mount_id: TEST_MOUNT.legacy_mount_id + 1,
+            ..TEST_MOUNT
+        };
+        // A mount that is still attached must not pass for one that is gone.
+        for (path_stat, gone) in [(TEST_MOUNT, false), (other, true)] {
+            let probe = probe_linux_with(
+                id,
+                || Ok(path_stat),
+                || Ok(true),
+                |_| unreachable!("no unique mount ID"),
+            );
+            assert!(matches!(
+                probe,
+                MountProbe::Unknown {
+                    unverifiable_dead_conn,
+                    ..
+                } if unverifiable_dead_conn == gone
+            ));
+        }
     }
 
     #[test]
