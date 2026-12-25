@@ -209,8 +209,8 @@ FreeBSD ignores both background fields.
   until the device closes, new requests are answered with `ENOTCONN` and do
   not reach the filesystem. For buffered reads, some kernels report `EIO` to
   the application instead. This also holds when the runtime is dropped while a
-  notification or an unmount is in flight. A refused unmount, for example with
-  `EBUSY`, does not stop dispatch.
+  notification or an unmount is already in flight. A refused unmount, for
+  example with `EBUSY`, does not stop dispatch.
 
 ## Notifications
 
