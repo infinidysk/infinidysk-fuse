@@ -20,6 +20,8 @@ jobs:
     concurrency:
       group: release-please
       cancel-in-progress: false
+      # By default a newer push cancels the run that waits here, and its publish job with it.
+      queue: max
     permissions:
       contents: write
       pull-requests: write
