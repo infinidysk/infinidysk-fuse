@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.1](https://github.com/infinidysk/infinidysk-fuse/compare/v0.14.0...v0.14.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **deps:** bump the cargo-minor-patch group with 4 updates ([#100](https://github.com/infinidysk/infinidysk-fuse/issues/100)) ([@dependabot](https://github.com/dependabot)[bot]) ([f7c413a](https://github.com/infinidysk/infinidysk-fuse/commit/f7c413ab3bae25f99b360b42c4c7d833c8cbc0f6))
+* **mount:** a comma or backslash in fs_name works with mount_with_unprivileged ([#150](https://github.com/infinidysk/infinidysk-fuse/issues/150)) ([@hoivikaj](https://github.com/hoivikaj)) ([8d22f46](https://github.com/infinidysk/infinidysk-fuse/commit/8d22f469ad41700cee8c2d8dc5c6d29e1827faff))
+* **mount:** a failed session no longer leaves a dead mount behind before Linux 6.8 or with Docker's default seccomp profile ([#154](https://github.com/infinidysk/infinidysk-fuse/issues/154)) ([@hoivikaj](https://github.com/hoivikaj)) ([224eb52](https://github.com/infinidysk/infinidysk-fuse/commit/224eb520eea588c99ddd26cded38e61dd57508f6))
+* **mount:** keep a new Linux mount unmountable while other mounts come and go ([#152](https://github.com/infinidysk/infinidysk-fuse/issues/152)) ([@hoivikaj](https://github.com/hoivikaj)) ([4d17092](https://github.com/infinidysk/infinidysk-fuse/commit/4d1709214cde990453913fd7dbc1c9e8ea169d5b))
+* **mount:** recognize musl's busy text from fusermount3 ([#147](https://github.com/infinidysk/infinidysk-fuse/issues/147)) ([@hoivikaj](https://github.com/hoivikaj)) ([98e37e7](https://github.com/infinidysk/infinidysk-fuse/commit/98e37e7052a812badebaefbe3de6ac7c86abacf9))
+* **mount:** say why fusermount3 refused a mount ([#148](https://github.com/infinidysk/infinidysk-fuse/issues/148)) ([@hoivikaj](https://github.com/hoivikaj)) ([af24602](https://github.com/infinidysk/infinidysk-fuse/commit/af2460250e9ea6fd316e592f8bc1eaad2fb133b9))
+* **notify:** log an ENOENT notification rejection at debug level ([#144](https://github.com/infinidysk/infinidysk-fuse/issues/144)) ([@hoivikaj](https://github.com/hoivikaj)) ([e4954b4](https://github.com/infinidysk/infinidysk-fuse/commit/e4954b4de720715eaba7800b6c72d6c23063e2be))
+* **session:** shutdown no longer hangs on Linux while invalid_inode waits for a read ([#153](https://github.com/infinidysk/infinidysk-fuse/issues/153)) ([@hoivikaj](https://github.com/hoivikaj)) ([bff9b3f](https://github.com/infinidysk/infinidysk-fuse/commit/bff9b3ffb1d51f44dff35836c7763bc41ac53520))
+
 ## [0.14.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.13.0...v0.14.0) (2026-12-16)
 
 
