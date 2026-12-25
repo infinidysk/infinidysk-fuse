@@ -568,7 +568,9 @@ struct ProbeFs {
     init_gate: Option<Arc<Notify>>,
     lookup_gate: Option<Arc<Notify>>,
     lookup_entered: Arc<Notify>,
-    panic_on_lookup: bool,
+    /// `ready` panics, and `destroy` too.
+    panic_on_ready: bool,
+    panic_on_release: bool,
     ready: Arc<Notify>,
     destroyed: Arc<Notify>,
     lookups: Arc<AtomicUsize>,
@@ -585,7 +587,8 @@ impl Default for ProbeFs {
             init_gate: None,
             lookup_gate: None,
             lookup_entered: Arc::new(Notify::new()),
-            panic_on_lookup: false,
+            panic_on_ready: false,
+            panic_on_release: false,
             ready: Arc::new(Notify::new()),
             destroyed: Arc::new(Notify::new()),
             lookups: Arc::new(AtomicUsize::new(0)),
@@ -648,11 +651,16 @@ impl Filesystem for ProbeFs {
     async fn ready(&self, notify: infinidysk_fuse::notify::Notify) {
         *self.notifier.lock().expect("probe notifier mutex") = Some(notify);
         self.ready.notify_one();
+        assert!(!self.panic_on_ready, "ready panic for the regression test");
     }
 
     async fn destroy(&self, _: Request) {
         self.destroy_calls.fetch_add(1, Ordering::SeqCst);
         self.destroyed.notify_one();
+        assert!(
+            !self.panic_on_ready,
+            "destroy panic for the regression test"
+        );
     }
 
     async fn getattr(&self, _: Request, inode: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
@@ -671,10 +679,6 @@ impl Filesystem for ProbeFs {
         if parent == 1 && name == "probe" {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.lookup_entered.notify_one();
-            assert!(
-                !self.panic_on_lookup,
-                "handler panic for the regression test"
-            );
             if let Some(gate) = &self.lookup_gate {
                 gate.notified().await;
             }
@@ -684,6 +688,7 @@ impl Filesystem for ProbeFs {
                 generation: 0,
             });
         }
+        assert!(name != "panic", "handler panic for the regression test");
         Err(libc::ENOENT.into())
     }
 
@@ -695,6 +700,10 @@ impl Filesystem for ProbeFs {
     }
 
     async fn release(&self, _: Request, _: Inode, _: u64, _: u32, _: u64, _: bool) -> Result<()> {
+        assert!(
+            !self.panic_on_release,
+            "handler panic for the regression test"
+        );
         Ok(())
     }
 
@@ -871,15 +880,19 @@ fn without_unique_mount_ids_a_handler_panic_unmounts() {
     run_without_unique_mount_ids(|| async {
         let _guard = mount_test_guard().await;
         let (_directory, path) = temp_mount_dir();
+        // Nobody waits for the reply to `release`. A request that is still pending when the device
+        // closes can keep the mount busy for a moment.
         let fs = ProbeFs {
-            panic_on_lookup: true,
+            panic_on_release: true,
             ..Default::default()
         };
         let mut handle = mount_probe_fs(fs, &path).await;
 
-        bounded_metadata(path.join("probe"), WAIT, "lookup that panics")
+        bounded_open(path.join("probe"), WAIT, "open before the panic")
             .await
-            .expect_err("the handler panicked");
+            .unwrap()
+            .close(WAIT, "close that panics")
+            .await;
         timeout(WAIT, &mut handle)
             .await
             .expect("the session ends within the timeout")
@@ -889,6 +902,30 @@ fn without_unique_mount_ids_a_handler_panic_unmounts() {
             .await
             .expect("unmount within the timeout")
             .expect("the mount is already gone");
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_a_panic_in_destroy_unmounts() {
+    run_without_unique_mount_ids(|| async {
+        let _guard = mount_test_guard().await;
+        let (_directory, path) = temp_mount_dir();
+        let fs = ProbeFs {
+            panic_on_ready: true,
+            ..Default::default()
+        };
+        let mut handle = mount_probe_fs(fs, &path).await;
+
+        timeout(WAIT, &mut handle)
+            .await
+            .expect("the session ends within the timeout")
+            .expect_err("ready and destroy panicked");
+        let left = is_mounted(&path);
+        if left {
+            external_unmount(&path);
+        }
+        assert!(!left, "the dead mount is still attached");
     });
 }
 
@@ -936,6 +973,60 @@ fn without_unique_mount_ids_an_external_unmount_is_not_an_error() {
             .expect("the session ends within the timeout")
             .expect("the mount is gone");
     });
+}
+
+/// The runtime stops after the session failed, but before the owner of the mount knows it. Nobody
+/// serves the device any more, so the unmount must not keep it open: the helper inherits the open
+/// file, and `exec` waits for the reply to its flush.
+#[test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn dropping_the_runtime_after_a_session_error_closes_the_device() {
+    let _ = installed_drop_teardown_tracker();
+    let checks = tokio::runtime::Runtime::new().unwrap();
+    let _guard = checks.block_on(mount_test_guard());
+    let (_directory, path) = temp_mount_dir();
+
+    // With this interval the runtime polls the future below after every task. The session releases
+    // the filesystem as its last step, so the owner cannot run between that and the drop.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .event_interval(1)
+        .build()
+        .unwrap();
+    let (handle, file, lookup) = runtime.block_on(async {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let fs = ProbeFs {
+            _dropped: Some(dropped_tx),
+            ..Default::default()
+        };
+        let handle = mount_probe_fs(fs, &path).await;
+        let file = bounded_open(path.join("probe"), WAIT, "open before the panic")
+            .await
+            .unwrap();
+        let panics = path.join("panic");
+        let lookup = std::thread::spawn(move || std::fs::metadata(panics));
+        timeout(WAIT, dropped_rx)
+            .await
+            .expect("the session ends within the timeout")
+            .expect_err("the filesystem is dropped");
+        (handle, file, lookup)
+    });
+    drop(handle);
+    drop(runtime);
+
+    let finished = checks.block_on(async { timeout(WAIT, wait_for_drop_teardown(&path)).await });
+    if finished.is_err() {
+        // Ends the helper of this mount.
+        let connection = fusectl_dir(&path).expect("the mount is in mountinfo");
+        let _ = std::fs::write(connection.join("abort"), "1");
+        let _ = checks.block_on(async { timeout(WAIT, wait_for_drop_teardown(&path)).await });
+    }
+    checks.block_on(file.close(WAIT, "close the file of the dead mount"));
+    let _ = lookup.join();
+    if is_mounted(&path) {
+        external_unmount(&path);
+    }
+    finished.expect("the unmount waits for a device that nobody serves");
 }
 
 /// Panics in INIT without sending a reply, so only closing `/dev/fuse` wakes pending kernel access.

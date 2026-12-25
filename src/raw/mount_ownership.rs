@@ -45,7 +45,7 @@ pub(crate) enum MountProbe {
         /// Set when the FUSE device connection is already dead or closed and the OS provides no
         /// non-recyclable mount-instance ID (Linux without `listmount` and `statmount`, FreeBSD
         /// and macOS with 16-bit wrapping FSIDs). Not set when Linux still shows our device and
-        /// mount ID at the path, because the mount is then most likely still attached. Explicit
+        /// mount ID at the path, because the mount can then still be attached. Explicit
         /// `unmount()` still returns an error; `Drop` logs at debug level for clean external
         /// unmounts and warn level after session failure.
         unverifiable_dead_conn: bool,
@@ -133,6 +133,19 @@ impl MountTarget {
                 drop(conn);
                 mock.try_unmount()
             }
+        }
+    }
+
+    /// Whether only a live connection can prove that the mount is ours, on Linux without a unique
+    /// mount ID.
+    pub(crate) fn needs_live_connection(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            MountTarget::Os(os) => os.inner.needs_live_connection(),
+            #[cfg(not(target_os = "linux"))]
+            MountTarget::Os(_) => false,
+            #[cfg(test)]
+            MountTarget::Mock(_) => false,
         }
     }
 
@@ -327,8 +340,8 @@ fn probe_linux_with(
         // enough to report the mount, but not to detach it.
         if path_stat.is_ok_and(|ps| ps == identity.stat) {
             return MountProbe::unknown(
-                "the fuse connection ended, but the mount is still attached and its ownership \
-                 cannot be verified without a unique mount ID",
+                "the fuse connection ended, and a mount with our device and mount ID is still at \
+                 the path; without a unique mount ID it can be our dead mount or a replacement",
             );
         }
         return MountProbe::Unknown {
@@ -1225,6 +1238,10 @@ mod linux {
                 unprivileged,
                 identity,
             }
+        }
+
+        pub(super) fn needs_live_connection(&self) -> bool {
+            self.identity.is_some_and(|id| id.unique_mount_id.is_none())
         }
 
         fn probe(&self, fuse_fd: Option<BorrowedFd<'_>>) -> MountProbe {

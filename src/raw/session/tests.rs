@@ -2727,6 +2727,21 @@ async fn dropping_the_handle_runs_mount_cleanup() {
     drop(kernel.requests);
 }
 
+/// The unmount attempt decides when the device of a failed session closes.
+#[tokio::test]
+async fn dropping_the_handle_of_a_failed_session_does_not_keep_the_connection() {
+    let (handle, mut kernel, _fs) = mount_handle(TestFs::default());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+    let connection = handle.connection.upgrade();
+    assert!(connection.is_some());
+    control.lock_state().session_failed = true;
+
+    // The owner cannot run before the next `await`.
+    drop(handle);
+    assert!(control.lock_state().drop_live_connection.is_none());
+}
+
 #[tokio::test]
 async fn drop_unmount_stops_dispatch_and_runs_destroy_before_os_unmount() {
     #[derive(Debug)]
