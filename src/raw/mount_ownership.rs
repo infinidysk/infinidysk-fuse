@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 #[cfg(any(all(target_os = "linux", feature = "unprivileged"), test))]
 use std::process::ExitStatus;
 use std::sync::{Arc, Weak};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::time::Duration;
+#[cfg(any(target_os = "linux", test))]
+use std::time::Instant;
 
 use crate::raw::connection::FuseConnection;
 
@@ -562,16 +564,22 @@ impl<'a> MountinfoTable<'a> {
     }
 }
 
-/// Retries reading `mountinfo` until a snapshot has no namespace change and passes
-/// [`MountinfoTable::parse`] (catching mid-read directory renames that leave conflicting visible
-/// parent/child mount points without bumping the mount namespace event counter).
+/// Retries reading `mountinfo` for up to `limit`, until a snapshot has no namespace change and
+/// passes [`MountinfoTable::parse`] (catching mid-read directory renames that leave conflicting
+/// visible parent/child mount points without bumping the mount namespace event counter).
+///
+/// Blocks the calling thread between attempts, because only that thread can read its own table.
 #[cfg(any(target_os = "linux", test))]
 fn read_consistent_mountinfo_with<T, F: FnOnce() -> io::Result<bool>>(
-    attempts: usize,
+    limit: Duration,
     mut read_once: impl FnMut() -> io::Result<(Vec<u8>, F)>,
     mut sample: impl FnMut(&MountinfoTable<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
-    for _ in 0..attempts {
+    /// Frees the CPU between reads. Short next to one read of a large table.
+    const PAUSE: Duration = Duration::from_millis(1);
+
+    let deadline = Instant::now() + limit;
+    loop {
         let (content, changed) = read_once()?;
         if let Some(table) = MountinfoTable::parse(&content) {
             // Keep the namespace change check after listmount/statmount too. Otherwise an
@@ -581,10 +589,48 @@ fn read_consistent_mountinfo_with<T, F: FnOnce() -> io::Result<bool>>(
                 return result;
             }
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "mount table kept changing or remained inconsistent while reading mountinfo",
+            ));
+        }
+        std::thread::sleep(PAUSE);
     }
-    Err(io::Error::other(
-        "mount table kept changing or remained inconsistent while reading mountinfo",
-    ))
+}
+
+/// Samples the new mount through `read`, which is [`read_consistent_mountinfo_with`] over the
+/// calling thread's table.
+///
+/// The first sighting counts, also when the table never settles. Each row is true at the moment
+/// the kernel prints it, and [`mountinfo_capture_stat`] accepts only a FUSE mount directly on the
+/// pre-mount directory. No other row can match while our mount is attached there. Teardown compares
+/// the identity with a settled table before it detaches anything.
+///
+/// Capturing by pathname later instead, at `unmount()`, is not safe: a bind mount or a copied mount
+/// namespace can keep our connection alive after our mount was replaced at the path.
+#[cfg(any(target_os = "linux", test))]
+fn sample_new_mount(
+    covering_mnt_id: Option<u64>,
+    mut sample: impl FnMut(&MountinfoTable<'_>) -> io::Result<LinuxIdentity>,
+    read: impl FnOnce(
+        &mut dyn FnMut(&MountinfoTable<'_>) -> io::Result<LinuxIdentity>,
+    ) -> io::Result<LinuxIdentity>,
+) -> io::Result<LinuxIdentity> {
+    let mut first = None;
+    let settled = read(&mut |table| {
+        let identity = sample(table)?;
+        first.get_or_insert(identity);
+        Ok(identity)
+    });
+    match (settled, first) {
+        (Ok(settled), Some(first)) if settled != first => Err(io::Error::other(
+            "another mount replaced the new mount during capture",
+        )),
+        // In a plain `chroot` the parent is invisible. An unsettled table can then miss our row and
+        // show a mount on top of ours as if it were on the directory.
+        (Err(_), Some(first)) if covering_mnt_id.is_some() => Ok(first),
+        (settled, _) => settled,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1144,6 +1190,7 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use linux_raw_sys::general::{
         __NR_listmount, __NR_statmount, MNT_ID_REQ_SIZE_VER0, STATMOUNT_MNT_BASIC,
@@ -1157,7 +1204,7 @@ mod linux {
         LinuxIdentity, LinuxPathStat, LinuxPreMount, MountProbe, MountinfoTable, UnmountConnection,
         UnmountOutcome, capture_linux_with, lookup_mountinfo_path, mountinfo_capture_stat,
         mountinfo_pre_mount_stat, mountinfo_probe_stat, parse_fdinfo_fuse_connection,
-        probe_linux_with, read_consistent_mountinfo_with, thread_mountinfo_path,
+        probe_linux_with, read_consistent_mountinfo_with, sample_new_mount, thread_mountinfo_path,
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
@@ -1185,15 +1232,19 @@ mod linux {
             let identity = match capture_linux_with(
                 pre_mount.dev,
                 || {
-                    read_mountinfo(|table| {
-                        capture_from_table(
-                            table,
-                            &canonical_path,
-                            pre_mount,
-                            list_mounts,
-                            stat_mount,
-                        )
-                    })
+                    sample_new_mount(
+                        pre_mount.covering_mnt_id,
+                        |table| {
+                            capture_from_table(
+                                table,
+                                &canonical_path,
+                                pre_mount,
+                                list_mounts,
+                                stat_mount,
+                            )
+                        },
+                        |sample| read_mountinfo(sample),
+                    )
                 },
                 || read_fdinfo_fuse_connection(fuse_fd),
                 || poll_has_err(fuse_fd),
@@ -1458,8 +1509,9 @@ mod linux {
         parse_fdinfo_fuse_connection(&content)
     }
 
-    /// Number of attempts to sample a consistent mount table.
-    const MOUNTINFO_READ_ATTEMPTS: usize = 8;
+    /// How long to wait for a mount table that stays unchanged during one read. Mounting waits on
+    /// the caller's executor thread, so this must stay short.
+    const MOUNTINFO_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
     /// Procfs path of the calling thread's `mountinfo`, or an error if it cannot be named safely.
     /// See [`thread_mountinfo_path`].
@@ -1501,7 +1553,7 @@ mod linux {
     ) -> io::Result<T> {
         let path = thread_mountinfo()?;
         read_consistent_mountinfo_with(
-            MOUNTINFO_READ_ATTEMPTS,
+            MOUNTINFO_SETTLE_LIMIT,
             || {
                 let mut file = std::fs::File::open(&path)?;
                 let mut content = Vec::new();
@@ -2578,6 +2630,7 @@ mod tests {
     use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
+    use std::time::Duration;
 
     use super::{
         FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, LinuxPreMount, MacOsHelperFailureCheck,
@@ -2586,15 +2639,18 @@ mod tests {
         classify_macos_helper_failure, diff_unique_fsid, is_freebsd_fuse_fstype,
         mangle_mountinfo_path, mountinfo_capture_stat, mountinfo_pre_mount_stat,
         mountinfo_probe_stat, parse_fdinfo_fuse_connection, probe_linux_with, probe_macos_with,
-        read_consistent_mountinfo_with, select_freebsd_fsid, thread_mountinfo_path,
-        try_unmount_freebsd_with,
+        read_consistent_mountinfo_with, sample_new_mount, select_freebsd_fsid,
+        thread_mountinfo_path, try_unmount_freebsd_with,
     };
+
+    /// A test that expects a settled table never waits this long.
+    const SETTLE_LIMIT: Duration = Duration::from_secs(10);
 
     #[test]
     fn namespace_change_during_unique_id_lookup_discards_the_sample() {
         let sampled = std::cell::Cell::new(0);
         let result = read_consistent_mountinfo_with(
-            2,
+            SETTLE_LIMIT,
             || Ok((HOST_MOUNTINFO.to_vec(), || Ok(sampled.get() == 1))),
             |_| {
                 sampled.set(sampled.get() + 1);
@@ -2602,6 +2658,108 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap(), 2);
+    }
+
+    #[test]
+    fn mount_table_may_settle_after_many_reads() {
+        let mut reads = 0;
+        let read = read_consistent_mountinfo_with(
+            SETTLE_LIMIT,
+            || {
+                reads += 1;
+                let changed = reads <= 20;
+                Ok((HOST_MOUNTINFO.to_vec(), move || Ok(changed)))
+            },
+            |_| Ok(()),
+        );
+        read.expect("the table settles within the limit");
+        assert_eq!(reads, 21);
+    }
+
+    const COVERING: &str = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+    const OURS: &str = "26 22 0:42 / /m rw - fuse.infinidysk infinidysk rw\n";
+    /// Another FUSE mount, in place of ours.
+    const FOREIGN: &str = "31 22 0:43 / /m rw - fuse.other other rw\n";
+
+    /// Captures the mount at `/m` from these tables, one per read. The last one repeats.
+    fn capture(tables: &[(&[&str], bool)], covering: Option<u64>) -> io::Result<LinuxIdentity> {
+        let mut reads = tables.iter();
+        let mut last = reads.next().expect("at least one table");
+        sample_new_mount(
+            covering,
+            |table| {
+                let lookup = super::lookup_mountinfo_path(table, b"/m");
+                Ok(LinuxIdentity {
+                    stat: mountinfo_capture_stat(lookup, covering)?,
+                    unique_mount_id: None,
+                })
+            },
+            |sample| {
+                read_consistent_mountinfo_with(
+                    Duration::from_millis(20),
+                    || {
+                        let (rows, changed) = *last;
+                        last = reads.next().unwrap_or(last);
+                        Ok((rows.concat().into_bytes(), move || Ok(changed)))
+                    },
+                    sample,
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn mount_is_identified_although_the_table_never_settles() {
+        let ours: &[&str] = &[COVERING, OURS];
+        let identity = capture(&[(ours, true)], Some(22)).expect("our row was visible");
+        assert_eq!(
+            identity.stat,
+            LinuxPathStat {
+                dev: (0, 42),
+                legacy_mount_id: 26
+            }
+        );
+        assert_eq!(capture(&[(ours, false)], Some(22)).unwrap(), identity);
+
+        // Teardown reads a settled table and detaches only this mount.
+        let probe = |rows: &[&str], dead| {
+            let table = rows.concat();
+            probe_linux_with(
+                Some(identity),
+                || mountinfo_probe_stat(lookup_mountinfo_path(table.as_bytes(), b"/m")),
+                || Ok(dead),
+                |_| unreachable!("no unique mount ID"),
+            )
+        };
+        assert_eq!(probe(ours, false), MountProbe::StillOurs);
+        for (rows, dead) in [
+            (&[COVERING, FOREIGN][..], false),
+            (&[COVERING][..], false),
+            (ours, true),
+        ] {
+            assert!(matches!(probe(rows, dead), MountProbe::Unknown { .. }));
+        }
+    }
+
+    #[test]
+    fn capture_never_takes_a_mount_that_replaced_or_covers_ours() {
+        let ours: &[&str] = &[COVERING, OURS];
+        let foreign: &[&str] = &[COVERING, FOREIGN];
+        capture(&[(ours, true), (foreign, false)], Some(22)).expect_err("replaced");
+
+        // A mount on top of ours hides it. The earlier sighting is still ours.
+        let covered: &[&str] = &[COVERING, OURS, "31 26 0:43 / /m rw - fuse.other other rw\n"];
+        assert_eq!(
+            capture(&[(ours, true), (covered, false)], Some(22)).unwrap(),
+            capture(&[(ours, false)], Some(22)).unwrap()
+        );
+        capture(&[(covered, true)], Some(22)).expect_err("only the covering mount was seen");
+
+        // In a plain chroot, a table without our row makes that mount look like a mount on the
+        // directory. Only a settled table counts there.
+        let missed: &[&str] = &["31 26 0:43 / /m rw - fuse.other other rw\n"];
+        capture(&[(missed, true)], None).expect_err("unsettled chroot table");
+        capture(&[(&[OURS], false)], None).expect("settled chroot table");
     }
 
     const TEST_MOUNT: LinuxPathStat = LinuxPathStat {
@@ -3344,7 +3502,7 @@ mod tests {
         ]
         .into_iter();
         let resampled = read_consistent_mountinfo_with(
-            4,
+            SETTLE_LIMIT,
             || {
                 let (content, changed) = samples.next().expect("enough samples for retry");
                 Ok((content, move || Ok(changed)))
@@ -3355,9 +3513,9 @@ mod tests {
         assert_eq!(resampled, lookup_mountinfo_path(coherent_stacked, b"/p/m"));
         assert!(samples.next().is_none());
 
-        // Exhausting attempts on mixed-path tables fails closed.
+        // Mixed-path tables until the time limit fail closed.
         read_consistent_mountinfo_with(
-            3,
+            Duration::from_millis(5),
             || Ok((mixed_stacked.to_vec(), || Ok(false))),
             |_| Ok(()),
         )
