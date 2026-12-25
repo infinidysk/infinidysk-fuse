@@ -26,6 +26,10 @@ const TICK_MS: u16 = 20;
 /// First size of the data buffer. It fits the largest write that Linux sends by default.
 const DATA_SIZE: usize = (1 << 20) + FUSE_WRITE_IN_SIZE;
 
+/// Linux transfers at most this much in one call (`MAX_RW_COUNT` with 4 KiB pages), so a larger
+/// buffer never helps. Twice this size still fits a 32-bit `usize`.
+const MAX_DATA_SIZE: usize = 0x7fff_f000;
+
 /// Runs `work` while another thread rejects requests, so `work` cannot wait for one forever.
 pub(crate) fn reject_during<T>(fd: BorrowedFd<'_>, work: impl FnOnce() -> T) -> T {
     /// Also ends the thread when `work` panics, because the scope waits for it.
@@ -79,9 +83,12 @@ pub(crate) fn reject_requests(fd: BorrowedFd<'_>, done: impl Fn() -> bool) {
             Err(Errno::EINTR | Errno::EAGAIN | Errno::ENOENT) => {}
 
             // Since v5.4 Linux refuses a read, before it takes a request, when the buffer is too
-            // small for the `max_write` that the filesystem chose, which is a `u32`.
-            Err(Errno::EINVAL) if u32::try_from(data.len()).is_ok() => {
-                data = vec![0; data.len() * 2];
+            // small for the `max_write` that the filesystem chose.
+            Err(Errno::EINVAL) if data.len() < MAX_DATA_SIZE => {
+                let size = (data.len() * 2).min(MAX_DATA_SIZE);
+                // Free the old buffer before the new one exists.
+                drop(std::mem::take(&mut data));
+                data = vec![0; size];
             }
 
             // The kernel already ended every request.

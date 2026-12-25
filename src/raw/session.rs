@@ -575,15 +575,26 @@ fn unanswered(reply_state: &ReplyState) -> Option<u64> {
 
 /// The thread that answers requests once the session stopped serving them.
 ///
-/// It is not a task, because it has to outlive a dropped runtime. It ends within one tick of the
-/// session releasing it with no notification in flight, or at once when the connection ends. While
-/// it waits for a notification, that write keeps the device open anyway. It never blocks in the
-/// kernel, so it cannot hold up process exit.
+/// It is not a task, because it has to outlive a dropped runtime. It ends within one tick after the
+/// session released it and nothing needs answers any more, or at once when the connection ends. It
+/// never blocks in the kernel, so it cannot hold up process exit.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Rejecter {
     released: Arc<AtomicBool>,
     exited: Arc<async_notify::Notify>,
+}
+
+/// Whether a kernel call of the library can still wait for a request, without the session. The
+/// notification write in flight, and the unmount helper until its `exec` is done, also keep the
+/// device open, so the kernel does not end that request by itself.
+#[cfg(target_os = "linux")]
+fn needs_answers(connection: &FuseConnection, notifications: &NotificationGate) -> bool {
+    !notifications.idle()
+        || connection
+            .blocking_reads()
+            .unmounting
+            .load(Ordering::SeqCst)
 }
 
 #[cfg(target_os = "linux")]
@@ -606,7 +617,8 @@ impl Rejecter {
             .spawn(move || {
                 if let Some(fd) = connection.as_fd_opt() {
                     reject_requests(fd, || {
-                        released.load(Ordering::SeqCst) && notifications.idle()
+                        released.load(Ordering::SeqCst)
+                            && !needs_answers(&connection, &notifications)
                     });
                 }
                 // Whoever waits for the exit expects the device to be released.
@@ -622,7 +634,7 @@ impl Rejecter {
         }
     }
 
-    /// Lets the thread end as soon as no notification is in flight.
+    /// Lets the thread end as soon as nothing needs answers.
     fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
     }
@@ -661,18 +673,19 @@ impl RequestTasksShared {
 impl Drop for RequestTasks {
     fn drop(&mut self) {
         self.notifications.close();
-        if !self.notifications.idle() {
-            // The write in flight keeps the device open, so the kernel does not end these.
-            for unique in self
-                .running
-                .iter()
-                .filter_map(|(_, state)| unanswered(state))
-            {
-                let _ = self
-                    .shared
-                    .connection
-                    .write_vectored_blocking(&[IoSlice::new(eintr_reply(unique).as_bytes())]);
-            }
+        // The kernel does not end these while anything else keeps the device open: a notification
+        // in flight, the teardown, or an unmount helper that has not finished `exec`.
+        for unique in self
+            .running
+            .iter()
+            .filter_map(|(_, state)| unanswered(state))
+        {
+            let _ = self
+                .shared
+                .connection
+                .write_vectored_blocking(&[IoSlice::new(eintr_reply(unique).as_bytes())]);
+        }
+        if needs_answers(&self.shared.connection, &self.notifications) {
             self.start_rejecting();
         }
         if let Some(rejecter) = &self.rejecter {
@@ -716,13 +729,13 @@ impl RequestTasks {
         }
     }
 
-    /// Releases the device, unless a notification is still in flight. The rejecting thread then
-    /// goes on until that notification returns.
+    /// Releases the device, unless a notification or an unmount attempt is still in flight. The
+    /// rejecting thread then goes on until that one returns.
     #[cfg(target_os = "linux")]
     async fn stop_rejecting(&mut self) {
         if let Some(rejecter) = &self.rejecter {
             rejecter.release();
-            if self.notifications.idle() {
+            if !needs_answers(&self.shared.connection, &self.notifications) {
                 rejecter.exited.notified().await;
             }
         }
@@ -787,8 +800,11 @@ impl RequestTasks {
     /// dropping this future loses no request.
     async fn join_all(&mut self) {
         while let Some((task, state)) = self.running.last_mut() {
-            // The handler catches its own panic, so the join has nothing to report.
-            let _ = task.await;
+            // The handler catches its own panic, so the join has nothing to report. A joined entry
+            // is still here when a caller dropped this future during the reply below.
+            if !task.is_finished() {
+                let _ = task.await;
+            }
             if let Some(unique) = unanswered(state) {
                 self.shared.reply_eintr(unique).await;
             }
@@ -1126,6 +1142,7 @@ fn spawn_unmount_attempt(
             };
             let (mount_target, outcome) =
                 run_try_unmount_catching_panic(payload.mount_target, payload.conn);
+            payload.reads.unmounting.store(false, Ordering::SeqCst);
             finish_or_deliver_unmount(
                 payload.control,
                 payload.unmount_done,
@@ -1610,6 +1627,7 @@ impl SessionOwner {
         self.in_flight_gen = Some(generation);
         self.in_flight_on_drop = on_drop;
         self.in_flight_automatic = automatic;
+        self.reads.unmounting.store(true, Ordering::SeqCst);
 
         match spawn_unmount_attempt(UnmountAttemptPayload {
             mount_target,
@@ -1622,6 +1640,7 @@ impl SessionOwner {
         }) {
             Ok(()) => None,
             Err((mount_target, conn, spawn_err)) => {
+                self.reads.unmounting.store(false, Ordering::SeqCst);
                 // Never run a live unmount syscall inline on the executor thread: on a
                 // current-thread runtime, FreeBSD and macOS `unmount(2)` can wait for
                 // `FUSE_DESTROY`, which dispatch cannot process while the thread is blocked.

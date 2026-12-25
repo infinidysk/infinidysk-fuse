@@ -12,6 +12,7 @@ use std::pin::pin;
     test
 ))]
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -60,6 +61,9 @@ pub(crate) type CompleteIoResult<T, U> = (T, io::Result<U>);
 pub(crate) struct BlockingReads {
     state: Mutex<ReadsState>,
     exited: async_notify::Notify,
+    /// True while an OS unmount attempt runs. It lives here because the connection and the
+    /// attempt share this value also when the runtime, and with it the session, is gone.
+    pub(crate) unmounting: AtomicBool,
 }
 
 #[derive(Default)]

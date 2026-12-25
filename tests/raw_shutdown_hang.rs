@@ -15,6 +15,9 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::num::NonZeroU32;
+#[cfg(feature = "tokio-runtime")]
+use std::os::fd::AsRawFd;
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -48,10 +51,13 @@ const LATE_OFFSET: u64 = FILE_SIZE / 2;
 struct State {
     notifier: Mutex<Option<Notify>>,
     reads: AtomicUsize,
+    writes: AtomicUsize,
+    flushes: AtomicUsize,
+    hang_flushes: AtomicBool,
     destroyed: AtomicBool,
 }
 
-/// Serves one file whose reads never finish.
+/// Serves one file whose reads and writes never finish.
 struct HangingReads(Arc<State>);
 
 fn attr(ino: Inode) -> FileAttr {
@@ -147,6 +153,28 @@ impl Filesystem for HangingReads {
     async fn read(&self, _: Request, _: Inode, _: u64, _: u64, _: u32) -> Result<ReplyData> {
         self.0.reads.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
+    }
+
+    async fn write(
+        &self,
+        _: Request,
+        _: Inode,
+        _: u64,
+        _: u64,
+        _: &[u8],
+        _: u32,
+        _: u32,
+    ) -> Result<ReplyWrite> {
+        self.0.writes.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn flush(&self, _: Request, _: Inode, _: u64, _: u64) -> Result<()> {
+        self.0.flushes.fetch_add(1, Ordering::SeqCst);
+        if self.0.hang_flushes.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Err(libc::ENOSYS.into())
     }
 }
 
@@ -261,11 +289,45 @@ fn library_threads() -> Vec<String> {
         .collect()
 }
 
+/// The descriptors of this process that refer to the FUSE device.
+fn device_fds() -> Vec<RawFd> {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| {
+            let fd = fd.ok()?;
+            let is_device = std::fs::read_link(fd.path()).ok()? == Path::new("/dev/fuse");
+            is_device.then(|| fd.file_name().to_str()?.parse().ok())?
+        })
+        .collect()
+}
+
+/// Whether the library is done with the mount. It holds the device open from the moment the
+/// handle is dropped until the unmount has a result.
+fn teardown_ended() -> bool {
+    device_fds().is_empty() && library_threads().is_empty()
+}
+
+/// Waits for the end of the teardown after the runtime was dropped.
+#[cfg(feature = "tokio-runtime")]
+fn wait_for_teardown() {
+    let deadline = Instant::now() + STEP;
+    while !teardown_ended() {
+        assert!(
+            Instant::now() < deadline,
+            "left: {:?} {:?}",
+            library_threads(),
+            device_fds()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn mount(runtime: &Runtime, path: &Path) -> (infinidysk_fuse::raw::MountHandle, Arc<State>) {
     let state = Arc::new(State::default());
     let mut options = MountOptions::default();
     options
         .fs_name("infinidysk-fuse-shutdown-hang")
+        .write_back(true)
         .callback_grace(GRACE);
     let handle = runtime
         .block_on(Session::new(options).mount_with_unprivileged(HangingReads(state.clone()), path))
@@ -343,11 +405,66 @@ fn drop_runtime(runtime: Runtime, path: &Path) {
         .unwrap()
         .expect_err("nothing served the read");
     drop(handle);
-    let deadline = Instant::now() + STEP;
-    while !library_threads().is_empty() {
-        assert!(Instant::now() < deadline, "left: {:?}", library_threads());
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_teardown();
+}
+
+/// The runtime stops while a WRITE of this process has no reply, and no notification is in flight.
+/// The unmount helper inherits the file, and `exec` flushes it, which waits for that write.
+#[cfg(feature = "tokio-runtime")]
+fn drop_runtime_with_write(runtime: Runtime, path: &Path) {
+    let (handle, state) = mount(&runtime, path);
+    let file = path.join("file");
+    let writer = reader_thread(move || {
+        let file = std::fs::File::options().write(true).open(file)?;
+        file.write_all_at(&[1; 4096], 0)?;
+        file.sync_data()
+    });
+    runtime.wait_until("WRITE reaches the filesystem", || {
+        state.writes.load(Ordering::SeqCst) > 0
+    });
+
+    drop(runtime);
+    drop(handle);
+    wait_for_teardown();
+    writer
+        .join()
+        .unwrap()
+        .expect_err("nothing served the write");
+}
+
+/// The runtime stops while an explicit unmount runs. The helper of that unmount flushes two files,
+/// and sends the second FUSE_FLUSH when nobody serves requests any more.
+#[cfg(feature = "tokio-runtime")]
+fn drop_runtime_during_unmount(path: &Path) {
+    // `exec` closes descriptors in ascending order. The files get these low numbers, so the helper
+    // still has its copy of the device when it flushes them.
+    let low_numbers = [(); 2].map(|()| std::fs::File::open("/dev/null").unwrap());
+    let runtime = Runtime::multi_thread();
+    let (mut handle, state) = mount(&runtime, path);
+    drop(low_numbers);
+    let file = path.join("file");
+    let files = runtime.wait_for("open", move || {
+        [(); 2].map(|()| std::fs::File::open(&file).unwrap())
+    });
+    let device = device_fds().into_iter().min().unwrap();
+    assert!(files.iter().all(|file| file.as_raw_fd() < device));
+
+    state.hang_flushes.store(true, Ordering::SeqCst);
+    runtime.block_on(async {
+        tokio::select! {
+            result = handle.unmount() => panic!("the first flush has no reply: {result:?}"),
+            () = async {
+                while state.flushes.load(Ordering::SeqCst) == 0 {
+                    Runtime::sleep(Duration::from_millis(1)).await;
+                }
+            } => {}
+        }
+    });
+
+    drop(runtime);
+    wait_for_teardown();
+    drop(files);
+    drop(handle);
 }
 
 /// The handle is dropped, and requests keep arriving after the session stopped serving.
@@ -425,7 +542,7 @@ fn drop_handle(runtime: Runtime, path: &Path) {
         retrying.iter().all(|reader| reader.is_finished())
     });
     runtime.wait_until("destroy runs", || state.destroyed.load(Ordering::SeqCst));
-    runtime.wait_until("library threads end", || library_threads().is_empty());
+    runtime.wait_until("teardown ends", teardown_ended);
 }
 
 /// The unmount helper inherits files that this process has open on the mount. The kernel flushes
@@ -439,7 +556,7 @@ fn drop_handle_with_open_file(runtime: Runtime, path: &Path) {
 
     drop(handle);
     runtime.wait_until("destroy runs", || state.destroyed.load(Ordering::SeqCst));
-    runtime.wait_until("library threads end", || library_threads().is_empty());
+    runtime.wait_until("teardown ends", teardown_ended);
     drop(file);
 }
 
@@ -525,6 +642,25 @@ fn dropping_a_current_thread_runtime_ends_a_blocked_notification() {
     run_in_child(
         "dropping_a_current_thread_runtime_ends_a_blocked_notification",
         |path| drop_runtime(Runtime::current_thread(), path),
+    );
+}
+
+#[cfg(feature = "tokio-runtime")]
+#[test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn dropping_the_runtime_answers_a_write_in_flight() {
+    run_in_child("dropping_the_runtime_answers_a_write_in_flight", |path| {
+        drop_runtime_with_write(Runtime::multi_thread(), path);
+    });
+}
+
+#[cfg(feature = "tokio-runtime")]
+#[test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn dropping_the_runtime_during_an_unmount_answers_late_requests() {
+    run_in_child(
+        "dropping_the_runtime_during_an_unmount_answers_late_requests",
+        drop_runtime_during_unmount,
     );
 }
 

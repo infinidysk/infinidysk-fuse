@@ -204,11 +204,13 @@ FreeBSD ignores both background fields.
   `FUSE_DESTROY`, the session replies after `destroy` completes. If the grace
   timer cannot start, cancellation begins immediately. The grace period does
   not bound total shutdown time.
-- **Requests during shutdown (Linux)**: From the moment dispatch stops until
-  the device closes, new requests are answered with `ENOTCONN` and do not reach
-  the filesystem. For buffered reads, some kernels report `EIO` to the
-  application instead. This also holds when the runtime is dropped while a
-  notification is in flight.
+- **Requests during shutdown (Linux)**: Dispatch stops when the handle is
+  dropped, when an unmount succeeds, or when the session fails. From then on
+  until the device closes, new requests are answered with `ENOTCONN` and do
+  not reach the filesystem. For buffered reads, some kernels report `EIO` to
+  the application instead. This also holds when the runtime is dropped while a
+  notification or an unmount is in flight. A refused unmount, for example with
+  `EBUSY`, does not stop dispatch.
 
 ## Notifications
 
@@ -237,9 +239,10 @@ invalidation and publication. Check the result before reporting publication
 complete. A negative offset invalidates attributes only; a zero length
 invalidates all cached data from `offset` onward. On Linux, invalidating data
 waits for the reads in flight on those pages, and not even `SIGKILL` interrupts
-that wait, so end the session before you kill the process. For `retrieve`,
-success means the request was sent; data arrives later through `notify_reply`.
-A failed `store` can leave partially stored data.
+that wait. Stop dispatch before you end the process: drop the handle, or unmount
+successfully. A refused unmount does not stop dispatch. For `retrieve`, success
+means the request was sent; data arrives later through `notify_reply`. A failed
+`store` can leave partially stored data.
 
 ## Platforms
 
