@@ -200,9 +200,10 @@ impl Notify {
     /// On Linux, invalidating data waits for the reads in flight on those pages. Nothing can
     /// interrupt this wait. A process that is killed during it stays until every read gets a reply
     /// or somebody aborts the FUSE connection. Stop dispatch before you end the process: drop the
-    /// [`MountHandle`](crate::raw::MountHandle), or unmount successfully. Every read then gets a
-    /// reply, at the latest when [`callback_grace`](crate::MountOptions::callback_grace) ends. A
-    /// refused unmount does not stop dispatch, and a blocked reader keeps its file open, so
+    /// [`MountHandle`](crate::raw::MountHandle), or unmount successfully. The handlers then have
+    /// [`callback_grace`](crate::MountOptions::callback_grace) to finish. After that they are
+    /// cancelled, and each read gets a reply when its handler has stopped. A refused unmount does
+    /// not stop dispatch, and a blocked reader keeps its file open, so
     /// [`unmount`](crate::raw::MountHandle::unmount) can return `EBUSY`. A negative offset does
     /// not wait.
     pub async fn invalid_inode(mut self, inode: u64, offset: i64, len: i64) -> io::Result<()> {
