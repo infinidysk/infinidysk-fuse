@@ -253,6 +253,8 @@ impl MountOptions {
     }
 
     /// set custom options for fuse filesystem, the custom options will be used in mount
+    ///
+    /// On Linux, this is a raw, comma-separated option list. It is passed on without escaping.
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
@@ -358,9 +360,17 @@ impl MountOptions {
                 self.gid.unwrap_or_else(|| unistd::getgid().as_raw())
             ),
             format!("rootmode={}", self.rootmode.unwrap_or(40000)),
+            // `fusermount3` splits the list at commas and drops the `\` in front of any character.
+            // Since 3.17 it first cuts out each option that starts with `x-`, and that step ignores
+            // the `\` in front of a comma. So the `x` needs its own.
             format!(
                 "fsname={}",
-                self.fs_name.as_ref().unwrap_or(&"fuse".to_string())
+                self.fs_name
+                    .as_deref()
+                    .unwrap_or("fuse")
+                    .replace('\\', r"\\")
+                    .replace(",x-", r",\x-")
+                    .replace(',', r"\,")
             ),
         ];
 
@@ -470,5 +480,26 @@ impl MountOptions {
             flags.insert(MsFlags::MS_SYNCHRONOUS);
         }
         flags
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
+mod helper_option_tests {
+    use super::MountOptions;
+
+    #[test]
+    fn fs_name_stays_one_option_for_the_helper() {
+        for (name, option) in [
+            ("a,b", r"fsname=a\,b"),
+            ("a,allow_other", r"fsname=a\,allow_other"),
+            (r"a\b", r"fsname=a\\b"),
+            (r"a\,b", r"fsname=a\\\,b"),
+            ("a,x-b", r"fsname=a\,\x-b"),
+        ] {
+            let mut options = MountOptions::default();
+            options.fs_name(name);
+            let options = options.build_with_unprivileged().into_string().unwrap();
+            assert!(options.ends_with(&format!(",{option}")), "{options}");
+        }
     }
 }
