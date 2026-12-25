@@ -4,30 +4,54 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release-please:
     runs-on: ubuntu-latest
+    # Not on the workflow: a newer push would then cancel a waiting run, and with it the CI and
+    # the publish job of a release commit.
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+      # By default a newer push cancels the run that waits here, and its publish job with it.
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      # Whether the commit of this run is a release. The tag lookup is for "Re-run all jobs":
+      # release-please has already made the release then, and reports nothing.
+      is_release: ${{ steps.release.outputs.sha == github.sha || steps.tag.outputs.on_commit == 'true' }}
     steps:
       - id: release
         uses: googleapis/release-please-action@v5
         with:
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
+      - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only the tag of the version in this commit counts, not any other `v*` tag.
+          version=$(gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$GITHUB_SHA" --jq '."."')
+          export TAG="refs/tags/v$version"
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" \
+            --jq '.[] | select(.ref == env.TAG and .object.sha == env.GITHUB_SHA) | .ref')
+          if [ -n "$tag" ]; then echo "on_commit=true" >> "$GITHUB_OUTPUT"; fi
 
+  # Skipped when CI fails or is cancelled. The tag and the GitHub release exist by then. If the
+  # failure was a flake, use "Re-run failed jobs" on this run: it publishes once CI passes.
   publish:
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    needs: [ci, release-please]
+    if: needs.release-please.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     environment:
       name: crates-io
@@ -35,9 +59,9 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The commit of this run, which is the one that CI tested.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # The crate needs a runtime feature to build; this only affects the verify step.
