@@ -10,10 +10,16 @@
 
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use std::io::{self, IoSliceMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{ExitStatus, Stdio};
 
 use nix::sys::socket::{self, AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockType};
 
@@ -64,6 +70,79 @@ pub(super) fn spawn_helper<T>(
     let spawned = spawn(command);
     drop(helper_end);
     spawned
+}
+
+/// A pipe for the stderr of `fusermount3`: `(helper end, our end)`.
+///
+/// Both ends are non-blocking, so nobody waits for the other side. A helper that prints more than
+/// the pipe holds loses the rest, and [`check_mount_helper`] does not wait for a child of the
+/// helper that keeps the pipe open.
+#[cfg(target_os = "linux")]
+pub(super) fn stderr_pipe() -> io::Result<(Stdio, File)> {
+    use nix::fcntl::OFlag;
+
+    let (ours, helper_end) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+    Ok((helper_end.into(), ours.into()))
+}
+
+/// Returns an error with the helper's own message unless `fusermount3` exited with success. Call
+/// it after the helper exited, when all its output is in the pipe.
+#[cfg(target_os = "linux")]
+pub(super) fn check_mount_helper(
+    helper: &std::path::Path,
+    status: ExitStatus,
+    stderr: File,
+) -> io::Result<()> {
+    /// What a pipe holds. A child of the helper could go on writing.
+    const LIMIT: u64 = 64 * 1024;
+
+    let mut output = Vec::new();
+    // `WouldBlock` means that another process still holds the pipe. `output` keeps what came before.
+    let _ = stderr.take(LIMIT).read_to_end(&mut output);
+    let message = helper_message(helper, &String::from_utf8_lossy(&output));
+
+    if !status.success() {
+        let separator = if message.is_empty() { "" } else { ": " };
+        return Err(io::Error::other(format!(
+            "fusermount3 failed ({status}){separator}{message}"
+        )));
+    }
+    if !message.is_empty() {
+        tracing::warn!(%message, "fusermount3 mounted with a warning");
+    }
+    Ok(())
+}
+
+/// Joins the lines of the helper's stderr into one, without the program name in front of each.
+/// Keeps the end of a long text, because the reason for a refusal is the last line.
+#[cfg(target_os = "linux")]
+fn helper_message(helper: &std::path::Path, stderr: &str) -> String {
+    const MAX_CHARS: usize = 4096;
+
+    // libfuse 3.18 util/fusermount.c prints `argv[0]`, which is the path that we started.
+    let program = format!("{}: ", helper.display());
+
+    let mut message = stderr
+        .lines()
+        .map(|line| {
+            let line = line.strip_prefix(&program).unwrap_or(line);
+            // It also quotes any line of /etc/fuse.conf that it does not know. Drop that quote.
+            match line.find("unknown parameter in ") {
+                Some(start) if line.contains(" at line ") => {
+                    line[start..].split(": ").next().unwrap_or_default()
+                }
+                _ => line,
+            }
+            .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some((last_cut, _)) = message.char_indices().rev().nth(MAX_CHARS) {
+        let kept = message.ceil_char_boundary(last_cut + 1);
+        message.replace_range(..kept, "...");
+    }
+    message
 }
 
 /// Unmounts `mount_path` after `fusermount3` mounted it but the descriptor handoff failed.
@@ -151,7 +230,7 @@ fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{ErrorKind, IoSlice, Read};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
@@ -169,7 +248,7 @@ mod tests {
     /// close-on-exec (macOS), a child spawned by one test can inherit another test's descriptor.
     static SPAWN: Mutex<()> = Mutex::new(());
 
-    fn serialize() -> MutexGuard<'static, ()> {
+    pub(crate) fn serialize() -> MutexGuard<'static, ()> {
         SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -275,6 +354,40 @@ mod tests {
         // The helper exited and the parent's copy was closed by spawn_helper.
         let ours = UnixStream::from(ours);
         assert!(peer_closed(&ours), "spawn_helper kept the helper end open");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_message_is_one_line_without_program_names_or_config_contents() {
+        let helper = std::path::Path::new("/usr/bin/fusermount3");
+        let stderr = "/usr/bin/fusermount3: unknown parameter in /etc/fuse.conf at line 3: 'pw: x'\n\
+            \n\
+            /usr/bin/fusermount3: mount failed: Operation not permitted\n";
+        assert_eq!(
+            helper_message(helper, stderr),
+            "unknown parameter in /etc/fuse.conf at line 3; mount failed: Operation not permitted"
+        );
+        assert_eq!(helper_message(helper, "\n"), "");
+        let folder = "user has no write access to mountpoint /unknown parameter in x";
+        assert_eq!(helper_message(helper, folder), folder);
+
+        // The helper's own path can contain its name.
+        let odd = std::path::Path::new("/x/fusermount3: y/fusermount3");
+        let refused = "/x/fusermount3: y/fusermount3: mount failed: Operation not permitted\n";
+        assert_eq!(
+            helper_message(odd, refused),
+            "mount failed: Operation not permitted"
+        );
+
+        // Many warnings can come first, also from a program with another name.
+        let quote = "unknown parameter in /etc/fuse.conf at line 3: 'fusermount3: pw: x'\n";
+        let message = helper_message(odd, &(quote.repeat(200) + refused));
+        assert!(!message.contains("pw"), "{message}");
+        assert!(message.starts_with("..."), "{message}");
+        assert!(
+            message.ends_with("; mount failed: Operation not permitted"),
+            "{message}"
+        );
     }
 
     #[test]
