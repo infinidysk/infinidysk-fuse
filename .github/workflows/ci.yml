@@ -6,9 +6,6 @@ on:
   # release.yml runs this on every push to `main`, and publishes only if it passes.
   workflow_call:
 
-permissions:
-  contents: read
-
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,13 +14,13 @@ jobs:
     name: Linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2
 
       - name: Clippy (tokio-runtime)
         run: cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
@@ -62,7 +59,7 @@ jobs:
     # A lock-cycle regression can deadlock in the kernel; the test's fusectl abort needs root.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Install FUSE
         run: |
@@ -75,7 +72,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2
 
       # Fail if none of the mounted tests ran.
       - name: Mounted tests (tokio-runtime)
@@ -94,7 +91,7 @@ jobs:
     name: MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Install Rust (MSRV from Cargo.toml)
         run: |
@@ -104,7 +101,7 @@ jobs:
           rustup default "$msrv"
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2
 
       - name: Check
         run: |
@@ -115,13 +112,13 @@ jobs:
     name: MacOS
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2
 
       - name: Clippy (tokio-runtime)
         run: cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
@@ -147,10 +144,10 @@ jobs:
     name: FreeBSD
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Build on FreeBSD
-        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        uses: vmactions/freebsd-vm@v1
         with:
           release: "15.0"
           usesh: true
@@ -176,13 +173,13 @@ jobs:
     # On `main` this must not stop a release: it needs nightly, which can break without a change here.
     continue-on-error: ${{ github.event_name == 'push' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
 
       - name: Install Rust (nightly)
         run: rustup toolchain install nightly --profile minimal --component clippy && rustup default nightly
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: Swatinem/rust-cache@v2
 
       - name: MinVer check
         run: |
