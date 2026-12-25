@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "tokio-runtime")]
 use infinidysk_fuse::raw::MountHandle;
@@ -265,6 +265,19 @@ fn open_dev_fuse_fd_count() -> usize {
         .count()
 }
 
+/// The count to compare against later. Waits for the descriptors of earlier tests to close,
+/// because a mount can disappear before the detached owner closes its device.
+fn baseline_dev_fuse_fd_count() -> usize {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let count = open_dev_fuse_fd_count();
+        if count == 0 || Instant::now() >= deadline {
+            return count;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root and Linux /dev/fuse; run explicitly with --ignored"]
@@ -277,7 +290,7 @@ fn disabled_io_driver_panics_without_leaving_a_mount() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let runtime = Builder::new_current_thread().build().unwrap();
-    let before = open_dev_fuse_fd_count();
+    let before = baseline_dev_fuse_fd_count();
     let result = std::panic::catch_unwind(|| {
         runtime.block_on(Session::new(MountOptions::default()).mount(Idle::default(), &path))
     });
@@ -387,7 +400,7 @@ fn dropping_handle_while_busy_closes_device_and_disconnects_mount() {
     let directory = tempfile::tempdir().unwrap();
     let canonical = std::fs::canonicalize(directory.path()).unwrap();
     let runtime = one_blocking_thread();
-    let base_fuse_fds = open_dev_fuse_fd_count();
+    let base_fuse_fds = baseline_dev_fuse_fd_count();
 
     watchdog("direct busy drop closes /dev/fuse", || {
         runtime.block_on(async {

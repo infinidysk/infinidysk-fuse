@@ -1131,7 +1131,8 @@ mod nonblock_tests {
                 OwnedFd::from(ours),
                 &closed_reads,
                 move || {
-                    peer.set_nonblocking(true).expect("set nonblocking");
+                    // Wait: a child that another test forks holds a copy until it execs.
+                    peer.set_read_timeout(Some(LIMIT)).expect("set timeout");
                     let mut buf = [0u8; 1];
                     let closed = matches!(peer.read(&mut buf), Ok(0));
                     saw_closed_flag.store(closed, Ordering::Release);

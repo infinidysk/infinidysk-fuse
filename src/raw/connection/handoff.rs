@@ -156,6 +156,7 @@ mod tests {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use nix::sys::socket::ControlMessage;
@@ -203,13 +204,21 @@ mod tests {
         (reader, recv_fd(ours).expect("receive fd"))
     }
 
-    /// True once every copy of the peer of `reader` is closed.
+    /// True once every copy of the peer of `reader` is closed. Waits, because a new child still
+    /// holds copies for a moment: `spawn` can return before the kernel closes them on exec.
     fn peer_closed(mut reader: &UnixStream) -> bool {
         reader.set_nonblocking(true).expect("nonblocking");
-        match reader.read(&mut [0; 1]) {
-            Ok(0) => true,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => false,
-            other => panic!("unexpected read result {other:?}"),
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match reader.read(&mut [0; 1]) {
+                Ok(0) => return true,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                other => panic!("unexpected read result {other:?}"),
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
