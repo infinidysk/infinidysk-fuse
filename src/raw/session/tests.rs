@@ -3387,7 +3387,10 @@ mod request_spans {
     use tracing::subscriber::{Interest, NoSubscriber};
     use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
-    use super::{MAX_WRITE, Session, UNKNOWN_OPCODE, WAIT, init_body, out_header, request_frame};
+    use super::{
+        HELLO, Harness, MAX_WRITE, Session, UNKNOWN_OPCODE, WAIT, init_body, out_header,
+        ready_notify, request_frame,
+    };
     #[cfg(feature = "file-lock")]
     use crate::raw::abi::fuse_lk_in;
     use crate::raw::abi::{
@@ -4259,6 +4262,39 @@ mod request_spans {
             "missing reply write ERROR event for unique=4: {:?}",
             records.events
         );
+    }
+
+    #[test]
+    fn notification_for_an_uncached_target_logs_debug_and_other_rejections_warn() {
+        // Every errno here keeps the session. macFUSE has no other verified one.
+        #[cfg(target_os = "linux")]
+        let other = Some(libc::ENOTEMPTY);
+        #[cfg(target_os = "freebsd")]
+        let other = Some(libc::ENOSYS);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let other = None;
+
+        for (errno, expected) in std::iter::once((libc::ENOENT, Level::DEBUG))
+            .chain(other.map(|errno| (errno, Level::WARN)))
+        {
+            let records = run_with_subscriber(Level::DEBUG, || async {
+                let mut harness = Harness::start();
+                let notify = ready_notify(&mut harness).await;
+                harness.kernel.fail_next_write(errno);
+                let error = notify.invalid_inode(HELLO, 0, 0).await.unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(errno));
+                harness.finish().await;
+            });
+
+            let text = std::io::Error::from_raw_os_error(errno).to_string();
+            let levels: Vec<_> = records
+                .events
+                .iter()
+                .filter(|e| e.fields.iter().any(|(k, v)| *k == "err" && *v == text))
+                .map(|e| e.level)
+                .collect();
+            assert_eq!(levels, [expected], "{text}: {:?}", records.events);
+        }
     }
 
     #[cfg(target_os = "linux")]

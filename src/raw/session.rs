@@ -453,7 +453,10 @@ impl ResponseSender {
             Err(err) => err,
         };
 
-        if notification_rejected_locally(&err) {
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            // Normal: the kernel already dropped the inode or the name. The caller gets the error.
+            debug!(%err, "kernel does not cache the target of a notification");
+        } else if notification_rejected_locally(&err) {
             warn!(%err, "kernel rejected a notification, the session continues");
         } else {
             error!(%err, "notification write failed");
