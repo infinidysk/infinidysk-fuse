@@ -564,9 +564,10 @@ impl<'a> MountinfoTable<'a> {
     }
 }
 
-/// Retries reading `mountinfo` for up to `limit`, until a snapshot has no namespace change and
-/// passes [`MountinfoTable::parse`] (catching mid-read directory renames that leave conflicting
-/// visible parent/child mount points without bumping the mount namespace event counter).
+/// Reads `mountinfo` at least 8 times, and for up to `limit`, until a snapshot has no namespace
+/// change and passes [`MountinfoTable::parse`] (catching mid-read directory renames that leave
+/// conflicting visible parent/child mount points without bumping the mount namespace event
+/// counter).
 ///
 /// Never uses a sample from a table that changed during the read. Such a table can miss our row
 /// (before Linux v5.8), or pair it with the unique ID of a later mount.
@@ -581,9 +582,10 @@ fn read_consistent_mountinfo_with<T, F: FnOnce() -> io::Result<bool>>(
 ) -> io::Result<T> {
     /// Frees the CPU between reads. Short next to one read of a large table.
     const PAUSE: Duration = Duration::from_millis(1);
+    const MIN_READS: usize = 8;
 
     let deadline = Instant::now() + limit;
-    loop {
+    for reads in 1.. {
         let (content, changed) = read_once()?;
         if let Some(table) = MountinfoTable::parse(&content) {
             // Keep the namespace change check after listmount/statmount too. Otherwise an
@@ -593,13 +595,14 @@ fn read_consistent_mountinfo_with<T, F: FnOnce() -> io::Result<bool>>(
                 return result;
             }
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other(
-                "mount table kept changing or remained inconsistent while reading mountinfo",
-            ));
+        if reads >= MIN_READS && Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(PAUSE);
     }
+    Err(io::Error::other(
+        "mount table kept changing or remained inconsistent while reading mountinfo",
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1201,7 +1204,7 @@ mod linux {
             let identity = match capture_linux_with(
                 pre_mount.dev,
                 || {
-                    read_mountinfo(|table| {
+                    read_mountinfo(MOUNTINFO_SETTLE_LIMIT, |table| {
                         capture_from_table(
                             table,
                             &canonical_path,
@@ -1239,7 +1242,7 @@ mod linux {
             probe_linux_with(
                 self.identity,
                 || {
-                    read_mountinfo(|table| {
+                    read_mountinfo(MOUNTINFO_SETTLE_LIMIT, |table| {
                         mountinfo_probe_stat(lookup_mountinfo_path(
                             table,
                             self.path.as_os_str().as_bytes(),
@@ -1390,7 +1393,8 @@ mod linux {
     pub(super) fn snapshot_pre_mount(canonical_path: &Path) -> io::Result<LinuxPreMount> {
         // Preflight the same mount table that capture and teardown will use. In a plain
         // chroot the covering mount can be invisible. Only then stat the still-local path.
-        read_mountinfo(|table| {
+        // Fails fast: nothing is mounted yet, so the caller can try again.
+        read_mountinfo(Duration::ZERO, |table| {
             mountinfo_pre_mount_stat(
                 lookup_mountinfo_path(table, canonical_path.as_os_str().as_bytes()),
                 || {
@@ -1474,8 +1478,9 @@ mod linux {
         parse_fdinfo_fuse_connection(&content)
     }
 
-    /// How long to wait for a mount table that stays unchanged during one read. Mounting waits on
-    /// the caller's executor thread, so this must stay short.
+    /// How long to wait for a mount table that stays unchanged during one read, once the mount
+    /// exists. Without its identity, nothing can unmount it later. The capture blocks the caller's
+    /// executor thread, so this must stay short.
     const MOUNTINFO_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
     /// Procfs path of the calling thread's `mountinfo`, or an error if it cannot be named safely.
@@ -1514,11 +1519,12 @@ mod linux {
     // covering mount. An atomic kernel mount snapshot would close that gap. Opening the
     // mountpoint to check it would risk deadlock when dispatch is unavailable.
     fn read_mountinfo<T>(
+        limit: Duration,
         sample: impl FnMut(&MountinfoTable<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let path = thread_mountinfo()?;
         read_consistent_mountinfo_with(
-            MOUNTINFO_SETTLE_LIMIT,
+            limit,
             || {
                 let mut file = std::fs::File::open(&path)?;
                 let mut content = Vec::new();
@@ -1731,12 +1737,13 @@ mod linux {
                 else {
                     return; // Linux < 3.15
                 };
-                let id = read_mountinfo(|table| {
-                    match lookup_mountinfo_path(table, canonical.as_os_str().as_bytes()) {
+                let id = read_mountinfo(
+                    MOUNTINFO_SETTLE_LIMIT,
+                    |table| match lookup_mountinfo_path(table, canonical.as_os_str().as_bytes()) {
                         MountinfoLookup::Found(mount) => Ok(mount.mnt_id),
                         _ => Err(io::Error::other("expected a covering mount")),
-                    }
-                })
+                    },
+                )
                 .unwrap();
                 assert_eq!(
                     id,
@@ -3392,13 +3399,18 @@ mod tests {
         assert_eq!(resampled, lookup_mountinfo_path(coherent_stacked, b"/p/m"));
         assert!(samples.next().is_none());
 
-        // Mixed-path tables until the time limit fail closed.
+        // Mixed-path tables fail closed. Without a time limit, that takes 8 reads.
+        let mut reads = 0;
         read_consistent_mountinfo_with(
-            Duration::from_millis(5),
-            || Ok((mixed_stacked.to_vec(), || Ok(false))),
+            Duration::ZERO,
+            || {
+                reads += 1;
+                Ok((mixed_stacked.to_vec(), || Ok(false)))
+            },
             |_| Ok(()),
         )
         .expect_err("persistent mixed-path snapshots must fail closed");
+        assert_eq!(reads, 8);
     }
 
     #[test]
