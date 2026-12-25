@@ -124,8 +124,10 @@ fn helper_message(stderr: &str) -> String {
                 .map_or(line, |(_, message)| message);
             // It also quotes any line of /etc/fuse.conf that it does not know. Drop that quote.
             match line.find("unknown parameter in ") {
-                Some(start) => line[start..].split(": ").next().unwrap_or_default(),
-                None => line,
+                Some(start) if line.contains(" at line ") => {
+                    line[start..].split(": ").next().unwrap_or_default()
+                }
+                _ => line,
             }
             .trim()
         })
@@ -352,6 +354,8 @@ pub(super) mod tests {
             "unknown parameter in /etc/fuse.conf at line 3; mount failed: Operation not permitted"
         );
         assert_eq!(helper_message("\n"), "");
+        let folder = "user has no write access to mountpoint /unknown parameter in x";
+        assert_eq!(helper_message(folder), folder);
 
         // The helper's own path can contain its name, and many warnings can come first.
         let quote = "/x/fusermount3: y/fusermount3: unknown parameter in /etc/fuse.conf at line 3: 'pw: x'\n";
