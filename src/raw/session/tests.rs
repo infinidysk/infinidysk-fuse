@@ -2230,7 +2230,7 @@ async fn dropping_handle_while_unmount_stuck_stops_dispatch_and_drops_fs_after_g
 #[tokio::test]
 async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
     let (connection, mut kernel) = FuseConnection::memory();
-    let mut tasks = RequestTasks::new(Arc::new(connection));
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
     let entered = Arc::new(Signal::new());
     let entered_tx = entered.clone();
     tasks.spawn(Some(42), tracing::Span::none(), async move {

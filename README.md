@@ -204,6 +204,11 @@ FreeBSD ignores both background fields.
   `FUSE_DESTROY`, the session replies after `destroy` completes. If the grace
   timer cannot start, cancellation begins immediately. The grace period does
   not bound total shutdown time.
+- **Requests during shutdown (Linux)**: From the moment dispatch stops until
+  the device closes, new requests are answered with `ENOTCONN` and do not reach
+  the filesystem. For buffered reads, some kernels report `EIO` to the
+  application instead. This also holds when the runtime is dropped while a
+  notification is in flight.
 
 ## Notifications
 
@@ -230,9 +235,11 @@ transition: either expose the new bytes to reads before awaiting
 reads so their replies cannot refill the cache), or block reads across
 invalidation and publication. Check the result before reporting publication
 complete. A negative offset invalidates attributes only; a zero length
-invalidates all cached data from `offset` onward. For `retrieve`, success means
-the request was sent; data arrives later through `notify_reply`. A failed
-`store` can leave partially stored data.
+invalidates all cached data from `offset` onward. On Linux, invalidating data
+waits for the reads in flight on those pages, and not even `SIGKILL` interrupts
+that wait, so end the session before you kill the process. For `retrieve`,
+success means the request was sent; data arrives later through `notify_reply`.
+A failed `store` can leave partially stored data.
 
 ## Platforms
 

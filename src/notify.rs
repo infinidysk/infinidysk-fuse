@@ -196,6 +196,12 @@ impl Notify {
     /// try to notify the cache invalidation about an inode.
     /// A negative offset invalidates attributes only. A zero length invalidates
     /// all cached data from the offset onward. Success does not drain earlier reads.
+    ///
+    /// On Linux, invalidating data waits for the reads in flight on those pages. Nothing can
+    /// interrupt this wait. A process that is killed during it stays until every read gets a reply
+    /// or somebody aborts the FUSE connection. End the session first, by unmounting or by dropping
+    /// the [`MountHandle`](crate::raw::MountHandle), because that answers the reads. A negative
+    /// offset does not wait.
     pub async fn invalid_inode(mut self, inode: u64, offset: i64, len: i64) -> io::Result<()> {
         self.notify(NotifyKind::InvalidInode { inode, offset, len })
             .await

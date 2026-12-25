@@ -30,6 +30,8 @@ pub use tokio::FuseConnection;
 
 #[cfg(test)]
 pub(crate) use memory::KernelSide;
+#[cfg(target_os = "linux")]
+pub(crate) use reject::{reject_during, reject_requests};
 
 #[cfg(feature = "async-io-runtime")]
 mod async_io;
@@ -40,6 +42,8 @@ mod async_io;
 mod handoff;
 #[cfg(test)]
 mod memory;
+#[cfg(target_os = "linux")]
+mod reject;
 #[cfg(all(
     feature = "tokio-runtime",
     any(target_os = "linux", target_os = "freebsd")
