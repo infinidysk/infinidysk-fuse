@@ -254,7 +254,7 @@ impl MountOptions {
 
     /// set custom options for fuse filesystem, the custom options will be used in mount
     ///
-    /// The text is a raw, comma-separated option list. It is passed on without escaping.
+    /// On Linux, this is a raw, comma-separated option list. It is passed on without escaping.
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
@@ -361,12 +361,15 @@ impl MountOptions {
             ),
             format!("rootmode={}", self.rootmode.unwrap_or(40000)),
             // `fusermount3` splits the list at commas and drops the `\` in front of any character.
+            // Since 3.17 it first cuts out each option that starts with `x-`, and that step ignores
+            // the `\` in front of a comma. So the `x` needs its own.
             format!(
                 "fsname={}",
                 self.fs_name
                     .as_deref()
                     .unwrap_or("fuse")
                     .replace('\\', r"\\")
+                    .replace(",x-", r",\x-")
                     .replace(',', r"\,")
             ),
         ];
@@ -491,6 +494,7 @@ mod helper_option_tests {
             ("a,allow_other", r"fsname=a\,allow_other"),
             (r"a\b", r"fsname=a\\b"),
             (r"a\,b", r"fsname=a\\\,b"),
+            ("a,x-b", r"fsname=a\,\x-b"),
         ] {
             let mut options = MountOptions::default();
             options.fs_name(name);
