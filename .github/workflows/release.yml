@@ -4,30 +4,48 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release-please:
     runs-on: ubuntu-latest
+    # Not on the workflow: a newer push would then cancel a waiting run, and with it the CI and
+    # the publish job of a release commit.
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      # Whether the commit of this run is a release. The tag lookup is for "Re-run all jobs":
+      # release-please has already made the release then, and reports nothing.
+      is_release: ${{ steps.release.outputs.sha == github.sha || steps.tag.outputs.on_commit == 'true' }}
     steps:
       - id: release
-        uses: googleapis/release-please-action@v5
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
+      - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" \
+            --jq '.[] | select(.object.sha == env.GITHUB_SHA) | .ref')
+          if [ -n "$tag" ]; then echo "on_commit=true" >> "$GITHUB_OUTPUT"; fi
 
+  # Skipped when CI fails or is cancelled. The tag and the GitHub release exist by then. If the
+  # failure was a flake, use "Re-run failed jobs" on this run: it publishes once CI passes.
   publish:
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    needs: [ci, release-please]
+    if: needs.release-please.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     environment:
       name: crates-io
@@ -35,9 +53,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      # The commit of this run, which is the one that CI tested.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # The crate needs a runtime feature to build; this only affects the verify step.
