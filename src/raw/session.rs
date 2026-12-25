@@ -1045,6 +1045,7 @@ fn finish_or_deliver_unmount(
                 UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount
             )
         {
+            reads.unmounting.store(true, Ordering::SeqCst);
             #[cfg(target_os = "macos")]
             block_on(mount_target.wait_for_capture(MACOS_CAPTURE_WAIT));
             let (mount_target, drop_outcome) =
@@ -1072,6 +1073,7 @@ fn finish_abandoned_outcome(
     on_drop: bool,
     session_failed: bool,
 ) {
+    reads.unmounting.store(false, Ordering::SeqCst);
     let ok = match outcome {
         UnmountOutcome::Unmounted | UnmountOutcome::ConfirmedExternalUnmount => {
             match block_on(reads_exited(reads)) {
@@ -1184,6 +1186,7 @@ fn spawn_drop_teardown(payload: FallbackTeardown) {
             let Ok(payload) = received.recv() else {
                 return;
             };
+            payload.reads.unmounting.store(true, Ordering::SeqCst);
             let FallbackTeardown {
                 mount_target,
                 live_connection,
