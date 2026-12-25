@@ -337,16 +337,26 @@ fn probe_linux_with(
         }
     } else if has_pollerr {
         // The device and legacy mount ID can both be recycled after disconnect. A match is good
-        // enough to report the mount, but not to detach it. An external unmount can end the
-        // connection after the first sample. It removes the mount from the table before that, so a
-        // second sample shows it.
-        let matches =
-            |sample: io::Result<LinuxPathStat>| sample.is_ok_and(|ps| ps == identity.stat);
-        if matches(path_stat) && matches(stat_path()) {
-            return MountProbe::unknown(
-                "the fuse connection ended, and a mount with our device and mount ID is still at \
-                 the path; without a unique mount ID it can be our dead mount or a replacement",
-            );
+        // enough to report the mount, but not to detach it.
+        if path_stat.is_ok_and(|ps| ps == identity.stat) {
+            // An external unmount can end the connection after the first sample. It removes the
+            // mount from the table before that (except `umount -f`), so a second sample shows it.
+            match stat_path() {
+                Ok(ps) if ps == identity.stat => {
+                    return MountProbe::unknown(
+                        "the fuse connection ended, and a mount with our device and mount ID is \
+                         still at the path; without a unique mount ID it can be our dead mount or \
+                         a replacement",
+                    );
+                }
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    return MountProbe::unknown(format!(
+                        "the fuse connection ended, and the mount table does not show if our mount \
+                         is still at the path: {err}"
+                    ));
+                }
+                _ => {}
+            }
         }
         return MountProbe::Unknown {
             reason: "cannot verify mount ownership after POLLERR without a unique mount ID".into(),
@@ -831,17 +841,19 @@ fn mountinfo_capture_stat(
 
 /// Teardown sample of the topmost mount at the path,
 /// compared against the captured identity by [`probe_linux_with`].
+/// `NotFound` means that the table shows no mount at the path.
 #[cfg(any(target_os = "linux", test))]
 fn mountinfo_probe_stat(lookup: MountinfoLookup) -> io::Result<LinuxPathStat> {
     match lookup {
-        MountinfoLookup::Found(mount) if !mount.at_target => Err(io::Error::other(
-            "the saved path is no longer a mount point",
-        )),
-        MountinfoLookup::Found(mount) => Ok(LinuxPathStat {
+        MountinfoLookup::Found(mount) if mount.at_target => Ok(LinuxPathStat {
             dev: mount.dev,
             legacy_mount_id: mount.mnt_id,
         }),
-        MountinfoLookup::NotCovered | MountinfoLookup::Invalid => Err(io::Error::other(
+        MountinfoLookup::Found(_) | MountinfoLookup::NotCovered => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the saved path is no longer a mount point",
+        )),
+        MountinfoLookup::Invalid => Err(io::Error::other(
             "cannot resolve the mount path unambiguously in mountinfo",
         )),
     }
@@ -2741,19 +2753,21 @@ mod tests {
         // A mount that is still attached must not pass for one that is gone. It can also go away
         // between the first sample and the poll.
         for (before_poll, after_poll, gone) in [
-            (TEST_MOUNT, TEST_MOUNT, false),
-            (TEST_MOUNT, other, true),
-            (other, other, true),
+            (TEST_MOUNT, Ok(TEST_MOUNT), false),
+            (TEST_MOUNT, Err(io::ErrorKind::Other), false),
+            (TEST_MOUNT, Err(io::ErrorKind::NotFound), true),
+            (TEST_MOUNT, Ok(other), true),
+            (other, Ok(other), true),
         ] {
             let polled = std::cell::Cell::new(false);
             let probe = probe_linux_with(
                 id,
                 || {
-                    Ok(if polled.get() {
-                        after_poll
+                    if polled.get() {
+                        after_poll.map_err(io::Error::from)
                     } else {
-                        before_poll
-                    })
+                        Ok(before_poll)
+                    }
                 },
                 || {
                     polled.set(true);
@@ -3305,12 +3319,16 @@ mod tests {
                 legacy_mount_id: 26
             }
         );
-        mountinfo_probe_stat(MountinfoLookup::NotCovered)
+        let uncovered = mountinfo_probe_stat(MountinfoLookup::NotCovered)
             .expect_err("an uncovered path cannot verify ownership");
-        mountinfo_probe_stat(lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media/child"))
-            .expect_err("the same mount at an ancestor cannot verify the saved mount point");
-        mountinfo_probe_stat(MountinfoLookup::Invalid)
+        assert_eq!(uncovered.kind(), io::ErrorKind::NotFound);
+        let child =
+            mountinfo_probe_stat(lookup_mountinfo_path(HOST_MOUNTINFO, b"/mnt/media/child"))
+                .expect_err("the same mount at an ancestor cannot verify the saved mount point");
+        assert_eq!(child.kind(), io::ErrorKind::NotFound);
+        let invalid = mountinfo_probe_stat(MountinfoLookup::Invalid)
             .expect_err("an invalid table cannot verify ownership");
+        assert_eq!(invalid.kind(), io::ErrorKind::Other);
     }
 
     #[test]
