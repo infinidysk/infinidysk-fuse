@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use futures_util::stream::{self, Stream};
 use tokio::sync::Notify as Signal;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -25,7 +26,8 @@ use crate::raw::mount_ownership::{MockMountOps, MountTarget, UnmountOutcome};
 #[cfg(feature = "file-lock")]
 use crate::raw::reply::ReplyLock;
 use crate::raw::reply::{
-    FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyEntry, ReplyInit, ReplyXAttr,
+    DirectoryEntryPlus, FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyDirectoryPlus,
+    ReplyEntry, ReplyInit, ReplyXAttr,
 };
 use crate::raw::request::Request;
 use crate::{FileType, Inode, MountOptions, Result, Timestamp};
@@ -158,6 +160,25 @@ impl Filesystem for TestFs {
 
     async fn readlink(&self, _req: Request, _inode: Inode) -> Result<ReplyData> {
         panic!("readlink panics to test handler panics");
+    }
+
+    async fn readdirplus<'a>(
+        &'a self,
+        _req: Request,
+        _parent: Inode,
+        _fh: u64,
+        _offset: u64,
+        _lock_owner: u64,
+    ) -> Result<ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>> + Send + 'a>>
+    {
+        Ok(ReplyDirectoryPlus {
+            entries: stream::poll_fn(|_| panic!("the stream panics to test handler panics")),
+        })
+    }
+
+    async fn forget(&self, _req: Request, _inode: Inode, _nlookup: u64) {
+        self.record("forget");
+        panic!("forget panics to test handler panics");
     }
 
     async fn copy_file_range(
@@ -1378,18 +1399,21 @@ async fn handlers_past_the_grace_period_are_cancelled_before_destroy() {
 
 #[tokio::test]
 async fn handler_panic_ends_session_after_destroy() {
-    let mut harness = Harness::start();
-    harness.init(0).await;
+    let readlink = (fuse_opcode::FUSE_READLINK as u32, vec![]);
+    let directory_stream = (fuse_opcode::FUSE_READDIRPLUS as u32, vec![0; 40]);
 
-    harness.send(fuse_opcode::FUSE_READLINK as u32, 2, HELLO, &[]);
+    for (opcode, body) in [readlink, directory_stream] {
+        let mut harness = Harness::start();
+        harness.init(0).await;
 
-    let err = timeout(WAIT, harness.session)
-        .await
-        .expect("session ends within the timeout")
-        .expect("session task does not panic")
-        .expect_err("a handler panic ends the session");
-    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
-    assert!(harness.fs.destroyed.load(Ordering::SeqCst));
+        harness.send(opcode, 2, HELLO, &body);
+        let reply = harness.reply().await;
+        assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
+
+        let (err, fs) = session_error(harness).await;
+        assert_eq!(err.kind(), ErrorKind::Other, "{opcode}: {err}");
+        assert!(fs.destroyed.load(Ordering::SeqCst), "{opcode}");
+    }
 }
 
 async fn session_error(harness: Harness) -> (std::io::Error, Arc<TestFs>) {
@@ -2230,7 +2254,7 @@ async fn dropping_handle_while_unmount_stuck_stops_dispatch_and_drops_fs_after_g
 #[tokio::test]
 async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
     let (connection, mut kernel) = FuseConnection::memory();
-    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default(), false);
     let entered = Arc::new(Signal::new());
     let entered_tx = entered.clone();
     tasks.spawn(Some(42), tracing::Span::none(), async move {
@@ -2266,7 +2290,7 @@ async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
 #[tokio::test]
 async fn settle_does_not_join_a_finished_handler_twice() {
     let (connection, mut kernel) = FuseConnection::memory();
-    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default(), false);
     tasks.spawn(Some(42), tracing::Span::none(), std::future::pending());
     // A stopping runtime also cancels a handler before the session joins it.
     tasks.running[0].0.abort();
@@ -3431,8 +3455,8 @@ mod request_spans {
     use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
     use super::{
-        HELLO, Harness, MAX_WRITE, Session, UNKNOWN_OPCODE, WAIT, init_body, out_header,
-        ready_notify, request_frame,
+        HELLO, Harness, MAX_WRITE, ROOT, Session, TestFs, UNKNOWN_OPCODE, WAIT, init_body,
+        out_header, ready_notify, request_frame,
     };
     #[cfg(feature = "file-lock")]
     use crate::raw::abi::fuse_lk_in;
@@ -4156,6 +4180,68 @@ mod request_spans {
             .iter()
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("{name} span recorded, got: {:?}", records.spans))
+    }
+
+    #[test]
+    fn handler_panic_keeps_the_session_when_opted_in() {
+        let records = run_with_subscriber(Level::INFO, || async {
+            let mut options = MountOptions::default();
+            options.keep_serving_on_handler_panic(true);
+            let mut harness = Harness::start_with_options(TestFs::default(), WAIT, options);
+            harness.init(0).await;
+
+            harness.send(fuse_opcode::FUSE_READLINK as u32, 2, HELLO, &[]);
+            let reply = harness.reply().await;
+            assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
+
+            harness.send(
+                fuse_opcode::FUSE_READDIRPLUS as u32,
+                3,
+                ROOT,
+                &read_body(4096),
+            );
+            let reply = harness.reply().await;
+            assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 3));
+
+            harness.send(
+                fuse_opcode::FUSE_FORGET as u32,
+                4,
+                HELLO,
+                &zeroed::<fuse_forget_in>(),
+            );
+            harness.send(fuse_opcode::FUSE_LOOKUP as u32, 5, ROOT, b"hello\0");
+            let reply = harness.reply().await;
+            assert_eq!(out_header(&reply), (reply.len(), 0, 5));
+
+            drop(harness.kernel.requests);
+            timeout(WAIT, harness.session)
+                .await
+                .expect("session ends in time")
+                .expect("session does not panic")
+                .expect("session ends cleanly");
+            assert_eq!(harness.fs.events(), ["forget", "destroy"]);
+            let extra = harness.kernel.replies.try_recv();
+            assert!(extra.is_err(), "FORGET has no reply, got: {extra:?}");
+        });
+
+        // Only under tokio-runtime do the handlers run on the thread with the subscriber.
+        if cfg!(feature = "tokio-runtime") {
+            let panics: Vec<_> = records
+                .events
+                .iter()
+                .filter(|e| {
+                    e.level == Level::ERROR
+                        && e.fields
+                            .iter()
+                            .any(|(_, v)| v == "request handler panicked")
+                })
+                .map(|e| {
+                    let unique = e.fields.iter().find(|(k, _)| *k == "unique");
+                    unique.map(|(_, v)| v.as_str())
+                })
+                .collect();
+            assert_eq!(panics, [Some("2"), Some("3"), None]);
+        }
     }
 
     #[test]

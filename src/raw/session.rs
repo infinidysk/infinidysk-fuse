@@ -659,6 +659,9 @@ struct RequestTasks {
 #[derive(Debug)]
 struct RequestTasksShared {
     connection: Arc<FuseConnection>,
+    /// A handler panic fails only its request, see [`MountOptions::keep_serving_on_handler_panic`].
+    keep_serving: bool,
+    /// A handler panicked, and that is a session error.
     panicked: AtomicBool,
 }
 
@@ -706,7 +709,11 @@ fn eintr_reply(unique: u64) -> fuse_out_header {
 }
 
 impl RequestTasks {
-    fn new(connection: Arc<FuseConnection>, notifications: Arc<NotificationGate>) -> Self {
+    fn new(
+        connection: Arc<FuseConnection>,
+        notifications: Arc<NotificationGate>,
+        keep_serving: bool,
+    ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = notifications;
         Self {
@@ -714,6 +721,7 @@ impl RequestTasks {
             reap_at: REAP_AT,
             shared: Arc::new(RequestTasksShared {
                 connection,
+                keep_serving,
                 panicked: AtomicBool::new(false),
             }),
             #[cfg(target_os = "linux")]
@@ -757,8 +765,8 @@ impl RequestTasks {
         self.shared.panicked.load(Ordering::SeqCst)
     }
 
-    /// A panic ends the session. If `reply_unique` is `Some`, sends a header-only `EIO` reply so
-    /// the kernel releases any locks held by the abandoned request.
+    /// A panic ends the session, unless `keep_serving` is set. If `reply_unique` is `Some`, sends a
+    /// header-only `EIO` reply so the kernel releases any locks held by the abandoned request.
     fn spawn<F>(&mut self, reply_unique: Option<u64>, span: Span, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -778,8 +786,12 @@ impl RequestTasks {
                     done.store(true, Ordering::SeqCst);
                 }
             } else {
-                error!("request handler panicked, ending the session");
-                shared.panicked.store(true, Ordering::SeqCst);
+                if shared.keep_serving {
+                    error!(unique = reply_unique, "request handler panicked");
+                } else {
+                    error!("request handler panicked, ending the session");
+                    shared.panicked.store(true, Ordering::SeqCst);
+                }
                 if let Some((unique, ref done)) = task_reply_state {
                     let header = fuse_out_header {
                         len: FUSE_OUT_HEADER_SIZE as u32,
@@ -792,7 +804,9 @@ impl RequestTasks {
                         .await;
                     done.store(true, Ordering::SeqCst);
                 }
-                shared.connection.shut_down();
+                if !shared.keep_serving {
+                    shared.connection.shut_down();
+                }
             }
         }
         .instrument(span);
@@ -837,7 +851,8 @@ impl RequestTasks {
         }
     }
 
-    /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether any panicked.
+    /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether a handler
+    /// panic is a session error.
     async fn settle(&mut self, grace: Duration) -> bool {
         self.settle_with_deadline(grace, grace_expired(grace)).await
     }
@@ -2639,6 +2654,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         self.tasks.replace(RequestTasks::new(
             connection.clone(),
             sender.notifications.clone(),
+            self.mount_options.keep_serving_on_handler_panic,
         ));
 
         let result = self.dispatch().await;
