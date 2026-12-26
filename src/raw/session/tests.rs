@@ -3306,6 +3306,102 @@ async fn unmount_before_init_skips_destroy_and_unmounts_cleanly() {
 }
 
 #[tokio::test]
+async fn connection_info_matches_the_sent_init_reply() {
+    // (kernel version, offered flags, agreed version). The session declines the writeback cache.
+    let cases = [
+        ((7, 45), FUSE_MAX_PAGES | FUSE_WRITEBACK_CACHE, (7, 31)),
+        ((7, 29), FUSE_ASYNC_READ, (7, 29)),
+        // macFUSE. The short reply has no `max_pages`.
+        ((7, 19), FUSE_ASYNC_READ, (7, 19)),
+    ];
+
+    for ((major, minor), offered, (proto_major, proto_minor)) in cases {
+        let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+        let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount);
+        assert_eq!(handle.connection_info(), None, "{major}.{minor}: no INIT");
+
+        kernel
+            .requests
+            .send(Ok(request_frame(
+                fuse_opcode::FUSE_INIT as u32,
+                1,
+                0,
+                &init_body_for_kernel_version(major, minor, offered),
+            )))
+            .expect("the session holds the request receiver until it ends");
+        let reply = timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("reply within the timeout")
+            .expect("the session holds the reply sender until it ends");
+        // The reply can arrive here before the session stores the value. An answered request
+        // proves that it did.
+        lookup_hello(&mut kernel, 2).await;
+
+        let sent = &reply[FUSE_OUT_HEADER_SIZE..];
+        let flags = u32_at(sent, 12);
+        let expected = Some(super::ConnectionInfo {
+            proto_major,
+            proto_minor,
+            flags,
+            max_write: u32_at(sent, 20),
+            max_readahead: u32_at(sent, 8),
+            max_pages: (flags & FUSE_MAX_PAGES != 0).then(|| u16_at(sent, 28)),
+            connection_id: None,
+        });
+        assert_eq!(handle.connection_info(), expected, "{major}.{minor}");
+
+        drop(kernel.requests);
+        timeout(WAIT, &mut handle)
+            .await
+            .expect("session ends within the timeout")
+            .expect("session ends without an error");
+        assert_eq!(handle.connection_info(), expected, "{major}.{minor}: ended");
+    }
+}
+
+#[tokio::test]
+async fn connection_info_stays_empty_when_init_fails() {
+    type Prepare = fn(&TestFs, &KernelSide);
+    let cases: [(&str, Prepare, Option<i32>); 3] = [
+        (
+            "init error",
+            |fs, _| fs.fail_init.store(true, Ordering::SeqCst),
+            Some(libc::EXDEV),
+        ),
+        (
+            "failed reply",
+            |_, kernel| kernel.fail_next_write(libc::EIO),
+            Some(libc::EIO),
+        ),
+        // FreeBSD takes only the header if it gave up the session during INIT.
+        (
+            "short reply",
+            |_, kernel| kernel.short_next_write(FUSE_OUT_HEADER_SIZE),
+            None,
+        ),
+    ];
+
+    for (name, prepare, errno) in cases {
+        let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+        let (mut handle, kernel, fs) = mount_handle_with(TestFs::default(), mount);
+        prepare(&fs, &kernel);
+
+        send_init(&kernel);
+        drop(kernel.requests);
+
+        let result = timeout(WAIT, &mut handle)
+            .await
+            .expect("session ends within the timeout");
+        assert_eq!(
+            result.err().map(|err| err.raw_os_error()),
+            errno.map(Some),
+            "{name}"
+        );
+        assert_eq!(handle.connection_info(), None, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn dispatch_panic_preserves_session_error_and_runs_cleanup() {
     let fs = TestFs::default();
     fs.panic_in_init.store(true, Ordering::SeqCst);

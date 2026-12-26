@@ -17,7 +17,7 @@ use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SendError;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -65,6 +65,49 @@ use crate::raw::reply::ReplyXAttr;
 use crate::raw::request::Request;
 use crate::{Errno, Inode, SetAttr};
 
+/// What `FUSE_INIT` agreed for a mount, from [`MountHandle::connection_info`].
+///
+/// The flags and limits are the values in our reply. The kernel can apply other limits, and this
+/// crate does not read those back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConnectionInfo {
+    /// Major number of the agreed protocol version, which is the lower of the kernel's version and
+    /// ours. The reply itself always carries our version.
+    pub proto_major: u32,
+
+    /// Minor number of the agreed protocol version.
+    pub proto_minor: u32,
+
+    /// The INIT flags in the reply, as in [`raw::flags`](crate::raw::flags).
+    ///
+    /// [`MountOptions::force_readdir_plus`] sends `FUSE_DO_READDIRPLUS` even if the kernel did not
+    /// offer it. On macOS, [`MountOptions::cache_symlinks`] and
+    /// [`MountOptions::no_open_dir_support`] accept bits 23 and 24 if the kernel offers them. The
+    /// macFUSE names of these bits are `FUSE_ACCESS_EXTENDED` and `FUSE_NODE_RWLOCK`.
+    pub flags: u32,
+
+    /// Largest write in bytes. Linux applies at least 4096.
+    pub max_write: u32,
+
+    /// Largest read-ahead in bytes, which repeats the value that the kernel offered. Later changes
+    /// to `read_ahead_kb` do not show here.
+    pub max_readahead: u32,
+
+    /// Largest request in pages, or `None` if the kernel did not offer `FUSE_MAX_PAGES`.
+    ///
+    /// Linux lowers this to its own limit, which is 256 by default. Since Linux 6.13 the limit is
+    /// `/proc/sys/fs/fuse/max_pages_limit`.
+    pub max_pages: Option<u16>,
+
+    /// Linux: the id of the FUSE connection, as in `/sys/fs/fuse/connections/<id>`. The device of
+    /// the mount is `0:<id>`, as in `/sys/class/bdi/0:<id>`. Linux can give the id to another mount
+    /// after this one is gone.
+    ///
+    /// `None` on other platforms, or if the crate could not identify its mount.
+    pub connection_id: Option<u32>,
+}
+
 /// Handle to a mounted FUSE filesystem.
 ///
 /// Awaiting the handle resolves after the session stops, `destroy` runs (if `init` succeeded),
@@ -99,9 +142,22 @@ pub struct MountHandle {
     /// Weak handle to the device connection. Upgraded synchronously in `Drop` so an immediate
     /// runtime drop cannot close `/dev/fuse` before the ownership probe runs.
     connection: Weak<FuseConnection>,
+    connection_info: Arc<OnceLock<ConnectionInfo>>,
 }
 
 impl MountHandle {
+    /// What `FUSE_INIT` agreed, or `None` if the kernel has not taken our reply.
+    ///
+    /// This can still be `None` right after `mount` returns. The value is set before
+    /// [`Filesystem::ready`] runs, and so before the filesystem answers its first request. If it
+    /// is still `None` then, the kernel gave up the connection during INIT.
+    ///
+    /// The value stays after the session ended, so it does not show that the session still runs.
+    #[must_use]
+    pub fn connection_info(&self) -> Option<ConnectionInfo> {
+        self.connection_info.get().copied()
+    }
+
     /// Attempts to unmount the filesystem while dispatch and notifications stay live.
     ///
     /// If the OS refuses the unmount (for example with `EBUSY`) or mount ownership cannot be
@@ -2265,6 +2321,10 @@ pub struct Session<FS> {
     filesystem: Option<Arc<FS>>,
     response_sender: Option<Arc<ResponseSender>>,
     tasks: Option<RequestTasks>,
+    /// Shared with the [`MountHandle`].
+    connection_info: Arc<OnceLock<ConnectionInfo>>,
+    /// For [`ConnectionInfo::connection_id`].
+    connection_id: Option<u32>,
     callback_grace: Duration,
     notification_drain_timeout: Duration,
     #[cfg(test)]
@@ -2311,6 +2371,8 @@ impl<FS> Session<FS> {
             filesystem: None,
             response_sender: None,
             tasks: None,
+            connection_info: Arc::default(),
+            connection_id: None,
             callback_grace,
             notification_drain_timeout: NOTIFICATION_DRAIN,
             #[cfg(test)]
@@ -2616,7 +2678,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     fn start_handle_with_timeouts(
-        self,
+        mut self,
         mount_target: MountTarget,
         connection: Weak<FuseConnection>,
         destroy_notify: Arc<async_notify::Notify>,
@@ -2624,6 +2686,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         reader_exit_timeout: Duration,
         in_flight_drop_grace: Duration,
     ) -> MountHandle {
+        self.connection_id = mount_target.connection_id();
+        let connection_info = self.connection_info.clone();
         let dispatch = self.start(mount_target.needs_live_connection());
         let control = Arc::new(OwnerControl::default());
         let owner = SessionOwner {
@@ -2655,6 +2719,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         MountHandle {
             control,
             connection,
+            connection_info,
         }
     }
 
@@ -3655,22 +3720,37 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             "fuse init out"
         );
 
+        let frame_len = FUSE_OUT_HEADER_SIZE + init_out_size;
         let out_header = fuse_out_header {
-            len: (FUSE_OUT_HEADER_SIZE + init_out_size) as u32,
+            len: frame_len as u32,
             error: 0,
             unique: request.unique,
         };
 
-        if let Err(err) = fuse_connection
+        let written = fuse_connection
             .write_vectored(&[
                 IoSlice::new(out_header.as_bytes()),
                 IoSlice::new(&init_out.as_bytes()[..init_out_size]),
             ])
             .await
-        {
-            error!("write init out data to /dev/fuse failed {}", err);
+            .inspect_err(|err| error!("write init out data to /dev/fuse failed {}", err))?;
 
-            return Err(err);
+        // After the write, because the kernel must have taken the values, and before `ready`, where
+        // a filesystem can tell the owner of the handle to read them. FreeBSD takes only the header
+        // if it already gave up the session.
+        if written == frame_len {
+            let (proto_major, proto_minor) =
+                (init_in.major, init_in.minor).min((init_out.major, init_out.minor));
+            // A repeated INIT keeps the first value.
+            let _ = self.connection_info.set(ConnectionInfo {
+                proto_major,
+                proto_minor,
+                flags: init_out.flags,
+                max_write: init_out.max_write,
+                max_readahead: init_out.max_readahead,
+                max_pages: (init_out.flags & FUSE_MAX_PAGES > 0).then_some(init_out.max_pages),
+                connection_id: self.connection_id,
+            });
         }
 
         debug!("fuse init done");

@@ -11,6 +11,7 @@ use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1083,6 +1084,36 @@ impl Filesystem for PanickingInit {
     ) -> Result<()> {
         Err(libc::ENOSYS.into())
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn connection_info_names_the_connection() {
+    let _guard = mount_test_guard().await;
+    let (_directory, path) = temp_mount_dir();
+    let mut handle = mount_probe_fs(ProbeFs::default(), &path).await;
+
+    let id = handle
+        .connection_info()
+        .expect("set before ready")
+        .connection_id
+        .expect("the mount was identified");
+    let device = bounded_metadata(path.clone(), WAIT, "stat of the mount point")
+        .await
+        .expect("stat the mount point")
+        .dev();
+    assert_eq!(
+        (libc::major(device), libc::minor(device)),
+        (0, id),
+        "device of the mount point"
+    );
+    let bdi = PathBuf::from(format!("/sys/class/bdi/0:{id}"));
+    assert!(bdi.exists(), "{} is missing", bdi.display());
+
+    timeout(WAIT, handle.unmount())
+        .await
+        .expect("unmount within timeout")
+        .expect("unmount succeeds");
 }
 
 /// Run in a disposable VM with an openat audit rule to exercise the FUSE_GETXATTR

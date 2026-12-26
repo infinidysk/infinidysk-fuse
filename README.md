@@ -360,6 +360,9 @@ the FUSE mount. Other identity capture errors also require manual cleanup.
   zero-message opens (`no_open_support` / `no_open_dir_support`), and
   background request tuning (`ReplyInit::max_background` /
   `congestion_threshold`).
+- `MountHandle::connection_info`: the agreed protocol version, the flags and
+  limits sent in the `FUSE_INIT` reply, and on Linux the connection id for
+  `/sys/fs/fuse/connections/<id>` and `/sys/class/bdi/0:<id>`.
 - Opt-in kernel capabilities: atomic `O_TRUNC`, export support (raw layer),
   POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, explicit
   page-cache invalidation (on Linux), and case-insensitive names (on macOS).
