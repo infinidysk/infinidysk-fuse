@@ -179,7 +179,7 @@ impl Filesystem for TestFs {
         _req: Request,
         _parent: Inode,
         _fh: u64,
-        _offset: i64,
+        _offset: u64,
     ) -> Result<
         crate::raw::reply::ReplyDirectory<
             impl futures_util::Stream<Item = Result<crate::raw::reply::DirectoryEntry>> + Send + 'a,

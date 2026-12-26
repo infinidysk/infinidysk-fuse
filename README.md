@@ -400,6 +400,12 @@ These limits apply:
 
 See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
+- **0.15**: Directory offsets are `u64` in both layers: the `offset` argument of
+  `readdir`, and the `offset` field of `DirectoryEntry` and
+  `DirectoryEntryPlus`. Change your `i64` constants and conversions. If your
+  offsets can be negative, set the field with `as u64` and convert the argument
+  back with `as i64`, which keeps the bits. The values on the wire do not
+  change.
 - **0.15**: `ReplyEntry` and `ReplyCreated` (`raw` and `path`) have `entry_ttl`
   for the name and `attr_ttl` for the attributes instead of one `ttl`. Both are
   `#[non_exhaustive]`: use `ReplyEntry::new(entry_ttl, attr_ttl, attr)` and
