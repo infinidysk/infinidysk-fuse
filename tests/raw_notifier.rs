@@ -149,7 +149,7 @@ impl Filesystem for Probe {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn invalidate_cached_data_without_poll() {
-    with_mounted_probe(MountOptions::default(), |root, state| {
+    with_mounted_probe(|root, state| {
         let mut file = std::fs::File::open(root.join("file")).unwrap();
         let mut bytes = [0; 6];
         file.read_exact(&mut bytes).unwrap();
@@ -180,7 +180,7 @@ async fn explicit_invalidation_skips_getattr_before_cached_reads() {
     explicit.explicit_inval_data(true);
     // The default mode is the control: it proves that the counter sees the request.
     for (options, expected) in [(MountOptions::default(), 1), (explicit, 0)] {
-        with_mounted_probe(options, move |root, state| {
+        with_mounted_probe_options(options, move |root, state| {
             let mut file = std::fs::File::open(root.join("file")).unwrap();
             // Never read past the end: that refreshes expired attributes in both modes.
             let mut bytes = [0; 6];
@@ -210,7 +210,7 @@ async fn explicit_invalidation_skips_getattr_before_cached_reads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn store_cached_data_without_poll() {
-    with_mounted_probe(MountOptions::default(), |root, state| {
+    with_mounted_probe(|root, state| {
         let mut file = std::fs::File::open(root.join("file")).unwrap();
         let mut bytes = [0; 6];
         file.read_exact(&mut bytes).unwrap();
@@ -232,7 +232,7 @@ async fn store_cached_data_without_poll() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn invalidate_cached_entry_without_poll() {
-    with_mounted_probe(MountOptions::default(), |root, state| {
+    with_mounted_probe(|root, state| {
         let path = root.join("file");
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
         let lookups = state.lookups.load(Ordering::SeqCst);
@@ -262,7 +262,7 @@ async fn invalidate_cached_entry_without_poll() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn delete_cached_entry_without_poll() {
-    with_mounted_probe(MountOptions::default(), |root, state| {
+    with_mounted_probe(|root, state| {
         let path = root.join("file");
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
         let lookups = state.lookups.load(Ordering::SeqCst);
@@ -294,7 +294,11 @@ async fn delete_cached_entry_without_poll() {
 
 // Keep blocking filesystem calls off the runtime workers serving FUSE requests,
 // and unmount even when an assertion in the probe fails.
-async fn with_mounted_probe(
+async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'static) {
+    with_mounted_probe_options(MountOptions::default(), probe).await;
+}
+
+async fn with_mounted_probe_options(
     mut options: MountOptions,
     probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'static,
 ) {
