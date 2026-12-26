@@ -343,6 +343,12 @@ These limits apply:
 
 See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
+- **0.15**: `ReplyEntry` and `ReplyCreated` (`raw` and `path`) have `entry_ttl`
+  for the name and `attr_ttl` for the attributes instead of one `ttl`. Both are
+  `#[non_exhaustive]`: use `ReplyEntry::new(entry_ttl, attr_ttl, attr)` and
+  `ReplyCreated::new(entry_ttl, attr_ttl, attr, fh, flags)`. Pass the old `ttl`
+  for both to keep the old behavior. `generation` is `0` after `new`; a raw
+  filesystem that uses generations must set the field.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.

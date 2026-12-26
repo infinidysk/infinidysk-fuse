@@ -98,11 +98,11 @@ impl Filesystem for Probe {
             return Err(libc::ENOENT.into());
         }
         let ino = self.0.entry.lock().unwrap().ok_or(libc::ENOENT)?;
-        Ok(ReplyEntry {
-            ttl: Duration::from_secs(60),
-            attr: attr(ino),
-            generation: 0,
-        })
+        Ok(ReplyEntry::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            attr(ino),
+        ))
     }
     async fn getattr(&self, _: Request, ino: u64, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
         if ino != 1 && ino != 2 && ino != 3 {

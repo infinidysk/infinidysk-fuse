@@ -682,11 +682,11 @@ impl Filesystem for ProbeFs {
             if let Some(gate) = &self.lookup_gate {
                 gate.notified().await;
             }
-            return Ok(ReplyEntry {
-                ttl: self.entry_ttl,
-                attr: probe_file_attr(),
-                generation: 0,
-            });
+            return Ok(ReplyEntry::new(
+                self.entry_ttl,
+                self.entry_ttl,
+                probe_file_attr(),
+            ));
         }
         assert!(name != "panic", "handler panic for the regression test");
         Err(libc::ENOENT.into())
