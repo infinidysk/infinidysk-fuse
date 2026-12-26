@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use futures_util::stream::{self, Stream};
 use tokio::sync::Notify as Signal;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -26,8 +25,7 @@ use crate::raw::mount_ownership::{MockMountOps, MountTarget, UnmountOutcome};
 #[cfg(feature = "file-lock")]
 use crate::raw::reply::ReplyLock;
 use crate::raw::reply::{
-    DirectoryEntryPlus, FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyDirectoryPlus,
-    ReplyEntry, ReplyInit, ReplyXAttr,
+    FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyEntry, ReplyInit, ReplyXAttr,
 };
 use crate::raw::request::Request;
 use crate::{FileType, Inode, MountOptions, Result, Timestamp};
@@ -162,17 +160,21 @@ impl Filesystem for TestFs {
         panic!("readlink panics to test handler panics");
     }
 
-    async fn readdirplus<'a>(
+    async fn readdir<'a>(
         &'a self,
         _req: Request,
         _parent: Inode,
         _fh: u64,
-        _offset: u64,
-        _lock_owner: u64,
-    ) -> Result<ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>> + Send + 'a>>
-    {
-        Ok(ReplyDirectoryPlus {
-            entries: stream::poll_fn(|_| panic!("the stream panics to test handler panics")),
+        _offset: i64,
+    ) -> Result<
+        crate::raw::reply::ReplyDirectory<
+            impl futures_util::Stream<Item = Result<crate::raw::reply::DirectoryEntry>> + Send + 'a,
+        >,
+    > {
+        Ok(crate::raw::reply::ReplyDirectory {
+            entries: futures_util::stream::poll_fn(|_| {
+                panic!("the stream panics to test handler panics")
+            }),
         })
     }
 
@@ -1400,7 +1402,7 @@ async fn handlers_past_the_grace_period_are_cancelled_before_destroy() {
 #[tokio::test]
 async fn handler_panic_ends_session_after_destroy() {
     let readlink = (fuse_opcode::FUSE_READLINK as u32, vec![]);
-    let directory_stream = (fuse_opcode::FUSE_READDIRPLUS as u32, vec![0; 40]);
+    let directory_stream = (fuse_opcode::FUSE_READDIR as u32, vec![0; 40]);
 
     for (opcode, body) in [readlink, directory_stream] {
         let mut harness = Harness::start();
@@ -4194,12 +4196,7 @@ mod request_spans {
             let reply = harness.reply().await;
             assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
 
-            harness.send(
-                fuse_opcode::FUSE_READDIRPLUS as u32,
-                3,
-                ROOT,
-                &read_body(4096),
-            );
+            harness.send(fuse_opcode::FUSE_READDIR as u32, 3, ROOT, &read_body(4096));
             let reply = harness.reply().await;
             assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 3));
 
