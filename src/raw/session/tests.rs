@@ -344,7 +344,7 @@ impl Filesystem for TestFs {
                 generation: 0,
                 kind: attr.kind,
                 name: name.into(),
-                offset: index as i64 + 1,
+                offset: (index + 1) as _,
                 attr,
                 entry_ttl: Duration::ZERO,
                 attr_ttl: Duration::ZERO,
