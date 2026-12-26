@@ -14,6 +14,7 @@ pub struct MountOptions {
     // Options implemented within fuse3
     pub(crate) nonempty: bool,
     pub(crate) callback_grace: Option<Duration>,
+    pub(crate) keep_serving_on_handler_panic: bool,
 
     // mount options
     pub(crate) allow_other: bool,
@@ -126,6 +127,24 @@ impl MountOptions {
     /// expires.
     pub fn callback_grace(&mut self, grace: Duration) -> &mut Self {
         self.callback_grace = Some(grace);
+
+        self
+    }
+
+    /// keep the session alive when a request handler panics, default is disable.
+    ///
+    /// By default such a panic ends the session with an error, because it may leave the filesystem
+    /// in a broken state. When this is enabled, only the request that panicked fails: the kernel
+    /// gets `EIO` if it waits for a reply, and the session goes on. This includes a panic in the
+    /// entry stream of `readdir` or `readdirplus`. The panic is logged as an error either way.
+    ///
+    /// Nothing is rolled back, so enable this only if the filesystem still works after a panic at
+    /// any point of a handler, for example with a poisoned [`Mutex`](std::sync::Mutex).
+    ///
+    /// A panic in `init`, `ready` or `destroy` is always a session error. With `panic = "abort"`
+    /// a panic still ends the process.
+    pub fn keep_serving_on_handler_panic(&mut self, keep_serving: bool) -> &mut Self {
+        self.keep_serving_on_handler_panic = keep_serving;
 
         self
     }

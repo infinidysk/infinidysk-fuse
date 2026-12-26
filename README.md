@@ -204,6 +204,11 @@ FreeBSD ignores both background fields.
   `FUSE_DESTROY`, the session replies after `destroy` completes. If the grace
   timer cannot start, cancellation begins immediately. The grace period does
   not bound total shutdown time.
+- **Panic in a request handler**: The request gets `EIO` if it expects a reply.
+  By default the session then ends with an error. With
+  `MountOptions::keep_serving_on_handler_panic(true)` the session goes on. This
+  includes a panic in a `readdir` or `readdirplus` stream. Enable it only if the
+  filesystem still works after a panic.
 - **Requests during shutdown (Linux)**: Dispatch stops when the session owner
   sees that the handle was dropped, when an unmount succeeds, or when the
   session fails. From then on until the device closes, new requests are
