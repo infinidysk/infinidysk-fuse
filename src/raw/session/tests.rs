@@ -996,7 +996,14 @@ async fn read_error_before_init_ends_session() {
 
 /// Inits the session and returns the notifier the filesystem got in `ready`.
 async fn ready_notify(harness: &mut Harness) -> Notify {
-    harness.init(0).await;
+    ready_notify_from_kernel(harness, FUSE_KERNEL_MINOR_VERSION).await
+}
+
+/// Like [`ready_notify`], with a kernel that speaks ABI 7.`kernel_minor`.
+async fn ready_notify_from_kernel(harness: &mut Harness, kernel_minor: u32) -> Notify {
+    harness
+        .init_from_kernel_version(FUSE_KERNEL_VERSION, kernel_minor, 0)
+        .await;
     // Dispatch starts after `ready` returns, so any reply proves `ready` ran.
     harness.send(fuse_opcode::FUSE_LOOKUP as u32, 2, ROOT, b"hello\0");
     harness.reply().await;
@@ -1060,6 +1067,65 @@ async fn checked_invalidation_reports_a_local_rejection() {
     harness.finish().await;
 }
 
+#[tokio::test]
+async fn name_notifications_follow_the_kernel_layout() {
+    let mut harness = Harness::start();
+    let notify = ready_notify_from_kernel(&mut harness, 44).await;
+
+    notify
+        .clone()
+        .invalid_entry(ROOT, "hello".into())
+        .await
+        .unwrap();
+    let invalid = harness.reply().await;
+    notify
+        .clone()
+        .expire_entry(ROOT, "hello".into())
+        .await
+        .unwrap();
+    let expire = harness.reply().await;
+
+    // struct fuse_notify_inval_entry_out: parent, namelen, flags. The name follows with its NUL.
+    for (frame, flags) in [(&invalid, 0), (&expire, 1)] {
+        assert_eq!(out_header(frame), (16 + 16 + 6, 3, 0));
+        assert_eq!(u64_at(frame, 16), ROOT);
+        assert_eq!(u32_at(frame, 24), 5);
+        assert_eq!(u32_at(frame, 28), flags);
+        assert_eq!(&frame[32..], b"hello\0");
+    }
+
+    notify.increment_epoch().await.unwrap();
+    let epoch = harness.reply().await;
+    assert_eq!(epoch.len(), 16);
+    assert_eq!(out_header(&epoch), (16, 8, 0));
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn name_notifications_the_kernel_lacks_are_not_sent() {
+    for (kernel_minor, expire_supported) in [(37, false), (38, true), (43, true)] {
+        let mut harness = Harness::start();
+        let notify = ready_notify_from_kernel(&mut harness, kernel_minor).await;
+
+        let expired = notify.clone().expire_entry(ROOT, "hello".into()).await;
+        if expire_supported {
+            expired.unwrap();
+            harness.reply().await;
+        } else {
+            assert_eq!(expired.unwrap_err().raw_os_error(), Some(libc::ENOSYS));
+        }
+        let error = notify.increment_epoch().await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSYS));
+
+        // The next frame is the reply, so nothing was sent for the refused notifications.
+        harness.send(fuse_opcode::FUSE_LOOKUP as u32, 3, ROOT, b"hello\0");
+        let reply = harness.reply().await;
+        assert_eq!(out_header(&reply), (reply.len(), 0, 3));
+        harness.finish().await;
+    }
+}
+
 /// Exercise the public API for every notification, including those without mounted tests.
 async fn send_test_notification(notify: Notify, code: &fuse_notify_code) -> IoResult<()> {
     match code {
@@ -1071,10 +1137,14 @@ async fn send_test_notification(notify: Notify, code: &fuse_notify_code) -> IoRe
         fuse_notify_code::FUSE_NOTIFY_DELETE => notify.delete(ROOT, HELLO, "hello".into()).await,
         fuse_notify_code::FUSE_NOTIFY_STORE => notify.store(HELLO, 0, &b"hello"[..]).await,
         fuse_notify_code::FUSE_NOTIFY_RETRIEVE => notify.retrieve(7, HELLO, 0, 5).await,
+        fuse_notify_code::FUSE_NOTIFY_INC_EPOCH => notify.increment_epoch().await,
     }
 }
 
-fn notification_codes() -> [fuse_notify_code; 6] {
+/// A kernel with every code in [`notification_codes`].
+const ALL_NOTIFICATIONS_MINOR: u32 = 44;
+
+fn notification_codes() -> [fuse_notify_code; 7] {
     [
         fuse_notify_code::FUSE_POLL,
         fuse_notify_code::FUSE_NOTIFY_INVAL_INODE,
@@ -1082,6 +1152,7 @@ fn notification_codes() -> [fuse_notify_code; 6] {
         fuse_notify_code::FUSE_NOTIFY_DELETE,
         fuse_notify_code::FUSE_NOTIFY_STORE,
         fuse_notify_code::FUSE_NOTIFY_RETRIEVE,
+        fuse_notify_code::FUSE_NOTIFY_INC_EPOCH,
     ]
 }
 
@@ -1089,7 +1160,7 @@ fn notification_codes() -> [fuse_notify_code; 6] {
 async fn every_notification_reports_success_and_local_rejection() {
     for code in notification_codes() {
         let mut harness = Harness::start();
-        let notify = ready_notify(&mut harness).await;
+        let notify = ready_notify_from_kernel(&mut harness, ALL_NOTIFICATIONS_MINOR).await;
         send_test_notification(notify.clone(), &code).await.unwrap();
         let frame = harness.reply().await;
 
@@ -1109,7 +1180,7 @@ async fn every_notification_reports_success_and_local_rejection() {
 async fn every_notification_reports_a_disconnected_transport() {
     for code in notification_codes() {
         let mut harness = Harness::start();
-        let notify = ready_notify(&mut harness).await;
+        let notify = ready_notify_from_kernel(&mut harness, ALL_NOTIFICATIONS_MINOR).await;
         harness.kernel.replies.close();
         let error = send_test_notification(notify, &code).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
@@ -1123,7 +1194,7 @@ async fn every_notification_reports_a_disconnected_transport() {
 async fn notification_rejection_never_uses_reply_fallback() {
     for code in notification_codes() {
         let mut harness = Harness::start();
-        let notify = ready_notify(&mut harness).await;
+        let notify = ready_notify_from_kernel(&mut harness, ALL_NOTIFICATIONS_MINOR).await;
         harness.kernel.fail_next_write(libc::EINVAL);
         let error = send_test_notification(notify, &code).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
@@ -1139,8 +1210,9 @@ async fn notification_rejection_never_uses_reply_fallback() {
 async fn every_notification_rejects_an_incomplete_write() {
     for code in notification_codes() {
         let mut harness = Harness::start();
-        let notify = ready_notify(&mut harness).await;
-        harness.kernel.short_next_write(FUSE_OUT_HEADER_SIZE);
+        let notify = ready_notify_from_kernel(&mut harness, ALL_NOTIFICATIONS_MINOR).await;
+        // Shorter than a header, because `FUSE_NOTIFY_INC_EPOCH` is only a header.
+        harness.kernel.short_next_write(FUSE_OUT_HEADER_SIZE - 1);
         let error = send_test_notification(notify, &code).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::WriteZero);
         let (_, fs) = session_error(harness).await;

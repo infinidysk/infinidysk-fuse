@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, UNIX_EPOCH},
 };
@@ -23,6 +23,8 @@ use infinidysk_fuse::{FileType, MountOptions, Result, raw::prelude::*};
 struct State {
     content: Mutex<Vec<u8>>,
     entry: Mutex<Option<u64>>,
+    /// Whether the name "late" exists. Until then, `lookup` lets the kernel cache that it does not.
+    late_exists: AtomicBool,
     lookups: AtomicUsize,
     notifier: Mutex<Option<Notify>>,
     initialized: AtomicUsize,
@@ -94,7 +96,10 @@ impl Filesystem for Probe {
     }
     async fn lookup(&self, _: Request, parent: u64, name: &OsStr) -> Result<ReplyEntry> {
         self.0.lookups.fetch_add(1, Ordering::SeqCst);
-        if parent != 1 || name != "file" {
+        if parent == 1 && name == "late" && !self.0.late_exists.load(Ordering::SeqCst) {
+            return Ok(ReplyEntry::negative(Duration::from_secs(60)));
+        }
+        if parent != 1 || (name != "file" && name != "late") {
             return Err(libc::ENOENT.into());
         }
         let ino = self.0.entry.lock().unwrap().ok_or(libc::ENOENT)?;
@@ -253,6 +258,56 @@ async fn delete_cached_entry_without_poll() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux 6.16 or newer, /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn epoch_makes_the_kernel_look_up_a_cached_name_once() {
+    with_mounted_probe(|root, state| {
+        let path = root.join("file");
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
+        *state.entry.lock().unwrap() = Some(3);
+        let lookups = state.lookups.load(Ordering::SeqCst);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
+        assert_eq!(
+            state.lookups.load(Ordering::SeqCst),
+            lookups,
+            "the old name must be cached before the notification"
+        );
+
+        let notify = state.notifier.lock().unwrap().clone().unwrap();
+        tokio::runtime::Handle::current()
+            .block_on(notify.increment_epoch())
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), 3);
+        }
+        assert_eq!(state.lookups.load(Ordering::SeqCst), lookups + 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux 6.2 or newer, /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn missing_name_is_cached_until_it_expires() {
+    with_mounted_probe(|root, state| {
+        let path = root.join("late");
+        let is_missing =
+            || std::fs::metadata(&path).is_err_and(|err| err.raw_os_error() == Some(libc::ENOENT));
+        assert!(is_missing());
+        let lookups = state.lookups.load(Ordering::SeqCst);
+        state.late_exists.store(true, Ordering::SeqCst);
+        assert!(is_missing(), "the kernel must still use its cached answer");
+        assert_eq!(state.lookups.load(Ordering::SeqCst), lookups);
+
+        let notify = state.notifier.lock().unwrap().clone().unwrap();
+        tokio::runtime::Handle::current()
+            .block_on(notify.expire_entry(1, "late".into()))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
+        assert_eq!(state.lookups.load(Ordering::SeqCst), lookups + 1);
+    })
+    .await;
+}
+
 // Keep blocking filesystem calls off the runtime workers serving FUSE requests,
 // and unmount even when an assertion in the probe fails.
 async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'static) {
@@ -265,6 +320,7 @@ async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'st
     let state = Arc::new(State {
         content: Mutex::new(b"before".to_vec()),
         entry: Mutex::new(Some(2)),
+        late_exists: AtomicBool::new(false),
         lookups: AtomicUsize::new(0),
         notifier: Mutex::new(None),
         initialized: AtomicUsize::new(0),

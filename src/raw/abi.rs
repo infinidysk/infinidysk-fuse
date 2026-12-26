@@ -480,6 +480,10 @@ pub enum fuse_notify_code {
 
     /// notify kernel that a directory entry has been deleted
     FUSE_NOTIFY_DELETE = 6,
+
+    /// notify kernel to look up all cached names again (protocol 7.44, Linux v6.16
+    /// `include/uapi/linux/fuse.h`). It has no body.
+    FUSE_NOTIFY_INC_EPOCH = 8,
 }
 
 impl TryFrom<u32> for fuse_notify_code {
@@ -498,6 +502,8 @@ impl TryFrom<u32> for fuse_notify_code {
             5 => Ok(fuse_notify_code::FUSE_NOTIFY_RETRIEVE),
 
             6 => Ok(fuse_notify_code::FUSE_NOTIFY_DELETE),
+
+            8 => Ok(fuse_notify_code::FUSE_NOTIFY_INC_EPOCH),
 
             invalid_code => Err(InvalidNotifyCodeError(invalid_code)),
         }
@@ -1052,6 +1058,10 @@ pub struct fuse_notify_inval_inode_out {
     pub len: i64,
 }
 
+/// `fuse_notify_inval_entry_out` flag: expire the entry, do not drop it (protocol 7.38, Linux v6.2
+/// `include/uapi/linux/fuse.h`). Older kernels ignore it and drop the entry.
+pub const FUSE_EXPIRE_ONLY: u32 = 1 << 0;
+
 pub const FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE: usize = mem::size_of::<fuse_notify_inval_entry_out>();
 
 #[derive(Debug, IntoBytes, Immutable)]
@@ -1060,7 +1070,7 @@ pub const FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE: usize = mem::size_of::<fuse_notify_i
 pub struct fuse_notify_inval_entry_out {
     pub parent: u64,
     pub namelen: u32,
-    pub(crate) _padding: u32,
+    pub flags: u32,
 }
 
 pub const FUSE_NOTIFY_DELETE_OUT_SIZE: usize = mem::size_of::<fuse_notify_delete_out>();

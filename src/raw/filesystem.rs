@@ -36,6 +36,9 @@ pub trait Filesystem {
     async fn destroy(&self, req: Request);
 
     /// look up a directory entry by name and get its attributes.
+    ///
+    /// For a missing name, return `ENOENT` or [`ReplyEntry::negative`]. On Linux and FreeBSD the
+    /// kernel caches only the second one.
     async fn lookup(&self, req: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
         Err(libc::ENOSYS.into())
     }

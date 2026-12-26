@@ -141,6 +141,46 @@ pub struct ReplyEntry {
     pub generation: u64,
 }
 
+impl ReplyEntry {
+    /// Create a `lookup` reply for a name that does not exist, which the kernel may cache for `ttl`.
+    ///
+    /// The kernel does not cache a plain `ENOENT` error: each access to a missing name sends
+    /// another `lookup`. After this reply, a name that appears later can stay hidden until `ttl`
+    /// ends. Clear it with [`Notify::invalid_entry`](crate::notify::Notify::invalid_entry).
+    ///
+    /// This is true for Linux and FreeBSD. macFUSE 3 ignores `ttl` and treats this like `ENOENT`.
+    ///
+    /// Use this only for `lookup`: the other operations that reply with a `ReplyEntry` create a
+    /// name, and fail without an inode. The kernel ignores `attr`.
+    pub fn negative(ttl: Duration) -> Self {
+        let time = Timestamp::new(0, 0);
+
+        Self {
+            ttl,
+            attr: FileAttr {
+                ino: 0,
+                size: 0,
+                blocks: 0,
+                atime: time,
+                mtime: time,
+                ctime: time,
+                #[cfg(target_os = "macos")]
+                crtime: time,
+                kind: FileType::RegularFile,
+                perm: 0,
+                nlink: 0,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                #[cfg(target_os = "macos")]
+                flags: 0,
+                blksize: 0,
+            },
+            generation: 0,
+        }
+    }
+}
+
 impl From<ReplyEntry> for fuse_entry_out {
     fn from(entry: ReplyEntry) -> Self {
         let attr = entry.attr;
@@ -482,6 +522,14 @@ impl From<ReplyCopyFileRange> for fuse_write_out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_entry_has_no_inode_and_keeps_its_ttl() {
+        let wire = fuse_entry_out::from(ReplyEntry::negative(Duration::from_millis(2_500)));
+        assert_eq!(wire.nodeid, 0);
+        assert_eq!(wire.entry_valid, 2);
+        assert_eq!(wire.entry_valid_nsec, 500_000_000);
+    }
 
     #[test]
     fn create_reply_ttl_uses_nanoseconds() {
