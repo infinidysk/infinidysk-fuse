@@ -216,7 +216,14 @@ pub struct ReplyOpen {
     ///
     /// if set fh 0, means use stateless IO.
     pub fh: u64,
-    /// the flags.
+    /// the `FOPEN_*` flags from [`raw::flags`](crate::raw::flags), such as
+    /// [`FOPEN_KEEP_CACHE`](crate::raw::flags::FOPEN_KEEP_CACHE), or 0 for none.
+    ///
+    /// These are not the `open(2)` flags from the request. Do not copy those here: `O_WRONLY` has
+    /// the value of `FOPEN_DIRECT_IO`, and `O_RDWR` has the value of `FOPEN_KEEP_CACHE`.
+    ///
+    /// Not every kernel supports every flag. FreeBSD 15.0, for example, ignores
+    /// `FOPEN_NONSEEKABLE`.
     pub flags: u32,
 }
 
@@ -367,7 +374,7 @@ pub struct ReplyCreated {
     pub generation: u64,
     /// the file handle.
     pub fh: u64,
-    /// the flags.
+    /// the `FOPEN_*` flags, not the `open(2)` flags from the request. See [`ReplyOpen::flags`].
     pub flags: u32,
 }
 

@@ -164,7 +164,7 @@ pub struct ReplyCreated {
     pub generation: u64,
     /// the file handle.
     pub fh: u64,
-    /// the flags.
+    /// the `FOPEN_*` flags, not the `open(2)` flags from the request. See [`ReplyOpen::flags`].
     pub flags: u32,
 }
 
