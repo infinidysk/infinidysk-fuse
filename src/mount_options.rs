@@ -25,8 +25,10 @@ pub struct MountOptions {
     pub(crate) default_permissions: bool,
     pub(crate) fs_name: Option<String>,
     pub(crate) gid: Option<u32>,
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(target_os = "freebsd")]
     pub(crate) intr: bool,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) max_read: Option<u32>,
     #[cfg(target_os = "linux")]
     pub(crate) nodiratime: bool,
     pub(crate) noatime: bool,
@@ -35,6 +37,8 @@ pub struct MountOptions {
     pub(crate) noexec: bool,
     pub(crate) nosuid: bool,
     pub(crate) read_only: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) subtype: Option<String>,
     #[cfg(target_os = "freebsd")]
     pub(crate) suiddir: bool,
     pub(crate) sync: bool,
@@ -63,6 +67,9 @@ pub struct MountOptions {
 
 impl MountOptions {
     /// set fuse filesystem mount `user_id`, default is current uid.
+    ///
+    /// Only a direct mount on Linux uses it. `fusermount3` writes its own value, and other platforms
+    /// ignore it.
     pub fn uid(&mut self, uid: u32) -> &mut Self {
         self.uid.replace(uid);
 
@@ -70,6 +77,9 @@ impl MountOptions {
     }
 
     /// set fuse filesystem mount `group_id`, default is current gid.
+    ///
+    /// Only a direct mount on Linux uses it. `fusermount3` writes its own value, and other platforms
+    /// ignore it.
     pub fn gid(&mut self, gid: u32) -> &mut Self {
         self.gid.replace(gid);
 
@@ -84,6 +94,8 @@ impl MountOptions {
     }
 
     /// set fuse filesystem `rootmode`, default is 40000.
+    ///
+    /// Only a direct mount uses it. `fusermount3` writes its own value.
     #[cfg(target_os = "linux")]
     pub fn rootmode(&mut self, rootmode: u32) -> &mut Self {
         self.rootmode.replace(rootmode);
@@ -108,6 +120,125 @@ impl MountOptions {
     /// set fuse filesystem `ro` mount option, default is disable.
     pub fn read_only(&mut self, read_only: bool) -> &mut Self {
         self.read_only = read_only;
+
+        self
+    }
+
+    /// set the `noatime` mount flag, default is disable.
+    ///
+    /// On Linux, this only sets the flag: the filesystem controls the access times that it reports.
+    /// On FreeBSD, it stops the kernel from updating access times on reads.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn noatime(&mut self, noatime: bool) -> &mut Self {
+        self.noatime = noatime;
+
+        self
+    }
+
+    /// set the `nodiratime` mount flag, default is disable.
+    ///
+    /// This only sets the flag: the filesystem controls the access times that it reports.
+    ///
+    /// `mount_with_unprivileged` needs `fusermount3` 3.14.1 or newer for this. An older one refuses
+    /// the mount.
+    #[cfg(target_os = "linux")]
+    pub fn nodiratime(&mut self, nodiratime: bool) -> &mut Self {
+        self.nodiratime = nodiratime;
+
+        self
+    }
+
+    /// set the `noexec` mount flag, default is disable. The kernel then refuses to execute programs
+    /// from this filesystem.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn noexec(&mut self, noexec: bool) -> &mut Self {
+        self.noexec = noexec;
+
+        self
+    }
+
+    /// set the `nosuid` mount flag, default is disable. The kernel then ignores setuid and setgid
+    /// bits on this filesystem.
+    ///
+    /// `fusermount3` sets this flag by default. Only root can clear it, with `suid` in
+    /// [`custom_options`](Self::custom_options). FreeBSD always sets it for a mount without root.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn nosuid(&mut self, nosuid: bool) -> &mut Self {
+        self.nosuid = nosuid;
+
+        self
+    }
+
+    /// set the `nodev` mount flag, default is disable. The kernel then refuses to open device nodes
+    /// on this filesystem.
+    ///
+    /// `fusermount3` sets this flag by default. Only root can clear it, with `dev` in
+    /// [`custom_options`](Self::custom_options).
+    #[cfg(target_os = "linux")]
+    pub fn nodev(&mut self, nodev: bool) -> &mut Self {
+        self.nodev = nodev;
+
+        self
+    }
+
+    /// set the `sync` mount flag, default is disable.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn sync(&mut self, sync: bool) -> &mut Self {
+        self.sync = sync;
+
+        self
+    }
+
+    /// set the `dirsync` mount flag, default is disable.
+    #[cfg(target_os = "linux")]
+    pub fn dirsync(&mut self, dirsync: bool) -> &mut Self {
+        self.dirsync = dirsync;
+
+        self
+    }
+
+    /// set the `suiddir` mount flag, default is disable. It needs root.
+    ///
+    /// fusefs does not act on this flag. The filesystem itself must set the owner of new files.
+    #[cfg(target_os = "freebsd")]
+    pub fn suiddir(&mut self, suiddir: bool) -> &mut Self {
+        self.suiddir = suiddir;
+
+        self
+    }
+
+    /// set the fusefs `intr` mount option, default is disable. A signal can then interrupt a request
+    /// that waits for the filesystem.
+    #[cfg(target_os = "freebsd")]
+    pub fn intr(&mut self, intr: bool) -> &mut Self {
+        self.intr = intr;
+
+        self
+    }
+
+    /// ask the kernel to limit read requests to `max_read` bytes, default is no limit from this
+    /// option.
+    ///
+    /// On Linux, this is not a hard limit: a buffered read can still ask for one full page.
+    ///
+    /// A value below 4096 counts as 4096, so 0 does not mean "no limit". Linux before 5.4 can refuse
+    /// the mount if the value is above [`i32::MAX`].
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn max_read(&mut self, max_read: u32) -> &mut Self {
+        // Linux does the same. FreeBSD does not, and with 0 its read loop never ends.
+        self.max_read = Some(max_read.max(4096));
+
+        self
+    }
+
+    /// set the filesystem subtype, default is none. The mount table then shows the type
+    /// `fuse.<subtype>`.
+    ///
+    /// It must not be empty. Do not also set `subtype=` in
+    /// [`custom_options`](Self::custom_options): a direct mount then fails.
+    #[cfg(target_os = "linux")]
+    pub fn subtype(&mut self, subtype: impl Into<String>) -> &mut Self {
+        self.subtype = Some(subtype.into());
 
         self
     }
@@ -307,6 +438,8 @@ impl MountOptions {
     /// set custom options for fuse filesystem, the custom options will be used in mount
     ///
     /// On Linux, this is a raw, comma-separated option list. It is passed on without escaping.
+    /// A direct Linux mount rejects `noatime`, `nodiratime`, `noexec`, `nosuid` and `nodev` here. Use
+    /// their setters.
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
@@ -334,11 +467,23 @@ impl MountOptions {
         if self.intr {
             nmount.null_opt(c"intr");
         }
+        if let Some(max_read) = self.max_read {
+            nmount.str_opt_owned(c"max_read=", max_read.to_string().as_str());
+        }
         if let Some(custom_options) = self.custom_options.as_ref() {
             nmount.null_opt_owned(custom_options.as_os_str());
         }
-        // TODO: additional options: push_symlinks_in, max_read=, timeout=
+        // TODO: additional options: push_symlinks_in, timeout=
         nmount
+    }
+
+    /// The filesystem type for a direct mount. `subtype=` in the option list needs Linux 5.4.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fs_type(&self) -> String {
+        match &self.subtype {
+            Some(subtype) => format!("fuse.{subtype}"),
+            None => "fuse".to_string(),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -366,6 +511,10 @@ impl MountOptions {
 
         if self.default_permissions {
             opts.push("default_permissions".to_string());
+        }
+
+        if let Some(max_read) = self.max_read {
+            opts.push(format!("max_read={max_read}"));
         }
 
         let mut options = OsString::from(opts.join(","));
@@ -412,17 +561,9 @@ impl MountOptions {
                 self.gid.unwrap_or_else(|| unistd::getgid().as_raw())
             ),
             format!("rootmode={}", self.rootmode.unwrap_or(40000)),
-            // `fusermount3` splits the list at commas and drops the `\` in front of any character.
-            // Since 3.17 it first cuts out each option that starts with `x-`, and that step ignores
-            // the `\` in front of a comma. So the `x` needs its own.
             format!(
                 "fsname={}",
-                self.fs_name
-                    .as_deref()
-                    .unwrap_or("fuse")
-                    .replace('\\', r"\\")
-                    .replace(",x-", r",\x-")
-                    .replace(',', r"\,")
+                escape_helper_value(self.fs_name.as_deref().unwrap_or("fuse"))
             ),
         ];
 
@@ -440,6 +581,28 @@ impl MountOptions {
 
         if self.default_permissions {
             opts.push("default_permissions".to_string());
+        }
+
+        for (enabled, option) in [
+            (self.noatime, "noatime"),
+            (self.nodiratime, "nodiratime"),
+            (self.noexec, "noexec"),
+            (self.nosuid, "nosuid"),
+            (self.nodev, "nodev"),
+            (self.sync, "sync"),
+            (self.dirsync, "dirsync"),
+        ] {
+            if enabled {
+                opts.push(option.to_string());
+            }
+        }
+
+        if let Some(max_read) = self.max_read {
+            opts.push(format!("max_read={max_read}"));
+        }
+
+        if let Some(subtype) = &self.subtype {
+            opts.push(format!("subtype={}", escape_helper_value(subtype)));
         }
 
         let mut options = OsString::from(opts.join(","));
@@ -535,23 +698,141 @@ impl MountOptions {
     }
 }
 
-#[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
-mod helper_option_tests {
+/// Escapes the value of a `fusermount3` option, so that it stays one option.
+///
+/// `fusermount3` splits the list at commas and drops the `\` in front of any character. Since 3.17
+/// it first cuts out each option that starts with `x-`, and that step ignores the `\` in front of a
+/// comma. So the `x` needs its own.
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+fn escape_helper_value(value: &str) -> String {
+    value
+        .replace('\\', r"\\")
+        .replace(",x-", r",\x-")
+        .replace(',', r"\,")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use nix::mount::MsFlags;
+
     use super::MountOptions;
 
+    type Setter = fn(&mut MountOptions, bool) -> &mut MountOptions;
+
+    const FLAGS: [(Setter, &str, MsFlags); 7] = [
+        (MountOptions::noatime, "noatime", MsFlags::MS_NOATIME),
+        (
+            MountOptions::nodiratime,
+            "nodiratime",
+            MsFlags::MS_NODIRATIME,
+        ),
+        (MountOptions::noexec, "noexec", MsFlags::MS_NOEXEC),
+        (MountOptions::nosuid, "nosuid", MsFlags::MS_NOSUID),
+        (MountOptions::nodev, "nodev", MsFlags::MS_NODEV),
+        (MountOptions::sync, "sync", MsFlags::MS_SYNCHRONOUS),
+        (MountOptions::dirsync, "dirsync", MsFlags::MS_DIRSYNC),
+    ];
+
+    /// Options with fixed IDs, so that the option strings do not depend on the test user.
+    fn options() -> MountOptions {
+        let mut options = MountOptions::default();
+        options.uid(1).gid(2);
+        options
+    }
+
     #[test]
-    fn fs_name_stays_one_option_for_the_helper() {
-        for (name, option) in [
-            ("a,b", r"fsname=a\,b"),
-            ("a,allow_other", r"fsname=a\,allow_other"),
-            (r"a\b", r"fsname=a\\b"),
-            (r"a\,b", r"fsname=a\\\,b"),
-            ("a,x-b", r"fsname=a\,\x-b"),
+    fn direct_mount_gets_flags_as_flags_and_the_rest_as_text() {
+        const DEFAULT: &str = "fd=3,user_id=1,group_id=2,rootmode=40000";
+        assert_eq!(options().build(3), DEFAULT);
+        assert_eq!(options().fs_type(), "fuse");
+
+        for (set, name, flag) in FLAGS {
+            let mut options = options();
+            set(&mut options, true);
+            assert_eq!(options.flags(), flag, "{name}");
+            assert_eq!(options.build(3), DEFAULT, "{name}");
+        }
+
+        let mut options = options();
+        options.max_read(65536).subtype("sub").custom_options("a=b");
+        assert_eq!(
+            options.build(3),
+            format!("{DEFAULT},max_read=65536,a=b").as_str()
+        );
+        assert_eq!(options.fs_type(), "fuse.sub");
+
+        options.max_read(0);
+        assert_eq!(
+            options.build(3),
+            format!("{DEFAULT},max_read=4096,a=b").as_str()
+        );
+    }
+
+    #[cfg(feature = "unprivileged")]
+    #[test]
+    fn helper_gets_every_option_as_text_before_the_custom_options() {
+        const DEFAULT: &str = "user_id=1,group_id=2,rootmode=40000,fsname=fuse";
+        assert_eq!(options().build_with_unprivileged(), DEFAULT);
+
+        for (set, name, _) in FLAGS {
+            let mut options = options();
+            set(&mut options, true).custom_options("a=b");
+            assert_eq!(
+                options.build_with_unprivileged(),
+                format!("{DEFAULT},{name},a=b").as_str()
+            );
+        }
+
+        let mut options = options();
+        options.max_read(65536).subtype("sub").custom_options("a=b");
+        assert_eq!(
+            options.build_with_unprivileged(),
+            format!("{DEFAULT},max_read=65536,subtype=sub,a=b").as_str()
+        );
+    }
+
+    #[cfg(feature = "unprivileged")]
+    #[test]
+    fn names_stay_one_option_for_the_helper() {
+        for (name, escaped) in [
+            ("a,b", r"a\,b"),
+            ("a,allow_other", r"a\,allow_other"),
+            (r"a\b", r"a\\b"),
+            (r"a\,b", r"a\\\,b"),
+            ("a,x-b", r"a\,\x-b"),
         ] {
             let mut options = MountOptions::default();
-            options.fs_name(name);
+            options.fs_name(name).subtype(name);
             let options = options.build_with_unprivileged().into_string().unwrap();
-            assert!(options.ends_with(&format!(",{option}")), "{options}");
+            assert!(
+                options.ends_with(&format!(",fsname={escaped},subtype={escaped}")),
+                "{options}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "freebsd"))]
+mod freebsd_tests {
+    use nix::mount::MntFlags;
+
+    use super::MountOptions;
+
+    type Setter = fn(&mut MountOptions, bool) -> &mut MountOptions;
+
+    #[test]
+    fn each_flag_setter_sets_its_flag() {
+        let setters: [(Setter, MntFlags); 5] = [
+            (MountOptions::noatime, MntFlags::MNT_NOATIME),
+            (MountOptions::noexec, MntFlags::MNT_NOEXEC),
+            (MountOptions::nosuid, MntFlags::MNT_NOSUID),
+            (MountOptions::suiddir, MntFlags::MNT_SUIDDIR),
+            (MountOptions::sync, MntFlags::MNT_SYNCHRONOUS),
+        ];
+        for (set, flag) in setters {
+            let mut options = MountOptions::default();
+            set(&mut options, true);
+            assert_eq!(options.flags(), flag);
         }
     }
 }
