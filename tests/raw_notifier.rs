@@ -24,6 +24,8 @@ struct State {
     content: Mutex<Vec<u8>>,
     entry: Mutex<Option<u64>>,
     lookups: AtomicUsize,
+    /// GETATTR requests for the file, inode 2.
+    getattrs: AtomicUsize,
     notifier: Mutex<Option<Notify>>,
     initialized: AtomicUsize,
     callbacks: AtomicUsize,
@@ -108,6 +110,9 @@ impl Filesystem for Probe {
         if ino != 1 && ino != 2 && ino != 3 {
             return Err(libc::ENOENT.into());
         }
+        if ino == 2 {
+            self.0.getattrs.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(ReplyAttr {
             ttl: Duration::from_secs(60),
             attr: attr(ino),
@@ -144,7 +149,7 @@ impl Filesystem for Probe {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn invalidate_cached_data_without_poll() {
-    with_mounted_probe(|root, state| {
+    with_mounted_probe(MountOptions::default(), |root, state| {
         let mut file = std::fs::File::open(root.join("file")).unwrap();
         let mut bytes = [0; 6];
         file.read_exact(&mut bytes).unwrap();
@@ -169,9 +174,43 @@ async fn invalidate_cached_data_without_poll() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux 5.2, /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn explicit_invalidation_skips_getattr_before_cached_reads() {
+    let mut explicit = MountOptions::default();
+    explicit.explicit_inval_data(true);
+    // The default mode is the control: it proves that the counter sees the request.
+    for (options, expected) in [(MountOptions::default(), 1), (explicit, 0)] {
+        with_mounted_probe(options, move |root, state| {
+            let mut file = std::fs::File::open(root.join("file")).unwrap();
+            // Never read past the end: that refreshes expired attributes in both modes.
+            let mut bytes = [0; 6];
+            file.read_exact(&mut bytes).unwrap();
+            *state.content.lock().unwrap() = b"after!".to_vec();
+            let getattrs = state.getattrs.load(Ordering::SeqCst);
+
+            // A negative offset expires the attributes and keeps the pages.
+            let notify = state.notifier.lock().unwrap().clone().unwrap();
+            tokio::runtime::Handle::current()
+                .block_on(notify.invalid_inode(2, -1, 0))
+                .unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.read_exact(&mut bytes).unwrap();
+
+            assert_eq!(&bytes, b"before", "the page cache must serve the read");
+            assert_eq!(
+                state.getattrs.load(Ordering::SeqCst) - getattrs,
+                expected,
+                "GETATTR requests before the cached read"
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn store_cached_data_without_poll() {
-    with_mounted_probe(|root, state| {
+    with_mounted_probe(MountOptions::default(), |root, state| {
         let mut file = std::fs::File::open(root.join("file")).unwrap();
         let mut bytes = [0; 6];
         file.read_exact(&mut bytes).unwrap();
@@ -193,7 +232,7 @@ async fn store_cached_data_without_poll() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn invalidate_cached_entry_without_poll() {
-    with_mounted_probe(|root, state| {
+    with_mounted_probe(MountOptions::default(), |root, state| {
         let path = root.join("file");
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
         let lookups = state.lookups.load(Ordering::SeqCst);
@@ -223,7 +262,7 @@ async fn invalidate_cached_entry_without_poll() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 async fn delete_cached_entry_without_poll() {
-    with_mounted_probe(|root, state| {
+    with_mounted_probe(MountOptions::default(), |root, state| {
         let path = root.join("file");
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), 2);
         let lookups = state.lookups.load(Ordering::SeqCst);
@@ -255,7 +294,10 @@ async fn delete_cached_entry_without_poll() {
 
 // Keep blocking filesystem calls off the runtime workers serving FUSE requests,
 // and unmount even when an assertion in the probe fails.
-async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'static) {
+async fn with_mounted_probe(
+    mut options: MountOptions,
+    probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'static,
+) {
     // One mount at a time: between fork and exec, a `fusermount3` child of another test holds a
     // copy of this test's open file, and the unmount then fails with EBUSY.
     static MOUNTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -266,12 +308,12 @@ async fn with_mounted_probe(probe: impl FnOnce(PathBuf, Arc<State>) + Send + 'st
         content: Mutex::new(b"before".to_vec()),
         entry: Mutex::new(Some(2)),
         lookups: AtomicUsize::new(0),
+        getattrs: AtomicUsize::new(0),
         notifier: Mutex::new(None),
         initialized: AtomicUsize::new(0),
         callbacks: AtomicUsize::new(0),
         ready: tokio::sync::Notify::new(),
     });
-    let mut options = MountOptions::default();
     options.fs_name("fuse3-notifier-test").write_back(false);
     let mut mount = Session::new(options)
         .mount_with_unprivileged(Probe(state.clone()), directory.path())

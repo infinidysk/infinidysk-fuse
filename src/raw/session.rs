@@ -3409,6 +3409,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             reply_flags |= FUSE_AUTO_INVAL_DATA;
         }
 
+        // With both flags in the reply, the kernel uses only the automatic mode.
+        #[cfg(target_os = "linux")]
+        if init_in.flags & FUSE_EXPLICIT_INVAL_DATA > 0 && self.mount_options.explicit_inval_data {
+            debug!("enable FUSE_EXPLICIT_INVAL_DATA instead of FUSE_AUTO_INVAL_DATA");
+
+            reply_flags &= !FUSE_AUTO_INVAL_DATA;
+            reply_flags |= FUSE_EXPLICIT_INVAL_DATA;
+        }
+
         if init_in.flags & FUSE_DO_READDIRPLUS > 0 || self.mount_options.force_readdir_plus {
             debug!("enable FUSE_DO_READDIRPLUS");
 

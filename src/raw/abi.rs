@@ -165,7 +165,7 @@ pub const FUSE_CACHE_SYMLINKS: u32 = 1 << 23;
 /// kernel supports zero-message opendir
 pub const FUSE_NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 
-#[allow(dead_code)]
+#[cfg(target_os = "linux")]
 /// only invalidate cached pages on explicit request
 pub const FUSE_EXPLICIT_INVAL_DATA: u32 = 1 << 25;
 
