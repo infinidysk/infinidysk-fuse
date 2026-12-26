@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use futures_util::stream::{self, Stream};
 use tokio::sync::Notify as Signal;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -17,6 +18,7 @@ use zerocopy::IntoBytes;
 use super::{
     MountHandle, READER_EXIT, RequestTasks, Session, grace_expired_from, parse_batch_forget_entries,
 };
+use crate::helper::get_padding_size;
 use crate::notify::Notify;
 use crate::raw::abi::*;
 use crate::raw::connection::{FuseConnection, KernelSide};
@@ -25,7 +27,8 @@ use crate::raw::mount_ownership::{MockMountOps, MountTarget, UnmountOutcome};
 #[cfg(feature = "file-lock")]
 use crate::raw::reply::ReplyLock;
 use crate::raw::reply::{
-    FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyEntry, ReplyInit, ReplyXAttr,
+    DirectoryEntryPlus, FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyDirectoryPlus,
+    ReplyEntry, ReplyInit, ReplyXAttr,
 };
 use crate::raw::request::Request;
 use crate::{FileType, Inode, MountOptions, Result, Timestamp};
@@ -38,6 +41,8 @@ const SUBDIR: Inode = 3;
 const UNKNOWN_OPCODE: u32 = 9999;
 /// `copy_file_range` reports one byte more than it was asked to copy for this input handle.
 const OVERREPORTING_FH: u64 = 2;
+/// `readdirplus` yields an error in place of its third entry for this handle.
+const FAILING_DIR_FH: u64 = 2;
 const WAIT: Duration = Duration::from_secs(5);
 const XATTR_DATA: &[u8] = b"abcd";
 
@@ -59,7 +64,7 @@ struct TestFs {
     panic_in_destroy: AtomicBool,
     copy_length: AtomicU64,
     notify: Mutex<Option<Notify>>,
-    /// What `getattr` and `destroy` did, in order.
+    /// What `getattr`, `readdirplus` and `destroy` did, in order.
     events: Mutex<Vec<&'static str>>,
     /// `getattr` signals this on entry, then waits for `getattr_gate`.
     getattr_entered: Signal,
@@ -92,6 +97,15 @@ struct GetattrEnded<'a>(&'a TestFs);
 impl Drop for GetattrEnded<'_> {
     fn drop(&mut self) {
         self.0.record("getattr ended");
+    }
+}
+
+/// Records `listing dropped` when the stream that owns it is dropped.
+struct ListingDropped<'a>(&'a TestFs);
+
+impl Drop for ListingDropped<'_> {
+    fn drop(&mut self) {
+        self.0.record("listing dropped");
     }
 }
 
@@ -298,6 +312,47 @@ impl Filesystem for TestFs {
                 blksize: 4096,
             },
             generation: 0,
+        })
+    }
+
+    /// Lists `a` to `d` with `attr.ino` 10 to 13 and `inode` 110 to 113, and records each name
+    /// when the session polls for it.
+    async fn readdirplus<'a>(
+        &'a self,
+        _req: Request,
+        _parent: Inode,
+        fh: u64,
+        _offset: u64,
+        _lock_owner: u64,
+    ) -> Result<ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>> + Send + 'a>>
+    {
+        let listing = ListingDropped(self);
+        let entries = (0..).zip(["a", "b", "c", "d"]).map(move |(index, name)| {
+            // borrows the whole guard, so the closure owns it until the stream is dropped
+            let ListingDropped(fs) = &listing;
+            if fh == FAILING_DIR_FH && index == 2 {
+                fs.record("error");
+                return Err(libc::EIO.into());
+            }
+            fs.record(name);
+
+            let ReplyEntry { ttl, mut attr, .. } = mkdir_entry();
+            attr.ino = 10 + index;
+
+            Ok(DirectoryEntryPlus {
+                inode: 110 + index,
+                generation: 0,
+                kind: attr.kind,
+                name: name.into(),
+                offset: index as i64 + 1,
+                attr,
+                entry_ttl: ttl,
+                attr_ttl: ttl,
+            })
+        });
+
+        Ok(ReplyDirectoryPlus {
+            entries: stream::iter(entries),
         })
     }
 
@@ -4597,6 +4652,71 @@ async fn mkdir_replies_with_entry_bytes_or_errno() {
     );
 
     harness.finish().await;
+}
+
+/// The size of a reply record for an entry with a one-byte name.
+const DIRENTPLUS_RECORD: usize =
+    FUSE_DIRENTPLUS_SIZE + 1 + get_padding_size(FUSE_DIRENTPLUS_SIZE + 1);
+
+/// A `fuse_read_in` for offset 0 with room for `records` records.
+fn readdirplus_body(fh: u64, records: usize) -> Vec<u8> {
+    let size = u32::try_from(records * DIRENTPLUS_RECORD).expect("test replies are small");
+
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&fh.to_ne_bytes());
+    body.extend_from_slice(&0u64.to_ne_bytes());
+    body.extend_from_slice(&size.to_ne_bytes());
+    // read_flags, lock_owner, flags, padding
+    body.extend_from_slice(&[0; 20]);
+    body
+}
+
+#[tokio::test]
+async fn full_readdirplus_reply_leaves_out_the_next_entry() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(
+        fuse_opcode::FUSE_READDIRPLUS as u32,
+        2,
+        ROOT,
+        &readdirplus_body(1, 2),
+    );
+    let reply = harness.reply().await;
+
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE + 2 * DIRENTPLUS_RECORD);
+    assert_eq!(out_header(&reply), (reply.len(), 0, 2));
+    // the nodeid comes first in a record: the kernel counts a lookup of this inode
+    let nodeids =
+        [0, DIRENTPLUS_RECORD].map(|record| u64_at(&reply, FUSE_OUT_HEADER_SIZE + record));
+    assert_eq!(nodeids, [10, 11]);
+
+    // `c` was yielded although the buffer was already full
+    let fs = harness.finish().await;
+    assert_eq!(fs.events(), ["a", "b", "c", "listing dropped", "destroy"]);
+}
+
+#[tokio::test]
+async fn readdirplus_error_discards_the_entries_before_it() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(
+        fuse_opcode::FUSE_READDIRPLUS as u32,
+        2,
+        ROOT,
+        &readdirplus_body(FAILING_DIR_FH, 4),
+    );
+    let reply = harness.reply().await;
+
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE);
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
+
+    let fs = harness.finish().await;
+    assert_eq!(
+        fs.events(),
+        ["a", "b", "error", "listing dropped", "destroy"]
+    );
 }
 
 #[tokio::test]
