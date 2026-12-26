@@ -336,7 +336,7 @@ impl Filesystem for TestFs {
             }
             fs.record(name);
 
-            let ReplyEntry { ttl, mut attr, .. } = mkdir_entry();
+            let mut attr = mkdir_entry().attr;
             attr.ino = 10 + index;
 
             Ok(DirectoryEntryPlus {
@@ -346,8 +346,8 @@ impl Filesystem for TestFs {
                 name: name.into(),
                 offset: index as i64 + 1,
                 attr,
-                entry_ttl: ttl,
-                attr_ttl: ttl,
+                entry_ttl: Duration::ZERO,
+                attr_ttl: Duration::ZERO,
             })
         });
 
