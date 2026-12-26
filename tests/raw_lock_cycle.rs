@@ -83,9 +83,9 @@ impl Filesystem for GatedLookup {
         if ino != 1 {
             return Err(libc::ENOENT.into());
         }
-        Ok(ReplyAttr {
-            ttl: Duration::from_secs(60),
-            attr: FileAttr {
+        Ok(ReplyAttr::new(
+            Duration::from_secs(60),
+            FileAttr {
                 ino,
                 size: 0,
                 blocks: 0,
@@ -100,7 +100,7 @@ impl Filesystem for GatedLookup {
                 rdev: 0,
                 blksize: 4096,
             },
-        })
+        ))
     }
 }
 

@@ -241,10 +241,9 @@ impl Filesystem for Fs {
         _fh: Option<u64>,
         _flags: u32,
     ) -> Result<ReplyAttr> {
-        Ok(ReplyAttr {
-            ttl: TTL,
-            attr: self
-                .0
+        Ok(ReplyAttr::new(
+            TTL,
+            self.0
                 .read()
                 .await
                 .inode_map
@@ -252,7 +251,7 @@ impl Filesystem for Fs {
                 .ok_or_else(|| Errno::from(libc::ENOENT))?
                 .attr()
                 .await,
-        })
+        ))
     }
 
     async fn setattr(
@@ -262,10 +261,9 @@ impl Filesystem for Fs {
         _fh: Option<u64>,
         set_attr: SetAttr,
     ) -> Result<ReplyAttr> {
-        Ok(ReplyAttr {
-            ttl: TTL,
-            attr: self
-                .0
+        Ok(ReplyAttr::new(
+            TTL,
+            self.0
                 .read()
                 .await
                 .inode_map
@@ -273,7 +271,7 @@ impl Filesystem for Fs {
                 .ok_or_else(|| Errno::from(libc::ENOENT))?
                 .set_attr(set_attr)
                 .await,
-        })
+        ))
     }
 
     async fn mkdir(
@@ -504,7 +502,7 @@ impl Filesystem for Fs {
                 file.write().await.content.clear();
             }
 
-            Ok(ReplyOpen { fh: 0, flags: 0 })
+            Ok(ReplyOpen::new(0, 0))
         } else {
             Err(libc::EISDIR.into())
         }
@@ -541,7 +539,7 @@ impl Filesystem for Fs {
 
             cursor.read_exact(&mut data).unwrap();
 
-            Ok(ReplyData { data: data.into() })
+            Ok(ReplyData::new(data.into()))
         } else {
             Err(libc::EISDIR.into())
         }
@@ -573,26 +571,20 @@ impl Filesystem for Fs {
                 if content.len() > data.len() {
                     io::copy(&mut data, &mut content).unwrap();
 
-                    return Ok(ReplyWrite {
-                        written: data.len() as _,
-                    });
+                    return Ok(ReplyWrite::new(data.len() as _));
                 }
 
                 let n = io::copy(&mut (&data[..content.len()]), &mut content).unwrap();
 
                 file.content.extend_from_slice(&data[n as _..]);
 
-                Ok(ReplyWrite {
-                    written: data.len() as _,
-                })
+                Ok(ReplyWrite::new(data.len() as _))
             } else {
                 file.content.resize(offset as _, 0);
 
                 file.content.extend_from_slice(data);
 
-                Ok(ReplyWrite {
-                    written: data.len() as _,
-                })
+                Ok(ReplyWrite::new(data.len() as _))
             }
         } else {
             Err(libc::EISDIR.into())
@@ -778,9 +770,7 @@ impl Filesystem for Fs {
                 .collect::<Vec<_>>()
                 .await;
 
-            Ok(ReplyDirectoryPlus {
-                entries: stream::iter(children),
-            })
+            Ok(ReplyDirectoryPlus::new(stream::iter(children)))
         } else {
             Err(libc::ENOTDIR.into())
         }
@@ -830,7 +820,7 @@ impl Filesystem for Fs {
                 return Err(libc::EINVAL.into());
             };
 
-            Ok(ReplyLSeek { offset })
+            Ok(ReplyLSeek::new(offset))
         } else {
             Err(libc::EISDIR.into())
         }
@@ -852,13 +842,11 @@ impl Filesystem for Fs {
 
         let data = data.data.as_ref();
 
-        let ReplyWrite { written } = self
+        let ReplyWrite { written, .. } = self
             .write(req, inode_out, fh_out, off_out, data, 0, flags as _)
             .await?;
 
-        Ok(ReplyCopyFileRange {
-            copied: u64::from(written),
-        })
+        Ok(ReplyCopyFileRange::new(u64::from(written)))
     }
 }
 

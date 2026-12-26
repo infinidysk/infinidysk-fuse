@@ -202,10 +202,7 @@ impl PathFilesystem for Fs {
             }
         }
 
-        Ok(ReplyAttr {
-            ttl: TTL,
-            attr: entry.attr(),
-        })
+        Ok(ReplyAttr::new(TTL, entry.attr()))
     }
 
     async fn setattr(
@@ -231,10 +228,7 @@ impl PathFilesystem for Fs {
             }
         }
 
-        Ok(ReplyAttr {
-            ttl: TTL,
-            attr: entry.set_attr(set_attr),
-        })
+        Ok(ReplyAttr::new(TTL, entry.set_attr(set_attr)))
     }
 
     async fn mkdir(
@@ -460,7 +454,7 @@ impl PathFilesystem for Fs {
             Err(Errno::new_is_dir())
         } else {
             // reply flags are FOPEN_* bits, not the open(2) flags
-            Ok(ReplyOpen { fh: 0, flags: 0 })
+            Ok(ReplyOpen::new(0, 0))
         }
     }
 
@@ -509,7 +503,7 @@ impl PathFilesystem for Fs {
 
         cursor.read_exact(&mut data).unwrap();
 
-        Ok(ReplyData { data: data.into() })
+        Ok(ReplyData::new(data.into()))
     }
 
     async fn write(
@@ -564,9 +558,7 @@ impl PathFilesystem for Fs {
             file.content.put(data);
         }
 
-        Ok(ReplyWrite {
-            written: data.len() as _,
-        })
+        Ok(ReplyWrite::new(data.len() as _))
     }
 
     async fn release(
@@ -772,9 +764,7 @@ impl PathFilesystem for Fs {
                     .collect::<Vec<_>>()
                     .await;
 
-            Ok(ReplyDirectoryPlus {
-                entries: stream::iter(children),
-            })
+            Ok(ReplyDirectoryPlus::new(stream::iter(children)))
         } else {
             Err(Errno::new_is_not_dir())
         }
@@ -839,7 +829,7 @@ impl PathFilesystem for Fs {
             return Err(libc::EINVAL.into());
         };
 
-        Ok(ReplyLSeek { offset })
+        Ok(ReplyLSeek::new(offset))
     }
 
     async fn copy_file_range(
@@ -859,13 +849,11 @@ impl PathFilesystem for Fs {
             .await?;
 
         // write_flags set to 0 because we don't care it in this example implement
-        let ReplyWrite { written } = self
+        let ReplyWrite { written, .. } = self
             .write(req, to_path, fh_out, offset_out, &data.data, 0, flags as _)
             .await?;
 
-        Ok(ReplyCopyFileRange {
-            copied: u64::from(written),
-        })
+        Ok(ReplyCopyFileRange::new(u64::from(written)))
     }
 }
 
