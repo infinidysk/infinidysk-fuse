@@ -107,11 +107,11 @@ impl Filesystem for Probe {
         })
     }
     async fn getattr(&self, _: Request, ino: u64, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
-        if ino != 1 && ino != 2 && ino != 3 {
-            return Err(libc::ENOENT.into());
-        }
         if ino == 2 {
             self.0.getattrs.fetch_add(1, Ordering::SeqCst);
+        }
+        if ino != 1 && ino != 2 && ino != 3 {
+            return Err(libc::ENOENT.into());
         }
         Ok(ReplyAttr {
             ttl: Duration::from_secs(60),
