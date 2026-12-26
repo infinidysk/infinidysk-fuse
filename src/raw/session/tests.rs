@@ -253,7 +253,8 @@ impl Filesystem for TestFs {
         let time = Timestamp::new(0, 0);
 
         Ok(ReplyEntry {
-            ttl: Duration::from_secs(1),
+            entry_ttl: Duration::from_secs(1),
+            attr_ttl: Duration::from_secs(1),
             attr: FileAttr {
                 ino: HELLO,
                 size: 0,
@@ -4417,7 +4418,8 @@ fn mkdir_entry() -> ReplyEntry {
     let time = Timestamp::new(1_700_000_000, 123_456_789);
 
     ReplyEntry {
-        ttl: Duration::new(2, 500_000_000),
+        entry_ttl: Duration::new(2, 500_000_000),
+        attr_ttl: Duration::new(2, 500_000_000),
         attr: FileAttr {
             ino: SUBDIR,
             size: 0,

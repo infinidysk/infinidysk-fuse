@@ -226,11 +226,7 @@ impl Filesystem for Fs {
                 .attr()
                 .await;
 
-            Ok(ReplyEntry {
-                ttl: TTL,
-                attr,
-                generation: 0,
-            })
+            Ok(ReplyEntry::new(TTL, TTL, attr))
         } else {
             Err(libc::ENOTDIR.into())
         }
@@ -320,11 +316,7 @@ impl Filesystem for Fs {
 
             inner.inode_map.insert(new_inode, entry);
 
-            Ok(ReplyEntry {
-                ttl: TTL,
-                attr,
-                generation: 0,
-            })
+            Ok(ReplyEntry::new(TTL, TTL, attr))
         } else {
             Err(libc::ENOTDIR.into())
         }
@@ -495,11 +487,7 @@ impl Filesystem for Fs {
             }
         }
 
-        Ok(ReplyEntry {
-            ttl: TTL,
-            attr: entry.attr().await,
-            generation: 0,
-        })
+        Ok(ReplyEntry::new(TTL, TTL, entry.attr().await))
     }
 
     async fn open(&self, _req: Request, inode: u64, flags: u32) -> Result<ReplyOpen> {
@@ -675,13 +663,7 @@ impl Filesystem for Fs {
 
             inner.inode_map.insert(new_inode, entry);
 
-            Ok(ReplyCreated {
-                ttl: TTL,
-                attr,
-                generation: 0,
-                fh: 0,
-                flags,
-            })
+            Ok(ReplyCreated::new(TTL, TTL, attr, 0, flags))
         } else {
             Err(libc::ENOTDIR.into())
         }

@@ -46,9 +46,10 @@ impl Filesystem for Poll {
             return Err(libc::ENOENT.into());
         }
 
-        Ok(ReplyEntry {
-            ttl: TTL,
-            attr: FileAttr {
+        Ok(ReplyEntry::new(
+            TTL,
+            TTL,
+            FileAttr {
                 ino: FILE_INODE,
                 size: CONTENT.len() as u64,
                 blocks: 0,
@@ -67,8 +68,7 @@ impl Filesystem for Poll {
                 flags: 0,
                 blksize: 0,
             },
-            generation: 0,
-        })
+        ))
     }
 
     async fn getattr(

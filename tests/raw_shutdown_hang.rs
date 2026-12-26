@@ -132,11 +132,11 @@ impl Filesystem for HangingReads {
         if parent != ROOT || name != "file" {
             return Err(libc::ENOENT.into());
         }
-        Ok(ReplyEntry {
-            ttl: Duration::from_secs(60),
-            attr: attr(FILE),
-            generation: 0,
-        })
+        Ok(ReplyEntry::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            attr(FILE),
+        ))
     }
 
     async fn getattr(&self, _: Request, ino: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
