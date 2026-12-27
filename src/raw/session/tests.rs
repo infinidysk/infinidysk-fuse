@@ -1562,7 +1562,7 @@ impl ScriptedMount {
 }
 
 impl MockMountOps for ScriptedMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         (self.outcome)()
     }
@@ -1634,7 +1634,7 @@ impl SequenceMount {
 }
 
 impl MockMountOps for SequenceMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.outcomes
             .lock()
@@ -1649,6 +1649,8 @@ impl MockMountOps for SequenceMount {
 #[derive(Debug)]
 struct GatedMount {
     calls: AtomicUsize,
+    /// Whether each call was lazy.
+    lazy: Mutex<Vec<bool>>,
     entered: Signal,
     release: Mutex<Option<mpsc::Receiver<()>>>,
     outcomes: Mutex<VecDeque<UnmountOutcome>>,
@@ -1660,6 +1662,7 @@ impl GatedMount {
         (
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                lazy: Mutex::default(),
                 entered: Signal::new(),
                 release: Mutex::new(Some(rx)),
                 outcomes: Mutex::new(outcomes.into_iter().collect()),
@@ -1674,8 +1677,12 @@ impl GatedMount {
 }
 
 impl MockMountOps for GatedMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.lazy
+            .lock()
+            .expect("no test panics while holding gated mount lock")
+            .push(lazy);
         if let Some(rx) = self
             .release
             .lock()
@@ -2068,6 +2075,71 @@ async fn cancelling_unmount_that_fails_busy_starts_fresh_attempt_on_next_call() 
         .expect("fresh retry succeeds");
     assert_eq!(mount.calls(), 2);
     assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+/// Leaves a normal unmount in flight and a lazy request waiting behind it, both cancelled.
+async fn queue_lazy_request_behind_normal_attempt(handle: &mut MountHandle, mount: &GatedMount) {
+    let entered = mount.entered.notified();
+    tokio::select! {
+        _ = entered => {}
+        res = handle.unmount() => panic!("gated unmount finished early: {res:?}"),
+        _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+    }
+    let lazy = handle.request_unmount(true);
+    assert!(futures_util::FutureExt::now_or_never(lazy).is_none());
+}
+
+#[tokio::test]
+async fn lazy_request_gets_its_own_attempt_after_a_normal_one_is_refused() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    queue_lazy_request_behind_normal_attempt(&mut handle, &mount).await;
+
+    release.send(()).expect("release gated EBUSY");
+    // Joins the waiting lazy request. A third attempt would panic in the mock.
+    timeout(WAIT, handle.request_unmount(true))
+        .await
+        .expect("lazy unmount within timeout")
+        .expect("the EBUSY of the normal attempt is not the result of the lazy one");
+    assert_eq!(*mount.lazy.lock().unwrap(), [false, true]);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn handle_resolves_when_a_normal_attempt_detaches_before_a_waiting_lazy_request() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::Unmounted]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    queue_lazy_request_behind_normal_attempt(&mut handle, &mount).await;
+
+    release.send(()).expect("release gated unmount");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("the handle resolves although the lazy request had no attempt")
+        .expect("the normal attempt detached the mount");
+    assert_eq!(*mount.lazy.lock().unwrap(), [false]);
+}
+
+#[tokio::test]
+async fn dropping_the_handle_never_unmounts_lazily() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+    queue_lazy_request_behind_normal_attempt(&mut handle, &mount).await;
+
+    // The unmount on drop takes over the generation of the waiting lazy request.
+    drop(handle);
+    release.send(()).expect("release gated EBUSY");
+    wait_owner_committed(&control, 2).await;
+    assert_eq!(*mount.lazy.lock().unwrap(), [false, false]);
 }
 
 async fn wait_owner_committed(control: &Arc<super::OwnerControl>, min_generation: u64) {
@@ -2753,7 +2825,7 @@ async fn awaiting_handle_after_cancelling_post_commit_retry_waits_for_retry() {
     }
 
     impl MockMountOps for GateSecondMount {
-        fn try_unmount(&self) -> UnmountOutcome {
+        fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call == 1 {
                 return UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY));
@@ -2825,7 +2897,7 @@ struct SignalingMount {
 }
 
 impl MockMountOps for SignalingMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.unmount_done.notify_one();
         (self.outcome)()
@@ -2881,7 +2953,7 @@ async fn drop_unmount_stops_dispatch_and_runs_destroy_before_os_unmount() {
     }
 
     impl MockMountOps for ObserveDestroyMount {
-        fn try_unmount(&self) -> UnmountOutcome {
+        fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let destroyed = self
                 .fs

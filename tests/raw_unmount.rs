@@ -1676,6 +1676,105 @@ async fn busy_unmount_drop_runs_destroy_drops_fs_and_disconnects_mount() {
     assert!(!is_mounted(&path));
 }
 
+/// A mount that is not ours, on or below the FUSE mount. Detached on drop, also after a panic.
+struct ForeignMount(PathBuf);
+
+impl ForeignMount {
+    /// Mounts a tmpfs named `source`, or binds the file `source` when `bind` is set.
+    async fn new(source: &Path, target: &Path, bind: bool) -> Self {
+        use nix::mount::{MsFlags, mount};
+
+        let (source, path) = (source.to_owned(), target.to_owned());
+        bounded_fs_call("foreign-mount", WAIT, "foreign mount", move || {
+            let (fstype, flags) = if bind {
+                (None, MsFlags::MS_BIND)
+            } else {
+                (Some("tmpfs"), MsFlags::empty())
+            };
+            mount(Some(&source), &path, fstype, flags, None::<&str>)
+        })
+        .await
+        .expect("mount as root");
+        Self(target.to_owned())
+    }
+}
+
+impl Drop for ForeignMount {
+    fn drop(&mut self) {
+        use nix::mount::{MntFlags, umount2};
+
+        let _ = umount2(&self.0, MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn unmount_lazy_spares_mounts_on_and_below_ours() {
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let _guard = mount_test_guard().await;
+    for direct in [true, false] {
+        let (_directory, path) = temp_mount_dir();
+        let probe = path.join("probe");
+        let fs = ProbeFs {
+            entry_ttl: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let ready = fs.ready.clone();
+        let destroy_calls = fs.destroy_calls.clone();
+        let mut options = MountOptions::default();
+        options.fs_name("infinidysk-fuse-lazy");
+        let session = Session::new(options);
+        let mut handle = if direct {
+            session.mount(fs, &path).await
+        } else {
+            session.mount_with_unprivileged(fs, &path).await
+        }
+        .expect("explicitly requested kernel test requires working FUSE");
+        timeout(WAIT, ready.notified()).await.expect("fs ready");
+        let open_file = bounded_open(probe.clone(), WAIT, "open probe")
+            .await
+            .expect("open probe file");
+
+        let name = Path::new("infinidysk-on-top");
+        let on_top = ForeignMount::new(name, &path, false).await;
+        let err = timeout(WAIT, handle.unmount_lazy())
+            .await
+            .expect("lazy unmount within timeout")
+            .expect_err("the topmost mount is not ours");
+        assert_eq!(err.raw_os_error(), None, "direct {direct}: {err}");
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(mountinfo.contains("infinidysk-on-top"), "direct {direct}");
+        drop(on_top);
+
+        let source = tempfile::NamedTempFile::new().unwrap();
+        let below = ForeignMount::new(source.path(), &probe, true).await;
+        let err = timeout(WAIT, handle.unmount_lazy())
+            .await
+            .expect("lazy unmount within timeout")
+            .expect_err("a lazy detach would take the mount below along");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EBUSY),
+            "direct {direct}: {err}"
+        );
+        assert!(is_mounted(&probe), "direct {direct}");
+        drop(below);
+
+        assert!(is_mounted(&path));
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+        timeout(WAIT, handle.unmount_lazy())
+            .await
+            .expect("lazy unmount within timeout")
+            .expect("only a file is still open");
+        assert!(!is_mounted(&path), "direct {direct}");
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+        open_file.close(WAIT, "close probe").await;
+    }
+}
+
 fn can_setup_shared_peer_namespace() -> bool {
     if !nix::unistd::geteuid().is_root() || !helper_available() || which::which("mount").is_err() {
         return false;

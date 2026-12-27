@@ -190,6 +190,14 @@ FreeBSD ignores both background fields.
   `/dev/fuse` descriptor closes, accesses fail with `ENOTCONN`. The mount
   needs external cleanup. `Drop` never falls back to `MNT_DETACH` or
   `fusermount3 -z`.
+- **Lazy unmount on Linux**: To avoid such a dead mount, call
+  `handle.unmount_lazy().await` when `unmount()` keeps failing with `EBUSY`.
+  It verifies the ownership like `unmount()`, then detaches the mount while
+  files are still open, and ends the session. New requests on those files
+  fail, and data that the kernel has not written back yet is lost. It fails
+  with `EBUSY` if another mount is below this one, because a lazy detach would
+  take it along. If the session has already failed, it needs unique mount IDs
+  (see [Linux `/proc` and seccomp](#linux-proc-and-seccomp)).
 - **Dropping during an unmount**: If a cancelled `unmount()` already started
   an OS attempt, the owner waits up to two seconds after observing the drop
   before requesting dispatch shutdown. The OS attempt can still be running.
