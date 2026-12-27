@@ -9,7 +9,7 @@ use bytes::{Buf, Bytes};
 use zerocopy::IntoBytes;
 
 use crate::raw::abi::{
-    FUSE_NOTIFY_DELETE_OUT_SIZE, FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE,
+    FUSE_EXPIRE_ONLY, FUSE_NOTIFY_DELETE_OUT_SIZE, FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE,
     FUSE_NOTIFY_INVAL_INODE_OUT_SIZE, FUSE_NOTIFY_POLL_WAKEUP_OUT_SIZE,
     FUSE_NOTIFY_RETRIEVE_OUT_SIZE, FUSE_NOTIFY_STORE_OUT_SIZE, FUSE_OUT_HEADER_SIZE,
     fuse_notify_code, fuse_notify_delete_out, fuse_notify_inval_entry_out,
@@ -17,6 +17,11 @@ use crate::raw::abi::{
     fuse_notify_store_out, fuse_out_header,
 };
 use crate::raw::session::ResponseSender;
+
+/// First protocol 7 minor version with `FUSE_EXPIRE_ONLY` (Linux 6.2).
+const EXPIRE_ENTRY_MINOR: u32 = 38;
+/// First protocol 7 minor version with `FUSE_NOTIFY_INC_EPOCH` (Linux 6.16).
+const INCREMENT_EPOCH_MINOR: u32 = 44;
 
 #[derive(Debug, Clone)]
 /// Send notifications to the kernel.
@@ -27,11 +32,16 @@ use crate::raw::session::ResponseSender;
 /// Notifications never use the ordinary request-reply fallback.
 pub struct Notify {
     sender: Weak<ResponseSender>,
+    /// Protocol minor version from the kernel's `FUSE_INIT`.
+    kernel_minor: u32,
 }
 
 impl Notify {
-    pub(crate) fn new(sender: Weak<ResponseSender>) -> Self {
-        Self { sender }
+    pub(crate) fn new(sender: Weak<ResponseSender>, kernel_minor: u32) -> Self {
+        Self {
+            sender,
+            kernel_minor,
+        }
     }
 
     /// Send one notification and return the kernel write result.
@@ -39,6 +49,22 @@ impl Notify {
         let Some(sender) = self.sender.upgrade() else {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         };
+
+        // Ask the version, not the kernel: before 7.38 it drops the entry and reports success, and
+        // macFUSE answers an unknown code with an error that ends the session.
+        // ponytail: an older kernel with a backported `FUSE_EXPIRE_ONLY` also gets ENOSYS. To
+        // support it, read `FUSE_HAS_EXPIRE_ONLY` from `flags2` of `FUSE_INIT`.
+        let required_minor = match &kind {
+            NotifyKind::InvalidEntry { flags, .. } if flags & FUSE_EXPIRE_ONLY != 0 => {
+                EXPIRE_ENTRY_MINOR
+            }
+            NotifyKind::IncrementEpoch => INCREMENT_EPOCH_MINOR,
+            _ => 0,
+        };
+        if self.kernel_minor < required_minor {
+            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+
         match &kind {
             NotifyKind::Wakeup { kh } => {
                 let out_header = fuse_out_header {
@@ -78,7 +104,11 @@ impl Notify {
                     .await
             }
 
-            NotifyKind::InvalidEntry { parent, name } => {
+            NotifyKind::InvalidEntry {
+                parent,
+                name,
+                flags,
+            } => {
                 let out_header = fuse_out_header {
                     len: (FUSE_OUT_HEADER_SIZE + FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE + name.len() + 1)
                         as u32,
@@ -89,7 +119,7 @@ impl Notify {
                 let invalid_entry_out = fuse_notify_inval_entry_out {
                     parent: *parent,
                     namelen: name.len() as _,
-                    _padding: 0,
+                    flags: *flags,
                 };
 
                 sender
@@ -99,6 +129,18 @@ impl Notify {
                         IoSlice::new(name.as_bytes()),
                         IoSlice::new(b"\0"),
                     ])
+                    .await
+            }
+
+            NotifyKind::IncrementEpoch => {
+                let out_header = fuse_out_header {
+                    len: FUSE_OUT_HEADER_SIZE as u32,
+                    error: fuse_notify_code::FUSE_NOTIFY_INC_EPOCH as i32,
+                    unique: 0,
+                };
+
+                sender
+                    .send_notification(&[IoSlice::new(out_header.as_bytes())])
                     .await
             }
 
@@ -213,8 +255,78 @@ impl Notify {
     }
 
     /// try to notify the invalidation about a directory entry.
+    /// The next access sends a new `lookup`. On Linux and FreeBSD, this also clears a cached
+    /// [`ReplyEntry::negative`](crate::raw::reply::ReplyEntry::negative).
+    ///
+    /// On Linux:
+    /// - It returns `ENOENT` if the kernel does not cache the name. The kernel then does not mark
+    ///   the directory as changed. If a name was added, removed or replaced in a directory whose
+    ///   listing is cached, also change the `mtime` of the directory and call
+    ///   [`invalid_inode(parent, 0, 0)`](Self::invalid_inode). The kernel caches a listing with
+    ///   `FOPEN_CACHE_DIR`, and all listings after one `ENOSYS` from `opendir`, which is the
+    ///   default. With `MountOptions::explicit_inval_data`, these two steps do not always drop the
+    ///   listing. Then do not let the kernel cache listings of directories that change.
+    /// - It detaches mounts at or below the name, and can drop the cached data of a file that is
+    ///   not open. For changed file bytes, call [`invalid_inode`](Self::invalid_inode) on the file.
+    /// - It waits for requests that hold the lock of the directory, such as `lookup`, `readdir` and
+    ///   `create` in it. Do not wait for this call in such a handler, and do not hold a lock that
+    ///   such a handler needs: both would wait forever. Not even `SIGKILL` interrupts this wait, so
+    ///   stop dispatch before you end the process, as described in
+    ///   [`invalid_inode`](Self::invalid_inode).
     pub async fn invalid_entry(mut self, parent: u64, name: OsString) -> io::Result<()> {
-        self.notify(NotifyKind::InvalidEntry { parent, name }).await
+        self.notify(NotifyKind::InvalidEntry {
+            parent,
+            name,
+            flags: 0,
+        })
+        .await
+    }
+
+    /// try to notify the kernel to check a directory entry again on its next use.
+    ///
+    /// Unlike [`invalid_entry`](Self::invalid_entry), this keeps the mounts at or below the name
+    /// and the cached data, if the next `lookup` returns the same inode. A new size or `mtime` in
+    /// that reply can still drop the data. The notes there about `ENOENT` and about waiting also
+    /// apply here.
+    ///
+    /// A `lookup` reply from before the change that is still in flight can renew the old entry. Use
+    /// [`invalid_entry`](Self::invalid_entry) for a name that was removed or replaced.
+    ///
+    /// # Errors
+    ///
+    /// `ENOSYS`, without sending anything, if the kernel does not support this: Linux before 6.2,
+    /// macOS and FreeBSD. [`invalid_entry`](Self::invalid_entry) works there, but on Linux it
+    /// detaches mounts at or below the name.
+    pub async fn expire_entry(mut self, parent: u64, name: OsString) -> io::Result<()> {
+        self.notify(NotifyKind::InvalidEntry {
+            parent,
+            name,
+            flags: FUSE_EXPIRE_ONLY,
+        })
+        .await
+    }
+
+    /// try to notify the kernel to look up every cached name again, also names cached as missing.
+    ///
+    /// Use this for a change that is too large to report name by name, because it has a cost: on
+    /// the next access to a name, the kernel sends a `lookup`, can drop the cached data of a file
+    /// that is not open, and detaches mounts at or below the name. Do not rely on it to drop
+    /// attributes or data: use [`invalid_inode`](Self::invalid_inode) for those.
+    ///
+    /// - Before Linux 7.2, cached listings can stay stale. Also change the `mtime` of these
+    ///   directories and call [`invalid_inode(dir, 0, 0)`](Self::invalid_inode). The limit of
+    ///   `MountOptions::explicit_inval_data` in [`invalid_entry`](Self::invalid_entry) also
+    ///   applies.
+    /// - A `readdirplus` reply from before the change that is still in flight can bring old names
+    ///   back.
+    /// - Linux 6.16, and 6.17 before 6.17.4, can leak a memory page on each call.
+    ///
+    /// # Errors
+    ///
+    /// `ENOSYS`, without sending anything, if the kernel does not support this: Linux before 6.16,
+    /// macOS and FreeBSD.
+    pub async fn increment_epoch(mut self) -> io::Result<()> {
+        self.notify(NotifyKind::IncrementEpoch).await
     }
 
     /// try to notify a directory entry has been deleted.
@@ -268,7 +380,14 @@ enum NotifyKind {
     InvalidInode { inode: u64, offset: i64, len: i64 },
 
     /// notify the invalidation about a directory entry.
-    InvalidEntry { parent: u64, name: OsString },
+    InvalidEntry {
+        parent: u64,
+        name: OsString,
+        flags: u32,
+    },
+
+    /// notify that all cached names may have changed.
+    IncrementEpoch,
 
     /// notify a directory entry has been deleted.
     Delete {

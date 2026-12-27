@@ -2275,6 +2275,8 @@ pub struct Session<FS> {
     fs_initialized: bool,
     /// Set when the kernel delivered `FUSE_DESTROY`, proving irreversible kernel-initiated unmount.
     kernel_destroyed: bool,
+    /// Protocol minor version from the kernel's `FUSE_INIT`, `0` before that.
+    kernel_minor: u32,
     mount_options: MountOptions,
 }
 
@@ -2317,6 +2319,7 @@ impl<FS> Session<FS> {
             panic_in_serve: false,
             fs_initialized: false,
             kernel_destroyed: false,
+            kernel_minor: 0,
             mount_options,
         }
     }
@@ -2328,7 +2331,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     ///
     /// [`notify`]: Notify
     fn get_notify(&self) -> Notify {
-        Notify::new(Arc::downgrade(self.response_sender()))
+        Notify::new(Arc::downgrade(self.response_sender()), self.kernel_minor)
     }
 
     async fn mount_empty_check(&self, mount_path: &Path) -> IoResult<()> {
@@ -3407,6 +3410,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         };
 
         debug!("fuse_init {:?}", init_in);
+        self.kernel_minor = init_in.minor;
 
         let mut reply_flags = 0;
 

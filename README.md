@@ -236,14 +236,16 @@ and handlers that kernel writeback may need. `poll` also receives `&Notify` on
 both layers.
 
 `Notify` is cheaply `Clone`. Every method consumes `self` and returns
-`std::io::Result<()>`: `wakeup`, `invalid_inode`, `invalid_entry`, `delete`,
-`store`, and `retrieve`.
+`std::io::Result<()>`: `wakeup`, `invalid_inode`, `invalid_entry`,
+`expire_entry`, `increment_epoch`, `delete`, `store`, and `retrieve`.
 
 Each call waits for its kernel write. Local kernel rejections return an error
 without ending the session. Transport failures and incomplete writes return
 an error and signal session teardown. Submissions after committed shutdown
-starts return `ENODEV`. Notification failures never send an ordinary error
-reply with request ID zero.
+starts return `ENODEV`. `expire_entry` and `increment_epoch` return `ENOSYS`
+without sending anything if the kernel does not support them. During shutdown,
+such a call can return either error. Notification failures never send an
+ordinary error reply with request ID zero.
 
 For changed file bytes, prevent reads from caching old bytes across the
 transition: either expose the new bytes to reads before awaiting
@@ -258,6 +260,46 @@ drop the handle, keep the runtime running and wait until `invalid_inode`
 returns. A refused unmount does not stop dispatch. For `retrieve`, success
 means the request was sent; data arrives later through `notify_reply`. A failed
 `store` can leave partially stored data.
+
+### Caching names and listings on Linux
+
+The kernel can answer repeat lookups and listings itself. The raw layer has
+these parts for it:
+
+- A long `entry_ttl` in `ReplyEntry` and `DirectoryEntryPlus` for names that
+  exist. `attr_ttl` is the separate timeout of the attributes.
+- `ReplyEntry::negative(ttl)` from `lookup` for names that do not exist. A plain
+  `ENOENT` is not cached.
+- `FOPEN_CACHE_DIR` together with `FOPEN_KEEP_CACHE` in the `opendir` reply. The
+  kernel also caches all listings of the mount after one `ENOSYS` from
+  `opendir`, which is the default. To prevent that, reply without these flags.
+  Cache listings only with long name timeouts. A `readdirplus` renews those
+  timeouts, and a cached listing does not send one. With short timeouts, a scan
+  then sends one `lookup` for each name.
+
+With long timeouts, a change that you do not report can stay invisible until
+they end. First make the change visible to your handlers, with a new `mtime` for
+the directory. Then notify, outside handlers that work in that directory:
+
+| Change | Call |
+|--------|------|
+| A name was added, removed or replaced | `invalid_entry(dir, name)` |
+| The same, and the listing of the directory is cached | also `invalid_inode(dir, 0, 0)` |
+| A name may have changed, and mounts at or below it should stay if it is still the same inode | `expire_entry(dir, name)`, Linux 6.2 or newer |
+| Many names changed | `increment_epoch()`, Linux 6.16 or newer. Before 7.2 also `invalid_inode(dir, 0, 0)` for each cached listing |
+| Only the attributes of a file changed | `invalid_inode(inode, -1, 0)`. For changed bytes, see above |
+
+`ENOENT` from these calls means that the kernel did not cache the target.
+Continue with the next call. The new `mtime` matters: without it, a cached
+listing without any entry, or an old listing reply in flight, can stay visible.
+An old `readdirplus` reply in flight can also bring old names back after
+`increment_epoch()`. Use `invalid_entry` for a name that must not stay. The
+documentation of each method lists its limits.
+
+With `MountOptions::explicit_inval_data`, a new `mtime` and `invalid_inode` do
+not always drop a cached listing. If any directory changes, `opendir` must then
+never return `ENOSYS`, and must reply without `FOPEN_CACHE_DIR` for that
+directory.
 
 ## Platforms
 
@@ -322,7 +364,8 @@ the FUSE mount. Other identity capture errors also require manual cleanup.
   POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, explicit
   page-cache invalidation (on Linux), and case-insensitive names (on macOS).
 - Kernel notifications through `notify::Notify`: invalidate inode or entry,
-  delete, store, retrieve, and poll wakeup.
+  expire entry, increment epoch, delete, store, retrieve, and poll wakeup.
+- Cached "not found" replies for `lookup` (`ReplyEntry::negative`, raw layer).
 - Ownership-verified unmount cleanup and retryable `MountHandle::unmount`.
 
 ## Not supported

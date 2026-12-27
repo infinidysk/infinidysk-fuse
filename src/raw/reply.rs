@@ -156,6 +156,45 @@ impl ReplyEntry {
             generation: 0,
         }
     }
+
+    /// Create a `lookup` reply for a name that does not exist, which the kernel may cache for `ttl`.
+    ///
+    /// The kernel does not cache a plain `ENOENT` error: each access to a missing name sends
+    /// another `lookup`. After this reply, a name that appears later can stay hidden until `ttl`
+    /// ends. Clear it with [`Notify::invalid_entry`](crate::notify::Notify::invalid_entry).
+    ///
+    /// This is true for Linux and FreeBSD. macFUSE 3 ignores `ttl` and treats this like `ENOENT`.
+    ///
+    /// Use this only for `lookup`: the other operations that reply with a `ReplyEntry` create a
+    /// name, and fail without an inode. The kernel ignores `attr`.
+    pub fn negative(ttl: Duration) -> Self {
+        let time = Timestamp::new(0, 0);
+
+        Self {
+            entry_ttl: ttl,
+            attr_ttl: Duration::ZERO,
+            attr: FileAttr {
+                ino: 0,
+                size: 0,
+                blocks: 0,
+                atime: time,
+                mtime: time,
+                ctime: time,
+                #[cfg(target_os = "macos")]
+                crtime: time,
+                kind: FileType::RegularFile,
+                perm: 0,
+                nlink: 0,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                #[cfg(target_os = "macos")]
+                flags: 0,
+                blksize: 0,
+            },
+            generation: 0,
+        }
+    }
 }
 
 impl From<ReplyEntry> for fuse_entry_out {
@@ -570,6 +609,16 @@ mod tests {
         let entry = ReplyEntry::new(ENTRY_TTL, ATTR_TTL, attr());
 
         assert_separate_ttls(&entry.into());
+    }
+
+    #[test]
+    fn negative_entry_has_no_inode_and_keeps_its_ttl() {
+        let entry_out = fuse_entry_out::from(ReplyEntry::negative(ENTRY_TTL));
+
+        assert_eq!(entry_out.nodeid, 0);
+        assert_eq!(entry_out.entry_valid, 1);
+        assert_eq!(entry_out.entry_valid_nsec, 250_000_000);
+        assert_eq!((entry_out.attr_valid, entry_out.attr_valid_nsec), (0, 0));
     }
 
     #[test]
