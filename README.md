@@ -321,7 +321,7 @@ directory.
 |----|-------------|-------|
 | Linux | in-tree `fuse` module | `mount` needs root (or `CAP_SYS_ADMIN`). `mount_with_unprivileged` (with `unprivileged` feature) uses `fusermount3` (from the `fuse3` package). |
 | macOS | [macFUSE](https://macfuse.github.io/) | Both `mount` and `mount_with_unprivileged` use `mount_macfuse`; root is not needed. |
-| FreeBSD | `fusefs` | `nmount`. Works without root when `vfs.usermount=1` and you can write to the mount point. `mount_with_unprivileged` (with `unprivileged` feature) delegates to `mount`. |
+| FreeBSD | `fusefs` | `nmount`. Works without root outside a jail when `vfs.usermount=1` and you own the mount point. See [FreeBSD releases and jails](#freebsd-releases-and-jails). `mount_with_unprivileged` (with `unprivileged` feature) delegates to `mount`. |
 
 CI builds and tests all three platforms (including mounted integration tests
 on Linux). The mount point must be empty unless you set
@@ -359,6 +359,23 @@ session error can do the same.
 If some mounts are readable but the FUSE mount cannot be identified,
 the library refuses to detach it. This includes a denial specific to
 the FUSE mount. Other identity capture errors also require manual cleanup.
+
+### FreeBSD releases and jails
+
+The library finds its mount by filesystem ID and path. If it cannot identify
+the mount of a running session, `MountHandle::unmount` returns an error, and
+the session keeps running. If no other mount covers it, you can run `umount`;
+the session then ends normally. If you drop the handle, this mount stays
+attached.
+
+- FreeBSD 15.0, and 14.3 and older, hide the ID from everyone except root
+  outside a jail. Use 14.4, 15.1 or newer.
+- A jail needs one of these newer releases too. Set `allow.mount`,
+  `allow.mount.fusefs` and `enforce_statfs=1`, make `/dev/fuse` visible, and
+  mount as root of the jail. With the default `enforce_statfs=2`, the mount
+  fails with `EPERM`. With `0`, the jail sees host paths, which can stop the
+  library from identifying the mount. Then run `umount` on the host, with the
+  host path of the mount.
 
 ## Supported
 
