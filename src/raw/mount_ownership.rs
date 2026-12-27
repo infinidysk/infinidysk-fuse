@@ -85,6 +85,14 @@ pub(crate) enum UnmountConnection {
     Live {
         probe: Option<Arc<FuseConnection>>,
         weak: Weak<FuseConnection>,
+        /// True only for the first attempt after the session failed. The processes that waited for
+        /// a reply have just been woken and keep the mount busy until they leave the kernel, so
+        /// the attempt tries again for a moment.
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only Linux tries again")
+        )]
+        retry_busy: bool,
     },
     /// Drop or runtime-shutdown fallback: holds a strong handle across the ownership probe so a
     /// stopping runtime cannot close `/dev/fuse` prematurely, then drops it at the
@@ -97,7 +105,7 @@ impl UnmountConnection {
     /// `Live::probe` strong reference so it drops before the OS unmount syscall.
     fn take_for_probe(&mut self) -> Option<Arc<FuseConnection>> {
         match self {
-            Self::Live { probe, weak } => probe.take().or_else(|| weak.upgrade()),
+            Self::Live { probe, weak, .. } => probe.take().or_else(|| weak.upgrade()),
             Self::Owned(arc) => arc.clone(),
         }
     }
@@ -105,7 +113,7 @@ impl UnmountConnection {
     #[cfg(target_os = "linux")]
     fn upgrade_for_reprobe(&self) -> Option<Arc<FuseConnection>> {
         match self {
-            Self::Live { probe, weak } => probe.clone().or_else(|| weak.upgrade()),
+            Self::Live { probe, weak, .. } => probe.clone().or_else(|| weak.upgrade()),
             Self::Owned(arc) => arc.clone(),
         }
     }
@@ -1323,11 +1331,21 @@ mod linux {
         /// Also returns whether the topmost mount at the path has other mounts below it. Both
         /// answers come from the same mountinfo sample.
         fn probe_with_children(&self, fuse_fd: Option<BorrowedFd<'_>>) -> (MountProbe, bool) {
+            self.probe_with(MOUNTINFO_SETTLE_LIMIT, |limit| {
+                connection_ended(fuse_fd, limit)
+            })
+        }
+
+        fn probe_with(
+            &self,
+            settle_limit: Duration,
+            poll_err: impl FnMut(Duration) -> io::Result<bool>,
+        ) -> (MountProbe, bool) {
             let mut has_children = false;
             let probe = probe_linux_with(
                 self.identity,
                 || {
-                    read_mountinfo(MOUNTINFO_SETTLE_LIMIT, |table| {
+                    read_mountinfo(settle_limit, |table| {
                         let stat = mountinfo_probe_stat(lookup_mountinfo_path(
                             table,
                             self.path.as_os_str().as_bytes(),
@@ -1336,10 +1354,7 @@ mod linux {
                         Ok(stat)
                     })
                 },
-                |limit| match fuse_fd {
-                    Some(fd) => poll_has_err(fd, limit),
-                    None => Ok(true),
-                },
+                poll_err,
                 |id| stat_mount(id).map(|_| ()),
             );
             (probe, has_children)
@@ -1398,6 +1413,14 @@ mod linux {
             mut conn: UnmountConnection,
             lazy: bool,
         ) -> UnmountOutcome {
+            // Taken before the first check, so that it covers everything after it.
+            let retry_proof = match conn {
+                UnmountConnection::Live {
+                    retry_busy: true, ..
+                } if !lazy => self.retry_proof(),
+                _ => None,
+            };
+
             let (probe, has_children) = self.probe_initial(&mut conn);
             match probe {
                 MountProbe::ConfirmedExternalUnmount => {
@@ -1433,10 +1456,68 @@ mod linux {
                 }
                 UnmountConnection::Live { .. } => None,
             };
-            match unserved {
+            let outcome = match unserved {
                 Some(fd) => reject_during(fd, || self.unmount(&conn, lazy)),
                 None => self.unmount(&conn, lazy),
+            };
+            match retry_proof {
+                Some(proof) => self.retry_while_busy(&conn, &proof, outcome),
+                None => outcome,
             }
+        }
+
+        /// `None` if nothing can prove the ownership once the device has closed.
+        fn retry_proof(&self) -> Option<RetryProof> {
+            if !self.needs_live_connection() {
+                return Some(RetryProof::UniqueMountId);
+            }
+            let table = thread_mountinfo().and_then(std::fs::File::open).ok()?;
+            Some(RetryProof::MountTable(table))
+        }
+
+        /// Repeats a normal unmount that was refused with `EBUSY`. Each repetition needs a new
+        /// proof that the mount is ours, because the path can have a replacement by now.
+        fn retry_while_busy(
+            &self,
+            conn: &UnmountConnection,
+            proof: &RetryProof,
+            mut outcome: UnmountOutcome,
+        ) -> UnmountOutcome {
+            for pause in BUSY_RETRY_PAUSES_MS {
+                if !matches!(
+                    &outcome,
+                    UnmountOutcome::Refused(err) if err.raw_os_error() == Some(libc::EBUSY)
+                ) {
+                    break;
+                }
+                debug!(
+                    path = %self.path.display(),
+                    "mount still busy after the session failed, trying again"
+                );
+                std::thread::sleep(Duration::from_millis(pause));
+
+                match self.probe_for_retry(conn, proof) {
+                    MountProbe::StillOurs => outcome = self.unmount(conn, false),
+                    MountProbe::ConfirmedExternalUnmount => {
+                        return UnmountOutcome::ConfirmedExternalUnmount;
+                    }
+                    // Never go on after this. The kernel reports a changed table only once for each
+                    // open file, so the next check could pass with a replacement at the path.
+                    MountProbe::Unknown { .. } => break,
+                }
+            }
+            outcome
+        }
+
+        /// Releases the device before it returns, so that the next unmount cannot wait for it.
+        fn probe_for_retry(&self, conn: &UnmountConnection, proof: &RetryProof) -> MountProbe {
+            let live = conn.upgrade_for_reprobe();
+            let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
+            let (probe, _) = self.probe_with(Duration::ZERO, |limit| match proof {
+                RetryProof::UniqueMountId => connection_ended(fuse_fd, limit),
+                RetryProof::MountTable(table) => mount_table_changed(table.as_fd()),
+            });
+            probe
         }
 
         fn unmount(&self, conn: &UnmountConnection, lazy: bool) -> UnmountOutcome {
@@ -1611,6 +1692,29 @@ mod linux {
         let path = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
         let content = std::fs::read(path).ok()?;
         parse_fdinfo_fuse_connection(&content)
+    }
+
+    /// The pauses before the next attempts while the mount of a failed session is busy, 250 ms in
+    /// total. Usually the processes that the failure woke are gone after the first ones, but on an
+    /// overloaded machine it took them more than 100 ms.
+    const BUSY_RETRY_PAUSES_MS: [u64; 7] = [2, 4, 8, 16, 32, 64, 124];
+
+    /// Proves after the device has closed that a mount with our device and mount ID is ours.
+    enum RetryProof {
+        /// Linux never reuses it, and `statmount` still finds it.
+        UniqueMountId,
+        /// `mountinfo`, opened before the first ownership check. While no mount was attached to or
+        /// detached from the namespace since then, ours was not detached, so its numbers were not
+        /// reused.
+        MountTable(std::fs::File),
+    }
+
+    /// Without the device, the connection has ended.
+    fn connection_ended(fuse_fd: Option<BorrowedFd<'_>>, limit: Duration) -> io::Result<bool> {
+        match fuse_fd {
+            Some(fd) => poll_has_err(fd, limit),
+            None => Ok(true),
+        }
     }
 
     /// How long to wait for a mount table that stays unchanged during one read, once the mount
