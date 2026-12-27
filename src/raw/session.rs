@@ -49,8 +49,13 @@ use crate::raw::abi::*;
 use crate::raw::connection::BlockingReads;
 #[cfg(any(feature = "async-io-runtime", feature = "tokio-runtime"))]
 use crate::raw::connection::FuseConnection;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    all(target_os = "linux", feature = "unprivileged"),
+    target_os = "macos"
+))]
 use crate::raw::connection::Slot;
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+use crate::raw::connection::mount_with_helper;
 #[cfg(target_os = "linux")]
 use crate::raw::connection::reject_requests;
 use crate::raw::filesystem::Filesystem;
@@ -84,9 +89,7 @@ pub struct ConnectionInfo {
     /// The INIT flags in the reply, as in [`raw::flags`](crate::raw::flags).
     ///
     /// [`MountOptions::force_readdir_plus`] sends `FUSE_DO_READDIRPLUS` even if the kernel did not
-    /// offer it. On macOS, [`MountOptions::cache_symlinks`] and
-    /// [`MountOptions::no_open_dir_support`] accept bits 23 and 24 if the kernel offers them. The
-    /// macFUSE names of these bits are `FUSE_ACCESS_EXTENDED` and `FUSE_NODE_RWLOCK`.
+    /// offer it.
     pub flags: u32,
 
     /// Largest write in bytes. Linux applies at least 4096.
@@ -1482,16 +1485,16 @@ fn spawn_abandoned_outcome_finish(
     }
 }
 
-/// Unwind-safe rollback guard for direct Linux `mount(2)`. On error or panic before `disarm`,
+/// Unwind-safe rollback guard for a new Linux mount. On error, panic or cancel before `disarm`,
 /// verifies ownership in the calling thread's mount namespace, closes `/dev/fuse`, and detaches
 /// only if the newly created mount is still ours.
 #[cfg(target_os = "linux")]
-struct DirectMountRollback {
+struct MountRollback {
     state: Option<(OsMount, Arc<std::os::fd::OwnedFd>)>,
 }
 
 #[cfg(target_os = "linux")]
-impl DirectMountRollback {
+impl MountRollback {
     fn new(os_mount: OsMount, fuse_fd: Arc<std::os::fd::OwnedFd>) -> Self {
         Self {
             state: Some((os_mount, fuse_fd)),
@@ -1507,12 +1510,36 @@ impl DirectMountRollback {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for DirectMountRollback {
+impl Drop for MountRollback {
     fn drop(&mut self) {
         if let Some((os_mount, fuse_fd)) = self.state.take() {
-            os_mount.rollback_failed_direct_mount(fuse_fd);
+            os_mount.rollback_failed_mount(fuse_fd);
         }
     }
+}
+
+/// Runs `mount` on its own thread and returns its result. If this future is dropped first, that
+/// thread drops the result, even if the runtime is gone.
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+async fn on_mount_thread<T: Send + 'static>(
+    mount: impl FnOnce() -> IoResult<T> + Send + 'static,
+) -> IoResult<T> {
+    let slot = Arc::new(Slot::default());
+    let filled = slot.clone();
+    // Never sends. The receiver wakes up when this future is done or dropped.
+    let (_waiting, ended) = std::sync::mpsc::channel::<()>();
+
+    std::thread::Builder::new()
+        .name("fuse-mount".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(mount))
+                .unwrap_or_else(|_| Err(IoError::other("the mount thread panicked")));
+            filled.put(result);
+            let _ = ended.recv();
+            drop(filled.try_take());
+        })?;
+
+    slot.take().await
 }
 
 /// Drives `fut` on the calling thread, without a runtime.
@@ -2574,11 +2601,20 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
     /// mount the filesystem without root permission.
     ///
+    /// Dropping this future starts a best-effort unmount in the background, if the process keeps
+    /// running. Nothing reports the result. Until it is done, another mount at the same path can
+    /// fail or stay behind. To use the path again, let this call finish and unmount the handle.
+    ///
     /// # Errors
     ///
     /// Returns [`InvalidInput`](ErrorKind::InvalidInput) when [`MountOptions::allow_root`] is
     /// enabled or [`MountOptions::custom_options`] includes the `auto_unmount` option, which are not
     /// supported.
+    ///
+    /// # Panics
+    ///
+    /// With `tokio-runtime`, panics before creating a mount if called outside a Tokio runtime or
+    /// on a Tokio runtime built without its I/O driver enabled (`enable_io` / `enable_all`).
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     pub async fn mount_with_unprivileged<P: AsRef<Path>>(
         mut self,
@@ -2591,23 +2627,33 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         self.mount_empty_check(mount_path).await?;
         let canonical_path = canonicalize_mount_path(mount_path)?;
+        FuseConnection::ensure_io_driver()?;
         let pre_mount = snapshot_linux_pre_mount(&canonical_path)?;
-
+        let helper = find_fusermount3()?;
         let notify = Arc::new(async_notify::Notify::new());
-        let fuse_connection = FuseConnection::new_with_unprivileged(
-            &find_fusermount3()?,
-            self.mount_options.clone(),
-            &canonical_path,
-            notify.clone(),
-        )
+
+        let options = self.mount_options.build_with_unprivileged();
+
+        debug!("mount options {:?}", options);
+
+        #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
+        let runtime = tokio::runtime::Handle::current();
+        let (path, unmount_notify) = (canonical_path.clone(), notify.clone());
+        let (fuse_connection, rollback) = on_mount_thread(move || {
+            // The connection registers with the runtime of the thread that creates it.
+            #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
+            let _runtime = runtime.enter();
+
+            let fuse_fd = Arc::new(mount_with_helper(&helper, &options, &path)?);
+            let os_mount = OsMount::capture_linux(path, pre_mount, fuse_fd.as_fd(), true);
+            let rollback = MountRollback::new(os_mount, fuse_fd.clone());
+            let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, unmount_notify)?;
+            // The connection drops first, so the rollback closes the last copy of the device.
+            Ok((fuse_connection, rollback))
+        })
         .await?;
 
-        let mount_target = MountTarget::Os(Box::new(OsMount::capture_linux(
-            canonical_path.clone(),
-            pre_mount,
-            fuse_connection.as_fd(),
-            true,
-        )));
+        let mount_target = MountTarget::Os(Box::new(rollback.disarm()));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
         let connection_weak = Arc::downgrade(&connection);
@@ -2671,7 +2717,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let os_mount =
             OsMount::capture_linux(canonical_path.clone(), pre_mount, fuse_fd.as_fd(), false);
-        let rollback = DirectMountRollback::new(os_mount, fuse_fd.clone());
+        let rollback = MountRollback::new(os_mount, fuse_fd.clone());
         let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, notify.clone())?;
         let mount_target = MountTarget::Os(Box::new(rollback.disarm()));
         let reads = fuse_connection.blocking_reads();
@@ -3723,18 +3769,22 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             reply_flags |= FUSE_POSIX_ACL;
         }
 
+        // macFUSE uses bits 22 to 24, which are the next three flags, for other features.
+        #[cfg(not(target_os = "macos"))]
         if init_in.flags & FUSE_MAX_PAGES > 0 {
             debug!("enable FUSE_MAX_PAGES");
 
             reply_flags |= FUSE_MAX_PAGES;
         }
 
+        #[cfg(not(target_os = "macos"))]
         if init_in.flags & FUSE_CACHE_SYMLINKS > 0 && self.mount_options.cache_symlinks {
             debug!("enable FUSE_CACHE_SYMLINKS");
 
             reply_flags |= FUSE_CACHE_SYMLINKS;
         }
 
+        #[cfg(not(target_os = "macos"))]
         if init_in.flags & FUSE_NO_OPENDIR_SUPPORT > 0 && self.mount_options.no_open_dir_support {
             debug!("enable FUSE_NO_OPENDIR_SUPPORT");
 
@@ -5121,6 +5171,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let data = data.to_vec();
 
+        #[cfg(target_os = "macos")]
+        let position = setxattr_in.position;
+        #[cfg(not(target_os = "macos"))]
+        let position = 0;
+
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
@@ -5136,7 +5191,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 request.unique, in_header.nodeid
             );
 
-            // TODO handle os X argument
             let resp_value = if let Err(err) = fs
                 .setxattr(
                     request,
@@ -5144,7 +5198,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     &name,
                     &data,
                     setxattr_in.flags,
-                    0,
+                    position,
                 )
                 .await
             {
@@ -5222,6 +5276,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             {
                 Err(err) => {
                     resp_sender.send_err(&request, err).await;
+                    return;
+                }
+
+                // `getxattr` does not get the position, so this value starts at offset 0. Refuse
+                // only now: on ENOTSUP, XNU reads the `._` file instead, at the right position.
+                // ENOSYS would turn off getxattr for the whole mount.
+                #[cfg(target_os = "macos")]
+                Ok(_) if getxattr_in.position != 0 => {
+                    resp_sender.send_err(&request, libc::EINVAL.into()).await;
                     return;
                 }
 

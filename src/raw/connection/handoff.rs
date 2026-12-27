@@ -54,13 +54,20 @@ pub(super) fn spawn_helper<T>(
     let fd = helper_end.as_raw_fd();
     command.env(COMM_FD_ENV, fd.to_string());
 
-    // SAFETY: the closure runs in the forked child before exec and only calls `fcntl`, which
-    // is async-signal-safe. `fd` refers to `helper_end`, which this function owns until
-    // `spawn` returns, so the number cannot be reused for another descriptor meanwhile.
+    // SAFETY: the closure runs in the forked child before exec and only calls `fcntl` and
+    // `signal`, which are async-signal-safe. `fd` refers to `helper_end`, which this function owns
+    // until `spawn` returns, so the number cannot be reused for another descriptor meanwhile.
     unsafe {
         command.pre_exec(move || {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // When this process is gone, `fusermount3` cannot send the device. Since libfuse 3.15
+            // it then reports that on stderr and unmounts. The closed stderr pipe must not kill it
+            // before the unmount. The standard library has just set SIGPIPE to its default.
+            #[cfg(target_os = "linux")]
+            if libc::signal(libc::SIGPIPE, libc::SIG_IGN) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -72,13 +79,40 @@ pub(super) fn spawn_helper<T>(
     spawned
 }
 
+/// Mounts `mount_path` with `fusermount3` and returns the device. Blocks until the helper exits.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_with_helper(
+    helper: &std::path::Path,
+    options: &OsStr,
+    mount_path: &std::path::Path,
+) -> io::Result<OwnedFd> {
+    let (helper_end, our_end) = comm_pair(SockType::SeqPacket)?;
+    let (helper_stderr, stderr) = stderr_pipe()?;
+
+    let mut command = Command::new(helper);
+    command
+        .env("LC_ALL", "C")
+        .args([OsStr::new("-o"), options, mount_path.as_os_str()])
+        .stderr(helper_stderr)
+        // Ctrl-C in a terminal signals the whole process group. It must not stop the helper
+        // between the mount and the send, because then nobody unmounts.
+        .process_group(0);
+    // Our copy of the helper end closes once spawned, so the receive below ends when the
+    // helper exits without sending.
+    let mut child = spawn_helper(command, helper_end, |mut command| command.spawn())?;
+
+    check_mount_helper(helper, child.wait()?, stderr)?;
+
+    recv_fd(our_end).inspect_err(|_| unmount_unfinished(helper, mount_path.as_os_str()))
+}
+
 /// A pipe for the stderr of `fusermount3`: `(helper end, our end)`.
 ///
 /// Both ends are non-blocking, so nobody waits for the other side. A helper that prints more than
 /// the pipe holds loses the rest, and [`check_mount_helper`] does not wait for a child of the
 /// helper that keeps the pipe open.
 #[cfg(target_os = "linux")]
-pub(super) fn stderr_pipe() -> io::Result<(Stdio, File)> {
+fn stderr_pipe() -> io::Result<(Stdio, File)> {
     use nix::fcntl::OFlag;
 
     let (ours, helper_end) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
@@ -88,7 +122,7 @@ pub(super) fn stderr_pipe() -> io::Result<(Stdio, File)> {
 /// Returns an error with the helper's own message unless `fusermount3` exited with success. Call
 /// it after the helper exited, when all its output is in the pipe.
 #[cfg(target_os = "linux")]
-pub(super) fn check_mount_helper(
+fn check_mount_helper(
     helper: &std::path::Path,
     status: ExitStatus,
     stderr: File,
@@ -145,10 +179,14 @@ fn helper_message(helper: &std::path::Path, stderr: &str) -> String {
     message
 }
 
-/// Unmounts `mount_path` after `fusermount3` mounted it but the descriptor handoff failed.
+/// Unmounts `mount_path` after `fusermount3` mounted it but the mount call did not finish.
 /// Without this, closing the device aborts the connection but leaves a dead mount behind.
+///
+/// Lazy, because a retry can be busy with the path, and nobody tries again after an `EBUSY`. The
+/// mount never answered FUSE_INIT, so no other mount can be inside it. The output is not read, so
+/// that this also works when descriptors ran out.
 #[cfg(target_os = "linux")]
-pub(super) fn unmount_after_failed_handoff(fusermount: &std::path::Path, mount_path: &OsStr) {
+pub(crate) fn unmount_unfinished(fusermount: &std::path::Path, mount_path: &OsStr) {
     let status = Command::new(fusermount)
         .args([
             OsStr::new("-u"),
@@ -158,10 +196,15 @@ pub(super) fn unmount_after_failed_handoff(fusermount: &std::path::Path, mount_p
         ])
         .status();
 
+    let path = mount_path.display();
     match status {
         Ok(status) if status.success() => {}
-        Ok(status) => tracing::warn!(?status, "unmount after a failed fd handoff failed"),
-        Err(error) => tracing::warn!(%error, "unmount after a failed fd handoff failed"),
+        Ok(status) => {
+            tracing::warn!(%path, ?status, "unmount after an unfinished mount call failed");
+        }
+        Err(error) => {
+            tracing::warn!(%path, %error, "unmount after an unfinished mount call failed");
+        }
     }
 }
 

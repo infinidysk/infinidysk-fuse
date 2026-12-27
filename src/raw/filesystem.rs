@@ -247,6 +247,9 @@ pub trait Filesystem {
     }
 
     /// set an extended attribute.
+    ///
+    /// `position` is the byte offset in the attribute at which `value` starts. It can be non-zero
+    /// only on macOS, for `com.apple.ResourceFork`.
     async fn setxattr(
         &self,
         req: Request,
@@ -262,6 +265,10 @@ pub trait Filesystem {
     /// Get an extended attribute. If `size` is too small, return `Err<ERANGE>`.
     /// Otherwise, use [`ReplyXAttr::Data`] to send the attribute data, or
     /// return an error.
+    ///
+    /// On macOS, a read of `com.apple.ResourceFork` can start at a non-zero position. This method
+    /// does not get the position, so the session then replies `EINVAL` instead of the value. An
+    /// error from this method still reaches the kernel unchanged.
     async fn getxattr(
         &self,
         req: Request,
