@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, BufMut, BytesMut};
@@ -16,6 +17,10 @@ use tracing::{debug, Level};
 
 const TTL: Duration = Duration::from_secs(1);
 const SEPARATOR: char = '/';
+
+// Flags of renameat2(2). libc does not have them on macOS.
+const RENAME_NOREPLACE: u32 = 1 << 0;
+const RENAME_EXCHANGE: u32 = 1 << 1;
 
 #[derive(Debug)]
 enum Entry {
@@ -76,7 +81,7 @@ impl Entry {
 
             Entry::File(file) => {
                 if let Some(size) = set_attr.size {
-                    file.content.truncate(size as _);
+                    file.content.resize(size as _, 0);
                 }
 
                 if let Some(mode) = set_attr.mode {
@@ -136,6 +141,39 @@ impl Fs {
                 mode: 0o755,
             }),
         }))
+    }
+
+    /// Swaps two entries. Both must exist.
+    async fn exchange(
+        &self,
+        origin_parent: &OsStr,
+        origin_name: &OsStr,
+        parent: &OsStr,
+        name: &OsStr,
+    ) -> Result<()> {
+        let root = &mut self.0.write().await.root;
+
+        if !dir_mut(root, parent)?.children.contains_key(name) {
+            return Err(Errno::new_not_exist());
+        }
+
+        // `parent` is still there after this: the kernel refuses to exchange a directory with
+        // something inside it.
+        let entry = dir_mut(root, origin_parent)?
+            .children
+            .remove(origin_name)
+            .ok_or_else(Errno::new_not_exist)?;
+
+        if let Some(replaced) = dir_mut(root, parent)?
+            .children
+            .insert(name.to_owned(), entry)
+        {
+            dir_mut(root, origin_parent)?
+                .children
+                .insert(origin_name.to_owned(), replaced);
+        }
+
+        Ok(())
     }
 }
 
@@ -495,15 +533,7 @@ impl PathFilesystem for Fs {
 
         let size = cursor.remaining().min(size as _);
 
-        let mut data = BytesMut::with_capacity(size);
-        // safety
-        unsafe {
-            data.set_len(size);
-        }
-
-        cursor.read_exact(&mut data).unwrap();
-
-        Ok(ReplyData::new(data.into()))
+        Ok(ReplyData::new(cursor.copy_to_bytes(size)))
     }
 
     async fn write(
@@ -548,8 +578,9 @@ impl PathFilesystem for Fs {
             if content.len() >= data.len() {
                 content.write_all(data).unwrap();
             } else {
-                content.write_all(&data[..content.len()]).unwrap();
+                // before the write, which moves the start of `content`
                 let written = content.len();
+                content.write_all(&data[..written]).unwrap();
 
                 file.content.put(&data[written..]);
             }
@@ -603,7 +634,7 @@ impl PathFilesystem for Fs {
         parent: &OsStr,
         name: &OsStr,
         mode: u32,
-        flags: u32,
+        _flags: u32,
     ) -> Result<ReplyCreated> {
         let path = parent.to_string_lossy();
         let paths = split_path(&path);
@@ -637,7 +668,8 @@ impl PathFilesystem for Fs {
 
             dir.children.insert(name.to_owned(), entry);
 
-            Ok(ReplyCreated::new(TTL, TTL, attr, 0, flags))
+            // reply flags are FOPEN_* bits, not the open(2) flags
+            Ok(ReplyCreated::new(TTL, TTL, attr, 0, 0))
         } else {
             Err(Errno::new_is_not_dir())
         }
@@ -777,8 +809,27 @@ impl PathFilesystem for Fs {
         origin_name: &OsStr,
         parent: &OsStr,
         name: &OsStr,
-        _flags: u32,
+        flags: u32,
     ) -> Result<()> {
+        match flags {
+            0 => {}
+
+            // The kernel checks this too, and keeps both directories locked until the reply.
+            RENAME_NOREPLACE => {
+                if self.lookup(req, parent, name).await.is_ok() {
+                    return Err(Errno::new_exist());
+                }
+            }
+
+            RENAME_EXCHANGE => {
+                return self
+                    .exchange(origin_parent, origin_name, parent, name)
+                    .await;
+            }
+
+            _ => return Err(libc::EINVAL.into()),
+        }
+
         self.rename(req, origin_parent, origin_name, parent, name)
             .await
     }
@@ -813,20 +864,14 @@ impl PathFilesystem for Fs {
             return Err(Errno::new_is_dir());
         };
 
-        let whence = whence as i32;
+        let size = file.content.len() as u64;
 
-        let offset = if whence == libc::SEEK_CUR || whence == libc::SEEK_SET {
-            offset
-        } else if whence == libc::SEEK_END {
-            let size = file.content.len();
-
-            if size >= offset as _ {
-                size as u64 - offset
-            } else {
-                0
-            }
-        } else {
-            return Err(libc::EINVAL.into());
+        // The kernel sends only these two. The content has no holes, so the only hole is its end.
+        let offset = match whence as i32 {
+            libc::SEEK_DATA | libc::SEEK_HOLE if offset >= size => return Err(libc::ENXIO.into()),
+            libc::SEEK_DATA => offset,
+            libc::SEEK_HOLE => size,
+            _ => return Err(libc::EINVAL.into()),
         };
 
         Ok(ReplyLSeek::new(offset))
@@ -854,6 +899,26 @@ impl PathFilesystem for Fs {
             .await?;
 
         Ok(ReplyCopyFileRange::new(u64::from(written)))
+    }
+}
+
+/// Finds the directory at `path`.
+fn dir_mut<'a>(mut entry: &'a mut Entry, path: &OsStr) -> Result<&'a mut Dir> {
+    // the first component is the root
+    for name in Path::new(path).iter().skip(1) {
+        let Entry::Dir(dir) = entry else {
+            return Err(Errno::new_is_not_dir());
+        };
+
+        entry = dir
+            .children
+            .get_mut(name)
+            .ok_or_else(Errno::new_not_exist)?;
+    }
+
+    match entry {
+        Entry::Dir(dir) => Ok(dir),
+        Entry::File(_) => Err(Errno::new_is_not_dir()),
     }
 }
 

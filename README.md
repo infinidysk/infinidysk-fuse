@@ -39,8 +39,9 @@ with neither or both.
 Implement `raw::Filesystem` (inode-based) or `path::PathFilesystem`
 (path-based). `init` and `destroy` are required. When `file-lock` is enabled,
 `getlk` and `setlk` are required too. `fsync` and `releasedir` default to
-`Ok(())`, and `forget`, `batch_forget`, and `raw::Filesystem::ready` default
-to no-ops. Every other method defaults to `ENOSYS`.
+`Ok(())`, `statfs` defaults to `ReplyStatFs::new()`, which reports no free
+space, and `forget`, `batch_forget`, and `raw::Filesystem::ready` default to
+no-ops. Every other method defaults to `ENOSYS`.
 
 ```rust
 use std::num::NonZeroU32;
@@ -198,6 +199,12 @@ FreeBSD ignores both background fields.
   with `EBUSY` if another mount is below this one, because a lazy detach would
   take it along. If the session has already failed, it needs unique mount IDs
   (see [Linux `/proc` and seccomp](#linux-proc-and-seccomp)).
+- **Stopping a busy mount**: To stop the session even if the unmount is refused,
+  call `handle.stop().await`. It does the same as dropping the handle, waits
+  until that has finished, with `destroy` if `init` succeeded, and returns the
+  result. Call `unmount()` first: a refused `unmount()` keeps serving, and
+  `stop()` does not. If the runtime shuts down first, `stop()` returns an error
+  and `destroy` may not have finished.
 - **Dropping during an unmount**: If a cancelled `unmount()` already started
   an OS attempt, the owner waits up to two seconds after observing the drop
   before requesting dispatch shutdown. The OS attempt can still be running.
@@ -421,6 +428,12 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   starts with `bsize` and `frsize` 512, `namelen` 255 and `0` for the rest: set
   every field that differs. `blocks`, `bfree` and `bavail` count in units of
   `frsize`. Add `..` when you match on a reply struct.
+- **0.15**: `PathFilesystem::releasedir` and `fsyncdir` take
+  `path: Option<&OsStr>`, like `release` and `fsync`. `None` means that the path
+  is not known any more, for example because the directory was removed while it
+  was open. Before, the filesystem did not get the call in that case. For `None`,
+  use `fh`, or, if you keep no state per `fh`, return `Ok(())` from `releasedir`
+  and `ENOENT` from `fsyncdir`.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.
