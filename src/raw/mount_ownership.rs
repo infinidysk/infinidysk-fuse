@@ -317,16 +317,29 @@ struct LinuxPathStat {
     legacy_mount_id: u64,
 }
 
+/// How long an ownership check waits for the connection to end after `statmount` stopped finding
+/// the mount. The mount can leave the namespace a little before its connection ends. In stress
+/// runs, a retry worked after up to 54 ms.
+///
+/// The connection can also live on, for example through a private copy of the mount namespace or
+/// an open file after a lazy unmount. Then the check fails this much later.
+#[cfg(any(target_os = "linux", test))]
+const CONNECTION_END_LIMIT: Duration = Duration::from_millis(250);
+
 /// Linux ownership decision logic, parameterized for unit testing on all platforms.
 ///
 /// Order of checks matters: `stat_path` MUST be queried before `poll_err`, so that observing
 /// `POLLERR == false` proves the superblock was still alive (and its `st_dev` could not be reused)
 /// at the moment `stat_path` ran.
+///
+/// `poll_err` waits up to the given time for `POLLERR`. Only after `statmount` returned `ENOENT`
+/// can it run a second time. That order is safe: Linux never reuses a unique mount ID, and a
+/// connection that ended stays ended.
 #[cfg(any(target_os = "linux", test))]
 fn probe_linux_with(
     identity: Option<LinuxIdentity>,
     stat_path: impl FnOnce() -> io::Result<LinuxPathStat>,
-    poll_err: impl FnOnce() -> io::Result<bool>,
+    mut poll_err: impl FnMut(Duration) -> io::Result<bool>,
     statmount: impl FnOnce(u64) -> io::Result<()>,
 ) -> MountProbe {
     let Some(identity) = identity else {
@@ -335,7 +348,7 @@ fn probe_linux_with(
 
     // Check path st_dev/mnt_id FIRST, then poll `/dev/fuse` for POLLERR.
     let path_stat = stat_path();
-    let has_pollerr = match poll_err() {
+    let has_pollerr = match poll_err(Duration::ZERO) {
         Ok(err) => err,
         Err(err) => {
             return MountProbe::unknown(format!(
@@ -350,7 +363,10 @@ fn probe_linux_with(
         // connection where a bind mount can keep the superblock alive.
         match statmount(uid) {
             Ok(()) => {}
-            Err(err) if has_pollerr && err.raw_os_error() == Some(libc::ENOENT) => {
+            Err(err)
+                if err.raw_os_error() == Some(libc::ENOENT)
+                    && (has_pollerr || matches!(poll_err(CONNECTION_END_LIMIT), Ok(true))) =>
+            {
                 return MountProbe::ConfirmedExternalUnmount;
             }
             Err(err) => {
@@ -1212,7 +1228,7 @@ mod linux {
     #[cfg(feature = "unprivileged")]
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use linux_raw_sys::general::{
         __NR_listmount, __NR_statmount, MNT_ID_REQ_SIZE_VER0, STATMOUNT_MNT_BASIC,
@@ -1267,7 +1283,7 @@ mod linux {
                     })
                 },
                 || read_fdinfo_fuse_connection(fuse_fd),
-                || poll_has_err(fuse_fd),
+                || poll_has_err(fuse_fd, Duration::ZERO),
             ) {
                 Ok(id) => Some(id),
                 Err(reason) => {
@@ -1320,8 +1336,8 @@ mod linux {
                         Ok(stat)
                     })
                 },
-                || match fuse_fd {
-                    Some(fd) => poll_has_err(fd),
+                |limit| match fuse_fd {
+                    Some(fd) => poll_has_err(fd, limit),
                     None => Ok(true),
                 },
                 |id| stat_mount(id).map(|_| ()),
@@ -1675,15 +1691,19 @@ mod linux {
         }
     }
 
-    fn poll_has_err(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    /// Waits up to `limit` for `POLLERR`, which `/dev/fuse` reports once its connection ended.
+    fn poll_has_err(fd: BorrowedFd<'_>, limit: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + limit;
         loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let left_ms = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
             let mut pfd = libc::pollfd {
                 fd: fd.as_raw_fd(),
                 events: 0,
                 revents: 0,
             };
-            // SAFETY: `pfd` points to one valid `pollfd` struct; timeout 0 is non-blocking.
-            let res = unsafe { libc::poll(&mut pfd, 1, 0) };
+            // SAFETY: `pfd` points to one valid `pollfd` struct.
+            let res = unsafe { libc::poll(&mut pfd, 1, left_ms) };
             if res < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -2724,14 +2744,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, LinuxPreMount, MacOsHelperFailureCheck,
-        MacOsMountEntry, MountProbe, MountinfoLookup, MountinfoMount, MountinfoTable,
-        UnmountOutcome, capture_freebsd_with, capture_linux_with, classify_fusermount3_failure,
-        classify_macos_helper_failure, diff_unique_fsid, is_freebsd_fuse_fstype,
-        mangle_mountinfo_path, mountinfo_capture_stat, mountinfo_pre_mount_stat,
-        mountinfo_probe_stat, parse_fdinfo_fuse_connection, probe_linux_with, probe_macos_with,
-        read_consistent_mountinfo_with, select_freebsd_fsid, thread_mountinfo_path,
-        try_unmount_freebsd_with,
+        CONNECTION_END_LIMIT, FreeBsdMountEntry, LinuxIdentity, LinuxPathStat, LinuxPreMount,
+        MacOsHelperFailureCheck, MacOsMountEntry, MountProbe, MountinfoLookup, MountinfoMount,
+        MountinfoTable, UnmountOutcome, capture_freebsd_with, capture_linux_with,
+        classify_fusermount3_failure, classify_macos_helper_failure, diff_unique_fsid,
+        is_freebsd_fuse_fstype, mangle_mountinfo_path, mountinfo_capture_stat,
+        mountinfo_pre_mount_stat, mountinfo_probe_stat, parse_fdinfo_fuse_connection,
+        probe_linux_with, probe_macos_with, read_consistent_mountinfo_with, select_freebsd_fsid,
+        thread_mountinfo_path, try_unmount_freebsd_with,
     };
 
     /// A test that expects a settled table never waits this long.
@@ -2785,7 +2805,7 @@ mod tests {
                 order.borrow_mut().push("stat_path");
                 Ok(TEST_MOUNT)
             },
-            || {
+            |_| {
                 order.borrow_mut().push("poll_err");
                 Ok(false)
             },
@@ -2804,7 +2824,7 @@ mod tests {
         let probe = probe_linux_with(
             id,
             || Ok(TEST_MOUNT),
-            || Ok(false),
+            |_| Ok(false),
             |_| unreachable!("no unique mount ID"),
         );
         assert_eq!(probe, MountProbe::StillOurs);
@@ -2824,7 +2844,7 @@ mod tests {
                     legacy_mount_id: 88,
                 })
             },
-            || Ok(false),
+            |_| Ok(false),
             |_| unreachable!("no unique mount ID"),
         );
         assert!(matches!(
@@ -2850,7 +2870,7 @@ mod tests {
                     legacy_mount_id: 78,
                 })
             },
-            || Ok(false),
+            |_| Ok(false),
             |_| Ok(()),
         );
         assert!(matches!(
@@ -2877,7 +2897,7 @@ mod tests {
             let probe = probe_linux_with(
                 id,
                 || Ok(path_stat),
-                || Ok(true),
+                |_| Ok(true),
                 |_| unreachable!("no unique mount ID"),
             );
             assert!(matches!(
@@ -2904,10 +2924,44 @@ mod tests {
                     legacy_mount_id: 78,
                 })
             },
-            || Ok(true),
+            |_| Ok(true),
             |_| Err(io::Error::from_raw_os_error(libc::ENOENT)),
         );
         assert_eq!(probe, MountProbe::ConfirmedExternalUnmount);
+    }
+
+    #[test]
+    fn linux_probe_statmount_enoent_waits_for_the_connection_to_end() {
+        let id = Some(LinuxIdentity {
+            stat: TEST_MOUNT,
+            unique_mount_id: Some(1001),
+        });
+        let replacement = LinuxPathStat {
+            dev: (0, 43),
+            legacy_mount_id: 78,
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let probe = probe_linux_with(
+            id,
+            || Ok(replacement),
+            |limit| {
+                calls.borrow_mut().push(("poll_err", limit));
+                Ok(limit > Duration::ZERO)
+            },
+            |_| {
+                calls.borrow_mut().push(("statmount", Duration::ZERO));
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            },
+        );
+        assert_eq!(probe, MountProbe::ConfirmedExternalUnmount);
+        assert_eq!(
+            *calls.borrow(),
+            [
+                ("poll_err", Duration::ZERO),
+                ("statmount", Duration::ZERO),
+                ("poll_err", CONNECTION_END_LIMIT),
+            ]
+        );
     }
 
     #[test]
@@ -2916,7 +2970,7 @@ mod tests {
             stat: TEST_MOUNT,
             unique_mount_id: Some(1001),
         });
-        let probe = probe_linux_with(id, || Ok(TEST_MOUNT), || Ok(true), |_| Ok(()));
+        let probe = probe_linux_with(id, || Ok(TEST_MOUNT), |_| Ok(true), |_| Ok(()));
         assert_eq!(probe, MountProbe::StillOurs);
     }
 
@@ -2934,7 +2988,7 @@ mod tests {
                     legacy_mount_id: 78,
                 })
             },
-            || Ok(true),
+            |_| Ok(true),
             |_| Ok(()),
         );
         assert!(matches!(probe, MountProbe::Unknown { .. }));
@@ -2950,7 +3004,7 @@ mod tests {
             let probe = probe_linux_with(
                 id,
                 || Ok(TEST_MOUNT),
-                || Ok(true),
+                |_| Ok(true),
                 |_| Err(io::Error::from_raw_os_error(errno)),
             );
             assert!(
@@ -2965,7 +3019,7 @@ mod tests {
         let probe = probe_linux_with(
             None,
             || unreachable!("should fail before stat_path"),
-            || unreachable!("should fail before poll"),
+            |_| unreachable!("should fail before poll"),
             |_| unreachable!("should fail before statmount"),
         );
         assert!(matches!(probe, MountProbe::Unknown { .. }));
@@ -2981,7 +3035,7 @@ mod tests {
         let probe = probe_linux_with(
             Some(identity),
             || Ok(stat),
-            || Ok(false),
+            |_| Ok(false),
             |uid| {
                 assert_eq!(uid, 1001);
                 Err(io::Error::from_raw_os_error(libc::ENOENT))
@@ -3456,7 +3510,7 @@ mod tests {
         let probe = probe_linux_with(
             our_id,
             || mountinfo_probe_stat(lookup_mountinfo_path(mixed_stacked, b"/p/m")),
-            || Ok(false),
+            |_| Ok(false),
             |_| unreachable!("no unique mount ID"),
         );
         assert!(matches!(
