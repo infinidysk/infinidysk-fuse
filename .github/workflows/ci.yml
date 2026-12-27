@@ -81,14 +81,14 @@ jobs:
       - name: Mounted tests (tokio-runtime)
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --test raw_shutdown_hang --test raw_mount_options --features=tokio-runtime,file-lock,unprivileged -- --ignored --skip direct_mount_honors_the_options 2>&1 | tee mounted.log
+          cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --test raw_shutdown_hang --test raw_mount_options --test raw_cancel_mount --features=tokio-runtime,file-lock,unprivileged -- --ignored --skip direct_mount_honors_the_options 2>&1 | tee mounted.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted.log
           grep -q 'test helper_mount_honors_the_options \.\.\. ok' mounted.log
 
       - name: Mounted tests (async-io-runtime)
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_reader_progress --test raw_shutdown_hang --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
+          cargo test --locked -p infinidysk-fuse --test raw_reader_progress --test raw_shutdown_hang --test raw_cancel_mount --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-asyncio.log
 
       - name: Mounted tests (examples)

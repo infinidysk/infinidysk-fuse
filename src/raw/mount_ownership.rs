@@ -210,10 +210,10 @@ impl OsMount {
     }
 
     /// Verifies that the recorded Linux mount is still topmost at its path, closes `fuse_fd`,
-    /// and attempts a normal unmount in the calling thread's mount namespace.
+    /// and attempts an unmount in the calling thread's mount namespace.
     #[cfg(target_os = "linux")]
-    pub(crate) fn rollback_failed_direct_mount(&self, fuse_fd: Arc<OwnedFd>) {
-        self.inner.rollback_failed_direct_mount(fuse_fd);
+    pub(crate) fn rollback_failed_mount(&self, fuse_fd: Arc<OwnedFd>) {
+        self.inner.rollback_failed_mount(fuse_fd);
     }
 
     #[cfg(target_os = "freebsd")]
@@ -1226,6 +1226,8 @@ mod linux {
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
+    #[cfg(feature = "unprivileged")]
+    use crate::raw::connection::unmount_unfinished;
     use crate::raw::connection::{FuseConnection, reject_during};
 
     #[derive(Debug)]
@@ -1335,10 +1337,19 @@ mod linux {
             self.probe(fuse_fd)
         }
 
-        pub(super) fn rollback_failed_direct_mount(&self, fuse_fd: Arc<OwnedFd>) {
+        pub(super) fn rollback_failed_mount(&self, fuse_fd: Arc<OwnedFd>) {
             let probe = self.probe(Some(fuse_fd.as_fd()));
             drop(fuse_fd);
             match probe {
+                #[cfg(feature = "unprivileged")]
+                MountProbe::StillOurs if self.unprivileged => match find_fusermount3() {
+                    Ok(helper) => unmount_unfinished(&helper, self.path.as_os_str()),
+                    Err(err) => warn!(
+                        path = %self.path.display(),
+                        %err,
+                        "unmount after an unfinished mount call failed"
+                    ),
+                },
                 MountProbe::StillOurs => {
                     // A lazy detach could also remove mounts below the verified mount.
                     if let Err(err) =
@@ -1356,7 +1367,7 @@ mod linux {
                     warn!(
                         path = %self.path.display(),
                         %reason,
-                        "skipping rollback unmount after failed direct setup; mount ownership could not be verified"
+                        "skipping rollback unmount after an unfinished mount call; mount ownership could not be verified"
                     );
                 }
             }
@@ -1577,8 +1588,8 @@ mod linux {
     }
 
     /// How long to wait for a mount table that stays unchanged during one read, once the mount
-    /// exists. Without its identity, nothing can unmount it later. The capture blocks the caller's
-    /// executor thread, so this must stay short.
+    /// exists. Without its identity, nothing can unmount it later. For a direct mount, the capture
+    /// blocks the caller's executor thread, so this must stay short.
     const MOUNTINFO_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
     /// Procfs path of the calling thread's `mountinfo`, or an error if it cannot be named safely.
