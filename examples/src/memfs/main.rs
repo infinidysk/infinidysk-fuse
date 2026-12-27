@@ -788,9 +788,10 @@ impl Filesystem for Fs {
                 mode: mode as mode_t,
             })));
 
-            let attr = entry.attr().await;
-
             dir.children.insert(name.to_os_string(), entry.clone());
+
+            // counts the names, so the new one has to be there
+            let attr = entry.attr().await;
 
             drop(dir);
 
@@ -1135,6 +1136,7 @@ mod tests {
         let (fs, req) = (Fs::default(), Request::default());
         let name = OsStr::new("file");
         let reply = fs.create(req, 1, name, 0o644, 0, 0).await.unwrap();
+        assert_eq!(reply.attr.nlink, 1);
         let inode = reply.attr.ino;
         fs.open(req, inode, 0).await.unwrap();
         fs.write(req, inode, 0, 0, b"12345", 0, 0).await.unwrap();
