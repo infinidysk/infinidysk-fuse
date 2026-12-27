@@ -126,8 +126,12 @@ impl MountOptions {
 
     /// set fuse filesystem `allow_root` mount option, default is disable.
     ///
-    /// FreeBSD does not support it: the mount fails with
-    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput).
+    /// The Linux and FreeBSD kernels do not support this option, so leave it off there. For the
+    /// errors that a mount returns, see [`raw::Session::mount`](crate::raw::Session::mount) and
+    /// [`path::Session::mount`](crate::path::Session::mount).
+    ///
+    /// [`allow_other`](Self::allow_other) is not a direct replacement: it gives access to all
+    /// users, not only to root.
     pub fn allow_root(&mut self, allow_root: bool) -> &mut Self {
         self.allow_root = allow_root;
 
