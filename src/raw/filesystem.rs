@@ -268,19 +268,28 @@ pub trait Filesystem {
         Err(libc::ENOSYS.into())
     }
 
-    /// Get an extended attribute. If `size` is too small, return `Err<ERANGE>`.
-    /// Otherwise, use [`ReplyXAttr::Data`] to send the attribute data, or
-    /// return an error.
+    /// Get an extended attribute.
     ///
-    /// On macOS, a read of `com.apple.ResourceFork` can start at a non-zero position. This method
-    /// does not get the position, so the session then replies `EINVAL` instead of the value. An
-    /// error from this method still reaches the kernel unchanged.
+    /// If `size` is 0, use [`ReplyXAttr::Size`] to return the length of the whole value in bytes.
+    /// Otherwise, use [`ReplyXAttr::Data`] to send the value, or return `ERANGE` if it does not fit
+    /// in `size` bytes. If the attribute does not exist, return `ENODATA` on Linux or `ENOATTR` on
+    /// macOS and FreeBSD.
+    ///
+    /// `position` is the byte offset in the attribute at which the read starts. It can be non-zero
+    /// only on macOS, for `com.apple.ResourceFork`.
+    ///
+    /// macOS reads `com.apple.ResourceFork` in parts, like a file. If you store it on macOS, also as
+    /// one of many names, do not ignore `position` and do not return `ERANGE`. If `size` is not 0,
+    /// send the bytes from `position` on, as many as fit in `size`, and no fewer before the end of
+    /// the value. At or past the end, send empty [`ReplyXAttr::Data`]. On other systems, this name
+    /// has no special rule.
     async fn getxattr(
         &self,
         req: Request,
         inode: Inode,
         name: &OsStr,
         size: u32,
+        position: u32,
     ) -> Result<ReplyXAttr> {
         Err(libc::ENOSYS.into())
     }

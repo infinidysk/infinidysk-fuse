@@ -5364,6 +5364,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             Some(index) => OsString::from_vec(data[..index].to_vec()),
         };
 
+        #[cfg(target_os = "macos")]
+        let position = getxattr_in.position;
+        #[cfg(not(target_os = "macos"))]
+        let position = 0;
+
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
@@ -5380,20 +5385,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             );
 
             let xattr = match fs
-                .getxattr(request, in_header.nodeid, &name, getxattr_in.size)
+                .getxattr(request, in_header.nodeid, &name, getxattr_in.size, position)
                 .await
             {
                 Err(err) => {
                     resp_sender.send_err(&request, err).await;
-                    return;
-                }
-
-                // `getxattr` does not get the position, so this value starts at offset 0. Refuse
-                // only now: on ENOTSUP, XNU reads the `._` file instead, at the right position.
-                // ENOSYS would turn off getxattr for the whole mount.
-                #[cfg(target_os = "macos")]
-                Ok(_) if getxattr_in.position != 0 => {
-                    resp_sender.send_err(&request, libc::EINVAL.into()).await;
                     return;
                 }
 

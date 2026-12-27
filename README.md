@@ -486,6 +486,17 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   Lists and `key=value` options in `custom_options`, such as
   `max_read=65536,intr`, now take effect. Before, only a single option without a
   value did. `max_read=0` is rejected.
+- **0.15**: `getxattr` in both layers has a new last argument, `position: u32`,
+  like `setxattr`. It is always 0 on Linux and FreeBSD. On macOS it can be
+  non-zero only for `com.apple.ResourceFork`, which macOS reads and writes in
+  parts. If you never store that attribute on macOS, add `_position: u32`. If
+  you do, for example because you store attributes of any name, use `position`
+  in both methods. In `getxattr` with a non-zero `size`, return the bytes of
+  this attribute from `position` on, as many as fit, and empty
+  `ReplyXAttr::Data` at or past the end. In `setxattr`, write `value` at
+  `position`. For all other attributes, and on other systems, a value that does
+  not fit in a non-zero `size` is still `ERANGE`. Before, `getxattr` did not get
+  the position, and `setxattr` always got 0.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.
