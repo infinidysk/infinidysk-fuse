@@ -68,7 +68,7 @@ impl Entry {
                         FileType::RegularFile,
                         file.mode,
                     ),
-                    nlink: 0,
+                    nlink: file.nlink,
                     uid: 0,
                     gid: 0,
                     rdev: 0,
@@ -131,6 +131,8 @@ struct Dir {
 struct File {
     content: BytesMut,
     mode: mode_t,
+    /// 1, or 0 when the name is gone and only open handles are left. There are no hard links.
+    nlink: u32,
 }
 
 #[derive(Debug)]
@@ -380,7 +382,9 @@ impl PathFilesystem for Fs {
                 return Err(Errno::new_is_dir());
             }
 
-            dir.children.remove(name);
+            if let Some(Entry::File(file)) = dir.children.remove(name) {
+                lock(&file).nlink = 0;
+            }
 
             Ok(())
         } else {
@@ -507,7 +511,9 @@ impl PathFilesystem for Fs {
         }
 
         if let Entry::Dir(dir) = parent_entry {
-            dir.children.insert(name.to_owned(), entry);
+            if let Some(Entry::File(replaced)) = dir.children.insert(name.to_owned(), entry) {
+                lock(&replaced).nlink = 0;
+            }
         } else {
             unreachable!()
         }
@@ -678,6 +684,7 @@ impl PathFilesystem for Fs {
             let file = Arc::new(Mutex::new(File {
                 content: Default::default(),
                 mode: mode as mode_t,
+                nlink: 1,
             }));
             let entry = Entry::File(file.clone());
             let attr = entry.attr();
@@ -989,5 +996,30 @@ mod tests {
 
         fs.release(req, None, second, 0, 0, false).await.unwrap();
         assert_eq!(file.strong_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_has_one_link_until_its_name_is_gone() {
+        let fs = Fs::new();
+        let req = Request::default();
+        let [root, a, b, path] = ["/", "a", "b", "/a"].map(OsStr::new);
+        // as `ftruncate` does, which also works without the name
+        let links = async |fh| {
+            let reply = fs.setattr(req, None, Some(fh), SetAttr::default()).await;
+            reply.unwrap().attr.nlink
+        };
+
+        let first = fs.create(req, root, a, 0o600, 0, 0).await.unwrap();
+        fs.open(req, path, 0).await.unwrap();
+        assert_eq!(first.attr.nlink, 1);
+        assert_eq!(fs.lookup(req, root, a).await.unwrap().attr.nlink, 1);
+        assert_eq!(links(first.fh).await, 1);
+
+        let second = fs.create(req, root, b, 0o600, 0, 0).await.unwrap();
+        fs.rename(req, root, b, root, a).await.unwrap();
+        assert_eq!([links(first.fh).await, links(second.fh).await], [0, 1]);
+
+        fs.unlink(req, root, a).await.unwrap();
+        assert_eq!(links(second.fh).await, 0);
     }
 }

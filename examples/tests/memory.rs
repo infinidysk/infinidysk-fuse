@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::panic;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -154,6 +154,8 @@ fn check_files(root: &Path) {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     let file = options.open(&path).unwrap();
+    // Before the write, because that makes the kernel drop the attributes of the CREATE reply.
+    assert_eq!(file.metadata().unwrap().nlink(), 1);
     file.write_all_at(b"new", 0).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"new");
 }
