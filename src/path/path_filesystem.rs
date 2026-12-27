@@ -207,6 +207,11 @@ pub trait PathFilesystem {
 
     /// get filesystem statistics.
     ///
+    /// `path` is `/` for the root, and also when the path is not known any more, for example because
+    /// the file or directory was removed while it was open. Return the statistics of the root in both
+    /// cases. A filesystem that spans several others cannot tell them apart, because the request has
+    /// no file handle.
+    ///
     /// The default returns [`ReplyStatFs::new`], which reports no blocks and no free space.
     /// Implement this if callers need real values.
     async fn statfs(&self, req: Request, path: &OsStr) -> Result<ReplyStatFs> {
