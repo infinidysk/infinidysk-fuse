@@ -926,18 +926,20 @@ fn is_freebsd_fuse_fstype(fstype: &[u8]) -> bool {
 
 /// Selects the single non-redacted FreeBSD FSID added at the mount path.
 ///
-/// FreeBSD `getfsstat` redacts `f_fsid` to `[0, 0]` for unprivileged users (`PRIV_VFS_GENERATION`).
+/// On FreeBSD 15.0, and on 14.3 and older, `getfsstat` redacts `f_fsid` to `[0, 0]` for everyone
+/// except root outside a jail. FreeBSD 14.4, 15.1 and newer (freebsd-src d4f25d0c7957) show the
+/// FSID of our mount, except in a jail with `enforce_statfs` above 1, where the kernel also refuses
+/// to mount.
 /// Accepting `[0, 0]` would make `unmount("FSID:0:0", MNT_BYFSID)` fail with `ENOENT` and look
 /// like a confirmed external unmount while the mount remains attached.
-// ponytail: FreeBSD unprivileged users (`vfs.usermount=1`) receive redacted `[0, 0]` FSIDs from
-// `getfsstat` and fail closed to `Unknown`; restoring verified non-root cleanup on FreeBSD needs a
-// privileged helper or kernel API that exposes a mount-instance identifier without `PRIV_VFS_GENERATION`.
+// ponytail: a mount with a redacted FSID fails closed to `UnknownOwnership`. For a verified
+// unmount, use FreeBSD 14.4, 15.1 or newer.
 #[cfg(any(target_os = "freebsd", test))]
 fn select_freebsd_fsid(before: &[[i32; 2]], after: &[[i32; 2]]) -> Result<[i32; 2], &'static str> {
     let fsid =
         diff_unique_fsid(before, after).ok_or("cannot uniquely identify FreeBSD mount fsid")?;
     if fsid == [0, 0] {
-        return Err("FreeBSD getfsstat returned redacted fsid [0, 0] for unprivileged user");
+        return Err("FreeBSD getfsstat returned redacted fsid [0, 0]");
     }
     Ok(fsid)
 }

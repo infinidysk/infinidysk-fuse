@@ -2146,7 +2146,7 @@ impl SessionOwner {
 
         // Dispatch already exited. Distinguish three cases when ownership could not be verified:
         // 1. Kernel sent `FUSE_DESTROY` and the session ended cleanly (FreeBSD/macOS external
-        //    unmount past `vflush`, including non-root FreeBSD mounts whose FSID was redacted):
+        //    unmount past `vflush`, including FreeBSD mounts whose FSID was redacted):
         //    confirm teardown without issuing another unmount.
         // 2. Clean external disconnect without `FUSE_DESTROY` (Linux < 6.8) during automatic
         //    cleanup for `handle.await`, and the mount table does not show our mount any more:
@@ -2504,8 +2504,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     /// mount the filesystem without root permission. This function will block
     /// until the filesystem is unmounted.
     // On FreeBSD, no special interface is required to mount unprivileged.
-    // If vfs.usermount=1 and the user has access to the mountpoint, it will
-    // just work.
+    // Without root, it needs vfs.usermount=1 and a mount point that the user
+    // owns, and does not work in a jail. The README lists the releases on
+    // which unmount works.
     #[cfg(all(target_os = "freebsd", feature = "unprivileged"))]
     pub async fn mount_with_unprivileged<P: AsRef<Path>>(
         self,
