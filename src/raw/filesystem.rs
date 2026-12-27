@@ -454,7 +454,7 @@ pub trait Filesystem {
         Err(libc::ENOSYS.into())
     }
 
-    /// receive notify reply from kernel.
+    /// receive notify reply from kernel. The kernel expects no reply, so an error is only logged.
     async fn notify_reply(
         &self,
         req: Request,

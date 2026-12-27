@@ -274,6 +274,17 @@ impl Filesystem for TestFs {
         }
     }
 
+    async fn notify_reply(
+        &self,
+        _req: Request,
+        _inode: Inode,
+        _offset: u64,
+        _data: bytes::Bytes,
+    ) -> Result<()> {
+        self.record("notify_reply");
+        Err(libc::ENOSYS.into())
+    }
+
     async fn batch_forget(&self, _req: Request, inodes: &[(Inode, u64)]) {
         self.batch_forgets
             .lock()
@@ -5071,6 +5082,25 @@ async fn batch_forget_ignores_malformed_frames_and_continues() {
     );
 
     harness.finish().await;
+}
+
+#[tokio::test]
+async fn failed_notify_reply_callback_sends_no_reply() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    let body = [0; size_of::<fuse_notify_retrieve_in>()];
+    harness.send(fuse_opcode::FUSE_NOTIFY_REPLY as u32, 2, HELLO, &body);
+
+    drop(harness.kernel.requests);
+    timeout(WAIT, harness.session)
+        .await
+        .expect("session ends within the timeout")
+        .expect("session task does not panic")
+        .expect("session ends without an error");
+    assert_eq!(harness.fs.events(), ["notify_reply", "destroy"]);
+    let extra = harness.kernel.replies.try_recv();
+    assert!(extra.is_err(), "NOTIFY_REPLY has no reply, got: {extra:?}");
 }
 
 #[test]
