@@ -124,13 +124,12 @@ impl MountOptions {
 
     /// set fuse filesystem `allow_root` mount option, default is disable.
     ///
-    /// Linux does not have this option. Mounting fails there with
-    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) when it is enabled. To restrict access
-    /// through the mount path to one user and root, create a directory owned by that user with mode
-    /// `0700`, and mount on a directory inside it with [`allow_other`](Self::allow_other). The mode
-    /// of the mount point itself does not protect the files, because the mount hides it. A bind
-    /// mount outside the private directory bypasses that directory. Without root, `fusermount3`
-    /// accepts `allow_other` only with `user_allow_other` in `/etc/fuse.conf`.
+    /// The Linux and FreeBSD kernels do not support this option, so leave it off there. For the
+    /// errors that a mount returns, see [`raw::Session::mount`](crate::raw::Session::mount) and
+    /// [`path::Session::mount`](crate::path::Session::mount).
+    ///
+    /// [`allow_other`](Self::allow_other) is not a direct replacement: it gives access to all
+    /// users, not only to root.
     pub fn allow_root(&mut self, allow_root: bool) -> &mut Self {
         self.allow_root = allow_root;
 
@@ -138,6 +137,13 @@ impl MountOptions {
     }
 
     /// set fuse filesystem `allow_other` mount option, default is disable.
+    ///
+    /// Linux does not have [`allow_root`](Self::allow_root). To restrict access through the mount
+    /// path to one user and root there, create a directory owned by that user with mode `0700`, and
+    /// mount on a directory inside it with `allow_other`. The mode of the mount point itself does
+    /// not protect the files, because the mount hides it. A bind mount outside the private directory
+    /// bypasses that directory. Without root, `fusermount3` accepts `allow_other` only with
+    /// `user_allow_other` in `/etc/fuse.conf`.
     pub fn allow_other(&mut self, allow_other: bool) -> &mut Self {
         self.allow_other = allow_other;
 
