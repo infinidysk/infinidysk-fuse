@@ -124,12 +124,16 @@ pub struct SetAttr {
     pub atime: Option<Timestamp>,
     /// set file or directory mtime.
     pub mtime: Option<Timestamp>,
-    /// set file or directory ctime.
+    /// set file or directory ctime. On macOS, a request with a change time fills both this and
+    /// `chgtime`.
     pub ctime: Option<Timestamp>,
+    /// set file or directory creation time.
     #[cfg(target_os = "macos")]
     pub crtime: Option<Timestamp>,
+    /// set file or directory change time.
     #[cfg(target_os = "macos")]
     pub chgtime: Option<Timestamp>,
+    /// set file or directory backup time.
     #[cfg(target_os = "macos")]
     pub bkuptime: Option<Timestamp>,
     #[cfg(target_os = "macos")]
@@ -190,17 +194,20 @@ impl From<&fuse_setattr_in> for SetAttr {
 
         #[cfg(target_os = "macos")]
         if setattr_in.valid & FATTR_CRTIME > 0 {
-            set_attr.ctime = fsai2ts!(setattr_in.crtime, setattr_in.crtimensec);
+            set_attr.crtime = fsai2ts!(setattr_in.crtime, setattr_in.crtimensec);
         }
 
         #[cfg(target_os = "macos")]
         if setattr_in.valid & FATTR_CHGTIME > 0 {
-            set_attr.ctime = fsai2ts!(setattr_in.chgtime, setattr_in.chgtimensec);
+            set_attr.chgtime = fsai2ts!(setattr_in.chgtime, setattr_in.chgtimensec);
+            // macFUSE sends the change time with this bit, not with `FATTR_CTIME`. Copy it for
+            // backends that read `ctime`, as macFUSE's own libfuse does (`fuse_kernel.h` 7.45).
+            set_attr.ctime = set_attr.chgtime;
         }
 
         #[cfg(target_os = "macos")]
         if setattr_in.valid & FATTR_BKUPTIME > 0 {
-            set_attr.ctime = fsai2ts!(setattr_in.bkuptime, setattr_in.bkuptimensec);
+            set_attr.bkuptime = fsai2ts!(setattr_in.bkuptime, setattr_in.bkuptimensec);
         }
 
         #[cfg(target_os = "macos")]
@@ -297,5 +304,35 @@ mod tests {
         ] {
             assert_eq!(Timestamp::from(time), Timestamp::new(sec, nsec));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_setattr_times_reach_their_own_fields() {
+        use zerocopy::FromZeros;
+
+        let mut setattr_in = fuse_setattr_in::new_zeroed();
+        (setattr_in.crtime, setattr_in.crtimensec) = (1, 10);
+        (setattr_in.chgtime, setattr_in.chgtimensec) = (2, 20);
+        (setattr_in.bkuptime, setattr_in.bkuptimensec) = (3, 30);
+
+        setattr_in.valid = FATTR_CRTIME | FATTR_CHGTIME | FATTR_BKUPTIME;
+        let all = SetAttr {
+            ctime: Some(Timestamp::new(2, 20)),
+            crtime: Some(Timestamp::new(1, 10)),
+            chgtime: Some(Timestamp::new(2, 20)),
+            bkuptime: Some(Timestamp::new(3, 30)),
+            ..SetAttr::default()
+        };
+        assert_eq!(SetAttr::from(&setattr_in), all);
+
+        // Without a change time, `ctime` stays empty.
+        setattr_in.valid = FATTR_CRTIME | FATTR_BKUPTIME;
+        let without_change_time = SetAttr {
+            ctime: None,
+            chgtime: None,
+            ..all
+        };
+        assert_eq!(SetAttr::from(&setattr_in), without_change_time);
     }
 }
