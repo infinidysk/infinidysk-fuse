@@ -6150,8 +6150,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         data: &[u8],
         fs: &Arc<FS>,
     ) {
-        let resp_sender = self.response_sender().clone();
-
         let (notify_retrieve_in, data) = match fuse_notify_retrieve_in::read_from_prefix(data) {
             Err(err) => {
                 error!(
@@ -6159,7 +6157,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     err, request.unique
                 );
 
-                // TODO need to reply or not?
+                // no need to reply
                 return;
             }
 
@@ -6172,7 +6170,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 request.unique
             );
 
-            // TODO need to reply or not?
+            // no need to reply
             return;
         }
 
@@ -6196,7 +6194,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 )
                 .await
             {
-                resp_sender.send_err(&request, err).await;
+                // The kernel ended this request when the session read it. The `retrieve` caller
+                // chose its number, so a reply could fail an unrelated request.
+                warn!(
+                    %err,
+                    unique = request.unique,
+                    nodeid = in_header.nodeid,
+                    "notify_reply failed"
+                );
             }
         });
     }
