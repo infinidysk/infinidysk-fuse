@@ -29,7 +29,7 @@ The crate is imported as `infinidysk_fuse`.
 | `tokio-runtime` | Drive IO and tasks with [tokio](https://docs.rs/tokio). Mounting requires an active Tokio runtime with its I/O driver enabled (`enable_io()` or `enable_all()`). |
 | `async-io-runtime` | Drive IO and tasks with [async-io](https://docs.rs/async-io) and [async-global-executor](https://docs.rs/async-global-executor). |
 | `unprivileged` | Enable `Session::mount_with_unprivileged` (mounts through `fusermount3` on Linux, delegates to `mount` on FreeBSD, and enables it on `path::Session` on macOS). |
-| `file-lock` | Enable POSIX file locks (`FUSE_POSIX_LOCKS`) and add required `getlk` and `setlk` methods to the filesystem traits. |
+| `file-lock` | Let the filesystem handle POSIX file locks (`FUSE_POSIX_LOCKS`), and add required `getlk` and `setlk` methods to the filesystem traits. On Linux, if one of these returns `ENOSYS`, the `fcntl` caller gets that error, not a local kernel lock. `MountOptions::posix_locks(false)` (Linux) leaves the POSIX locks of a mount to the kernel. |
 
 The two runtime features are mutually exclusive. The crate does not build
 with neither or both.

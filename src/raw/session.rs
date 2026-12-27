@@ -3558,7 +3558,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         }
 
         #[cfg(feature = "file-lock")]
-        if init_in.flags & FUSE_POSIX_LOCKS > 0 {
+        if init_in.flags & FUSE_POSIX_LOCKS > 0 && !self.mount_options.local_posix_locks {
             debug!("enable FUSE_POSIX_LOCKS");
 
             reply_flags |= FUSE_POSIX_LOCKS;

@@ -57,6 +57,8 @@ pub struct MountOptions {
     pub(crate) export_support: bool,
     pub(crate) posix_acl: bool,
     pub(crate) cache_symlinks: bool,
+    #[cfg(feature = "file-lock")]
+    pub(crate) local_posix_locks: bool,
     #[cfg(target_os = "linux")]
     pub(crate) explicit_inval_data: bool,
     #[cfg(target_os = "macos")]
@@ -391,6 +393,21 @@ impl MountOptions {
     /// symlink targets do not change, or invalidate them with the notify API when they do.
     pub fn cache_symlinks(&mut self, cache_symlinks: bool) -> &mut Self {
         self.cache_symlinks = cache_symlinks;
+
+        self
+    }
+
+    /// negotiate `FUSE_POSIX_LOCKS`, default is enable.
+    ///
+    /// When enabled, the kernel sends the POSIX lock requests of `fcntl` to `getlk` and `setlk`. It
+    /// does not fall back to its own locks: if the filesystem replies with `ENOSYS`, the caller gets
+    /// that error.
+    ///
+    /// Disable it if the filesystem does not implement locks. The kernel then handles them itself, as
+    /// it does without the `file-lock` feature, and does not call `getlk` or `setlk`.
+    #[cfg(all(target_os = "linux", feature = "file-lock"))]
+    pub fn posix_locks(&mut self, posix_locks: bool) -> &mut Self {
+        self.local_posix_locks = !posix_locks;
 
         self
     }

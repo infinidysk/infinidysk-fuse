@@ -362,6 +362,9 @@ pub trait PathFilesystem {
     /// # Notes:
     ///
     /// this is supported on enable **`file-lock`** feature.
+    ///
+    /// On Linux, if this returns `ENOSYS`, the `fcntl` caller gets that error: the kernel does not
+    /// use its own locks instead. To get those, turn off `MountOptions::posix_locks`.
     #[allow(clippy::too_many_arguments)]
     async fn getlk(
         &self,
@@ -381,6 +384,9 @@ pub trait PathFilesystem {
     /// # Notes:
     ///
     /// this is supported on enable **`file-lock`** feature.
+    ///
+    /// On Linux, if this returns `ENOSYS`, the `fcntl` caller gets that error: the kernel does not
+    /// use its own locks instead. To get those, turn off `MountOptions::posix_locks`.
     #[allow(clippy::too_many_arguments)]
     async fn setlk(
         &self,
