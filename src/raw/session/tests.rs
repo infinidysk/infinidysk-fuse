@@ -809,6 +809,18 @@ async fn init_negotiates_each_opted_in_capability() {
     assert_eq!(flags & opt_in_flags(), 0);
 }
 
+#[cfg(all(target_os = "linux", feature = "file-lock"))]
+#[tokio::test]
+async fn init_negotiates_posix_locks_unless_the_options_decline_them() {
+    let flags = negotiated_flags(MountOptions::default(), FUSE_POSIX_LOCKS).await;
+    assert_eq!(flags & FUSE_POSIX_LOCKS, FUSE_POSIX_LOCKS);
+
+    let mut options = MountOptions::default();
+    options.posix_locks(false);
+    let flags = negotiated_flags(options, FUSE_POSIX_LOCKS).await;
+    assert_eq!(flags & FUSE_POSIX_LOCKS, 0);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn init_replies_with_one_page_cache_mode() {
