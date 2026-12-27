@@ -117,12 +117,12 @@ filesystem, so all default to off on `MountOptions`:
 | `atomic_o_trunc` | `FUSE_ATOMIC_O_TRUNC` | Truncate in `open` when flags contain `O_TRUNC` instead of expecting a separate `setattr(size = 0)`. |
 | `export_support` | `FUSE_EXPORT_SUPPORT` | Answer `lookup` of `.` and `..` and of inodes not handed out in this mount. Raw layer only; the path layer rejects it with `InvalidInput`. |
 | `posix_acl` | `FUSE_POSIX_ACL` | Store and return `system.posix_acl_*` extended attributes. On Linux the kernel also enables `default_permissions` checking. `default_permissions(true)` alone does not enable this capability. |
-| `cache_symlinks` | `FUSE_CACHE_SYMLINKS` | Keep symlink targets stable, or invalidate them through `Notify`. |
+| `cache_symlinks` | `FUSE_CACHE_SYMLINKS` | Keep symlink targets stable, or invalidate them through `Notify`. No effect on macOS. |
 | `explicit_inval_data` (Linux) | `FUSE_EXPLICIT_INVAL_DATA` | Replaces the automatic page-cache checks (`FUSE_AUTO_INVAL_DATA`). Call `Notify::invalid_inode` when file content changes other than through the mount, and do not let the kernel cache listings of directories that change. See the method docs. |
 | `case_insensitive` (macOS) | `FUSE_CASE_INSENSITIVE` | Match names in `lookup` without regard to case. |
 | `write_back` | `FUSE_WRITEBACK_CACHE` | Enable the kernel writeback cache for buffered writes. When `write_flags` contains `FUSE_WRITE_CACHE`, the file handle may be guessed. |
 | `no_open_support` | `FUSE_NO_OPEN_SUPPORT` | Allow zero-message file opens when the kernel supports it. |
-| `no_open_dir_support` | `FUSE_NO_OPENDIR_SUPPORT` | Allow zero-message directory opens when the kernel supports it. |
+| `no_open_dir_support` | `FUSE_NO_OPENDIR_SUPPORT` | Allow zero-message directory opens when the kernel supports it. No effect on macOS. |
 | `dont_mask` | `FUSE_DONT_MASK` | When negotiated, the filesystem has to apply the `umask` argument of `mknod`, `mkdir` and `create`, or the default ACL of the parent directory. |
 | `handle_killpriv` | `FUSE_HANDLE_KILLPRIV` | Clear `suid`/`sgid`/capabilities in the filesystem on write, chown, and truncate. |
 

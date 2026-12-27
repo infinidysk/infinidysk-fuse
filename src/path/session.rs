@@ -34,12 +34,22 @@ impl Session {
     #[cfg(feature = "unprivileged")]
     /// mount the filesystem without root permission.
     ///
+    /// On Linux, dropping this future starts a best-effort unmount in the background, if the process
+    /// keeps running. Nothing reports the result. Until it is done, another mount at the same path
+    /// can fail or stay behind. To use the path again, let this call finish and unmount the handle.
+    ///
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
     /// [`MountOptions::export_support`] is enabled, which the path layer does not support, or, on
     /// Linux, when [`MountOptions::custom_options`] includes the `auto_unmount` option, which is not
     /// supported.
+    ///
+    /// # Panics
+    ///
+    /// With `tokio-runtime`, panics if called outside a Tokio runtime or on a Tokio runtime built
+    /// without its I/O driver enabled (`enable_io` / `enable_all`). On Linux, this check runs
+    /// before creating the mount.
     pub async fn mount_with_unprivileged<P, FS>(
         self,
         fs: FS,
