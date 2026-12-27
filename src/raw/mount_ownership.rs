@@ -153,6 +153,18 @@ impl MountTarget {
         }
     }
 
+    /// The Linux connection id, if the mount was identified.
+    pub(crate) fn connection_id(&self) -> Option<u32> {
+        match self {
+            #[cfg(target_os = "linux")]
+            MountTarget::Os(os) => os.inner.connection_id(),
+            #[cfg(not(target_os = "linux"))]
+            MountTarget::Os(_) => None,
+            #[cfg(test)]
+            MountTarget::Mock(_) => None,
+        }
+    }
+
     /// Asynchronously waits up to `limit` for macOS mount identity capture to finish.
     #[cfg(target_os = "macos")]
     pub(crate) async fn wait_for_capture(&self, limit: Duration) {
@@ -1272,6 +1284,12 @@ mod linux {
 
         pub(super) fn needs_live_connection(&self) -> bool {
             self.identity.is_some_and(|id| id.unique_mount_id.is_none())
+        }
+
+        /// Linux names a connection after its device number (`fuse_ctl_add_conn` in
+        /// `fs/fuse/control.c`, v6.18). That is the minor, because capture requires major 0.
+        pub(super) fn connection_id(&self) -> Option<u32> {
+            self.identity.map(|id| id.stat.dev.1)
         }
 
         fn probe(&self, fuse_fd: Option<BorrowedFd<'_>>) -> MountProbe {
