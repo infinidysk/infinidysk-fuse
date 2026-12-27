@@ -12,14 +12,14 @@
 use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::io::Read;
-use std::io::{self, IoSliceMut};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::io::{self, IoSliceMut, Read};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
+use std::process::{Command, ExitStatus};
 
 use nix::sys::socket::{self, AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockType};
 
@@ -171,7 +171,7 @@ pub(super) fn unmount_after_failed_handoff(fusermount: &std::path::Path, mount_p
 const MAX_FDS: usize = 253;
 
 /// Blocks until the helper sends exactly one descriptor on `sock`, and returns it close-on-exec.
-pub(super) fn recv_fd(sock: OwnedFd) -> io::Result<OwnedFd> {
+pub(super) fn recv_fd(sock: impl AsFd) -> io::Result<OwnedFd> {
     // The helper sends one byte with the descriptor. Receiving into a non-empty buffer makes
     // a stream socket (macOS) wait for that byte instead of returning at once; it returns empty
     // when the helper exits without sending.
@@ -185,7 +185,12 @@ pub(super) fn recv_fd(sock: OwnedFd) -> io::Result<OwnedFd> {
     #[cfg(not(target_os = "linux"))]
     let flags = MsgFlags::empty();
 
-    let msg = socket::recvmsg::<()>(sock.as_raw_fd(), &mut bufs, Some(&mut cmsg_buf), flags)?;
+    let msg = socket::recvmsg::<()>(
+        sock.as_fd().as_raw_fd(),
+        &mut bufs,
+        Some(&mut cmsg_buf),
+        flags,
+    )?;
 
     let mut received = Vec::new();
     // `cmsgs` fails when the control data was truncated (`MSG_CTRUNC`).
@@ -218,6 +223,41 @@ pub(super) fn recv_fd(sock: OwnedFd) -> io::Result<OwnedFd> {
     set_cloexec(&fd)?;
 
     Ok(fd)
+}
+
+/// The result of `mount_macfuse` once it exited. `sock` is our end, if it received the descriptor.
+///
+/// With `_FUSE_COMMVERS=2` the helper sends the descriptor, calls `mount(2)`, and then sends 0 or
+/// the errno as 4 bytes (macFUSE 5.4.0; `fuse_mount_core_wait` in macfuse/library reads them).
+/// Keep our end open until the helper exits: without it, SIGPIPE kills the helper after the mount
+/// is attached, and the failed helper makes every unmount fail.
+#[cfg(target_os = "macos")]
+pub(super) fn helper_outcome(exit: ExitStatus, sock: Option<OwnedFd>) -> io::Result<()> {
+    match sock.and_then(mount_status) {
+        // No raw errno: `unmount` returns this error, and a raw `EBUSY` there means "try again".
+        Some(errno) if errno != 0 => {
+            let err = io::Error::from_raw_os_error(errno);
+            Err(io::Error::new(
+                err.kind(),
+                format!("mount_macfuse failed to mount: {err}"),
+            ))
+        }
+        _ if exit.success() => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "mount_macfuse exited with {exit}"
+        ))),
+    }
+}
+
+/// The mount status that the helper sent before it exited, if any.
+#[cfg(target_os = "macos")]
+fn mount_status(sock: OwnedFd) -> Option<i32> {
+    let mut sock = UnixStream::from(sock);
+    let mut status = [0; 4];
+    // A child of the helper can still hold the other end, so do not wait for more.
+    sock.set_nonblocking(true).ok()?;
+    sock.read_exact(&mut status).ok()?;
+    Some(i32::from_ne_bytes(status))
 }
 
 #[cfg(not(target_os = "linux"))]

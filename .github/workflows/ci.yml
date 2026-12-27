@@ -28,6 +28,9 @@ jobs:
       - name: Clippy (async-io-runtime)
         run: cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
 
+      - name: Clippy (examples)
+        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+
       - name: Test (tokio-runtime)
         run: cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
 
@@ -87,6 +90,13 @@ jobs:
           set -o pipefail
           cargo test --locked -p infinidysk-fuse --test raw_reader_progress --test raw_shutdown_hang --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-asyncio.log
+
+      - name: Mounted tests (examples)
+        run: |
+          set -o pipefail
+          cargo test --locked -p infinidysk-fuse-examples --test memory -- --ignored 2>&1 | tee mounted-examples.log
+          grep -q '^test memfs \.\.\. ok' mounted-examples.log
+          grep -q '^test path_memfs \.\.\. ok' mounted-examples.log
 
       # `without_unique_mount_ids` filters two system calls, which would take the setuid right of
       # fusermount3. `unmount_lazy_spares` makes other mounts.
@@ -148,6 +158,9 @@ jobs:
       - name: Clippy (async-io-runtime)
         run: cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
 
+      - name: Clippy (examples)
+        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+
       - name: Test (tokio-runtime)
         run: cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
 
@@ -182,6 +195,7 @@ jobs:
             rustup component add clippy
             cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
             cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+            cargo clippy --locked -p infinidysk-fuse-examples --all-targets
             cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
             cargo test --locked -p infinidysk-fuse --lib --features=async-io-runtime,file-lock,unprivileged
             cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=tokio-runtime

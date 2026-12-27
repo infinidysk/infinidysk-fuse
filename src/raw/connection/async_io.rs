@@ -15,6 +15,8 @@ use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "freebsd")]
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
@@ -132,12 +134,13 @@ impl FuseConnection {
 
     #[cfg(target_os = "macos")]
     pub async fn new_with_unprivileged(
+        helper: &Path,
         mount_options: MountOptions,
         mount_path: impl AsRef<Path>,
         unmount_notify: Arc<Notify>,
     ) -> io::Result<Self> {
         let connection =
-            BlockFuseConnection::new_with_unprivileged(mount_options, mount_path).await?;
+            BlockFuseConnection::new_with_unprivileged(helper, mount_options, mount_path).await?;
 
         Ok(Self {
             unmount_notify,
@@ -303,22 +306,19 @@ impl BlockFuseConnection {
     }
 
     async fn new_with_unprivileged(
+        helper: &Path,
         mount_options: MountOptions,
         mount_path: impl AsRef<Path>,
     ) -> io::Result<Self> {
-        use crate::find_macfuse_mount;
-
         let args = mount_options.build(mount_path.as_ref())?;
 
         debug!(?args, "mount options");
 
         let (helper_end, our_end) = handoff::comm_pair(SockType::Stream)?;
 
-        let binary_path = find_macfuse_mount()?;
-
         let exec_path = env::current_exe()?;
 
-        let mut command = std::process::Command::new(binary_path);
+        let mut command = std::process::Command::new(helper);
         command
             .env("_FUSE_CALL_BY_LIB", "1")
             .env("_FUSE_COMMVERS", "2")
@@ -327,28 +327,30 @@ impl BlockFuseConnection {
         let mut child = handoff::spawn_helper(command, helper_end, |command| {
             Command::from(command).spawn()
         })?;
+
+        let (received, our_end) = async_global_executor::spawn_blocking(move || {
+            debug!("wait_thread start");
+            (handoff::recv_fd(&our_end), our_end)
+        })
+        .await;
+
         let helper_done = Arc::new(Slot::default());
         let helper_slot = helper_done.clone();
+        // After a failed receive our end closes here. A descriptor that arrives late would stay in
+        // the socket, and `mount(2)` would wait for an answer to FUSE_INIT that nobody sends.
+        let status_sock = received.is_ok().then_some(our_end);
         // mount_macfuse blocks until fuse init is done, so we can not join it in the current function
         async_global_executor::spawn(async move {
             debug!("mount_thread start");
             let outcome = match child.status().await {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(io::Error::other(format!(
-                    "mount_macfuse exited with {status}"
-                ))),
+                Ok(exit) => handoff::helper_outcome(exit, status_sock),
                 Err(err) => Err(err),
             };
             helper_slot.put(outcome);
         })
         .detach();
 
-        let fd = match async_global_executor::spawn_blocking(move || {
-            debug!("wait_thread start");
-            handoff::recv_fd(our_end)
-        })
-        .await
-        {
+        let fd = match received {
             Ok(fd) => fd,
             Err(recv_err) => {
                 return Err(combine_macos_handoff_error(recv_err, &helper_done).await);
@@ -420,7 +422,13 @@ impl NonBlockFuseConnection {
     fn new() -> io::Result<Self> {
         const DEV_FUSE: &str = "/dev/fuse";
 
-        let file = OpenOptions::new().write(true).read(true).open(DEV_FUSE)?;
+        // `Async::new` cannot set `O_NONBLOCK` later: `/dev/fuse` has no `d_ioctl`, so `F_SETFL`
+        // fails with ENODEV when it changes that flag.
+        let file = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(DEV_FUSE)?;
 
         Ok(Self {
             fd: Async::new(Arc::new(file.into()))?,

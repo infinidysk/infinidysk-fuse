@@ -207,8 +207,11 @@ pub trait Filesystem {
     }
 
     /// get filesystem statistics.
+    ///
+    /// The default returns [`ReplyStatFs::new`], which reports no blocks and no free space.
+    /// Implement this if callers need real values.
     async fn statfs(&self, req: Request, inode: Inode) -> Result<ReplyStatFs> {
-        Err(libc::ENOSYS.into())
+        Ok(ReplyStatFs::new())
     }
 
     /// release an open file. Release is called when there are no more references to an open file:
@@ -505,9 +508,12 @@ pub trait Filesystem {
     ///
     /// A filesystem that counts a lookup when it yields an entry must therefore undo:
     ///
-    /// - after an error, all counts of this reply;
+    /// - after an error or a panic of the stream, or if the stream is dropped while it waits, the
+    ///   counts of all entries that it yielded for this reply;
     /// - otherwise, if the stream is dropped before it returned `None`, the count of the last
     ///   yielded entry, if that entry has one.
+    ///
+    /// [`ReplyDirectoryPlus::on_unsent`] does this for you.
     ///
     /// Do not wait for the drop to count the entries. The stream is dropped after the reply is
     /// sent, and by then the kernel may already have forgotten them.

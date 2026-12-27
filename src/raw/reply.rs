@@ -1,10 +1,12 @@
 //! reply structures.
 use std::ffi::OsString;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream::Stream;
+use futures_util::stream::{self, Stream};
 
 use crate::helper::mode_from_kind_and_perm;
 use crate::raw::abi::{
@@ -13,7 +15,7 @@ use crate::raw::abi::{
 };
 #[cfg(feature = "file-lock")]
 use crate::raw::abi::{fuse_file_lock, fuse_lk_out};
-use crate::{FileType, Result, Timestamp};
+use crate::{FileType, Inode, Result, Timestamp};
 
 /// file attributes
 #[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]
@@ -619,6 +621,13 @@ pub struct DirectoryEntryPlus {
     pub attr_ttl: Duration,
 }
 
+impl DirectoryEntryPlus {
+    /// Whether the kernel counts a lookup of `attr.ino` for this entry.
+    fn counts_as_lookup(&self) -> bool {
+        self.attr.ino != 0 && self.name != "." && self.name != ".."
+    }
+}
+
 #[non_exhaustive]
 /// the readdirplus reply.
 pub struct ReplyDirectoryPlus<S: Stream<Item = Result<DirectoryEntryPlus>>> {
@@ -629,6 +638,159 @@ impl<S: Stream<Item = Result<DirectoryEntryPlus>>> ReplyDirectoryPlus<S> {
     /// Create a new `ReplyDirectoryPlus` from a stream of entries.
     pub const fn new(entries: S) -> Self {
         Self { entries }
+    }
+
+    /// Call `undo` with the inodes of the entries that the session took from the stream but left
+    /// out of the reply, so that the filesystem can give their lookup counts back.
+    ///
+    /// [`Filesystem::readdirplus`][crate::raw::Filesystem::readdirplus] explains which entries
+    /// count as a lookup, and when the session leaves entries out. `undo` gets the `attr.ino` of:
+    ///
+    /// - the last entry, if it did not fit in the reply;
+    /// - all entries of this reply, if the stream yields an error, if it panics when it is polled,
+    ///   or if the session cancels the request while the stream waits.
+    ///
+    /// Entries that do not count as a lookup are not in the list. An inode is in the list once for
+    /// each count, so it can be there twice if it has two names.
+    ///
+    /// # How to use it
+    ///
+    /// - Count the lookup in the stream, as the last step before it yields the entry. The list has
+    ///   only yielded entries. A count is left over if the stream takes it and then fails, panics
+    ///   or is cancelled before it yields the entry, or if the filesystem counts entries that the
+    ///   session never asks for. If a `forget` can remove an inode from the filesystem, get the
+    ///   inode number and count the lookup under the same lock.
+    /// - Call `on_unsent` last and return its result. Another adapter on top of it, such as `take`,
+    ///   can end the stream without telling it. Then it takes a sent entry for an unsent one.
+    /// - `undo` runs when the stream is dropped, at most once, and not at all if the list is empty.
+    ///   The reply can already be sent by then. So use it only to give counts back, not to take
+    ///   them.
+    /// - Keep `undo` short, and do not let it panic. It runs in a destructor, also while a panic
+    ///   unwinds, and a second panic aborts the process. If the counts are behind an async lock,
+    ///   move the `Vec` into a task. At shutdown, that task may not run to its end.
+    ///
+    /// `on_unsent` only knows what the session put in the reply. The counts of these entries can be
+    /// left over if the request is cancelled while the reply is written, if the write fails, or if
+    /// the kernel does not process the reply.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::sync::{Mutex, PoisonError};
+    ///
+    /// use futures_util::stream::{self, Stream};
+    /// use infinidysk_fuse::raw::prelude::*;
+    /// use infinidysk_fuse::{Inode, Result};
+    ///
+    /// /// The end of a `readdirplus` in a filesystem with fixed inode numbers.
+    /// fn count_and_reply<'a>(
+    ///     lookups: &'a Mutex<HashMap<Inode, u64>>,
+    ///     entries: Vec<DirectoryEntryPlus>,
+    /// ) -> ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>> + Send + 'a> {
+    ///     let lookups = move || lookups.lock().unwrap_or_else(PoisonError::into_inner);
+    ///
+    ///     let entries = stream::iter(entries.into_iter().map(move |entry| {
+    ///         // the kernel does not count a lookup for the others
+    ///         if entry.attr.ino != 0 && entry.name != "." && entry.name != ".." {
+    ///             *lookups().entry(entry.attr.ino).or_insert(0) += 1;
+    ///         }
+    ///         Ok(entry)
+    ///     }));
+    ///
+    ///     ReplyDirectoryPlus::new(entries).on_unsent(move |inodes| {
+    ///         let mut lookups = lookups();
+    ///         for inode in inodes {
+    ///             // like a `forget` of one lookup
+    ///             if let Some(count) = lookups.get_mut(&inode) {
+    ///                 *count -= 1;
+    ///                 if *count == 0 {
+    ///                     lookups.remove(&inode);
+    ///                 }
+    ///             }
+    ///         }
+    ///     })
+    /// }
+    /// ```
+    #[must_use]
+    pub fn on_unsent<F>(
+        self,
+        undo: F,
+    ) -> ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>>>
+    where
+        F: FnOnce(Vec<Inode>),
+    {
+        let mut listing = Listing {
+            entries: Box::pin(self.entries),
+            unsent: Unsent {
+                taken: Vec::new(),
+                sent: 0,
+                undo: Some(undo),
+            },
+        };
+
+        // The method call moves the whole `Listing` into the closure, not its two fields, whose
+        // drop order would then not be fixed.
+        ReplyDirectoryPlus::new(stream::poll_fn(move |cx| listing.poll_next(cx)))
+    }
+}
+
+/// The stream behind [`ReplyDirectoryPlus::on_unsent`].
+struct Listing<S, F: FnOnce(Vec<Inode>)> {
+    // Dropped first, so `undo` can take a lock that the stream still held.
+    entries: Pin<Box<S>>,
+    unsent: Unsent<F>,
+}
+
+impl<S, F> Listing<S, F>
+where
+    S: Stream<Item = Result<DirectoryEntryPlus>>,
+    F: FnOnce(Vec<Inode>),
+{
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<DirectoryEntryPlus>>> {
+        let Unsent { taken, sent, .. } = &mut self.unsent;
+
+        // Nothing is sent if this poll panics, yields an error, or waits and is then cancelled.
+        *sent = 0;
+
+        let entry = ready!(self.entries.as_mut().poll_next(cx));
+
+        match &entry {
+            // The session asks for the next entry only after it packed the one before. If it does
+            // not ask again, this entry did not fit.
+            Some(Ok(entry)) => {
+                *sent = taken.len();
+                if entry.counts_as_lookup() {
+                    taken.push(entry.attr.ino);
+                }
+            }
+            Some(Err(_)) => {}
+            None => *sent = taken.len(),
+        }
+
+        Poll::Ready(entry)
+    }
+}
+
+/// Calls `undo` when it is dropped.
+struct Unsent<F: FnOnce(Vec<Inode>)> {
+    /// The inodes of the entries that the session took and that count as a lookup, in order.
+    taken: Vec<Inode>,
+    /// How many of `taken` are in the reply if the session does not poll again.
+    sent: usize,
+    undo: Option<F>,
+}
+
+impl<F: FnOnce(Vec<Inode>)> Drop for Unsent<F> {
+    fn drop(&mut self) {
+        let mut unsent = std::mem::take(&mut self.taken);
+        unsent.drain(..self.sent);
+
+        if !unsent.is_empty()
+            && let Some(undo) = self.undo.take()
+        {
+            undo(unsent);
+        }
     }
 }
 
@@ -691,6 +853,10 @@ impl From<ReplyCopyFileRange> for fuse_write_out {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::pin;
+    use std::task::Waker;
+
     use super::*;
 
     const ENTRY_TTL: Duration = Duration::from_millis(1_250);
@@ -751,5 +917,86 @@ mod tests {
 
         assert_separate_ttls(&entry_out);
         assert_eq!((open_out.fh, open_out.open_flags), (5, 3));
+    }
+
+    /// What one poll of a listing does.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// Yields an entry with this name and `attr.ino`.
+        Yield(&'static str, Inode),
+        Fail,
+        Wait,
+        Panic,
+    }
+
+    impl Step {
+        fn poll(self) -> Poll<Option<Result<DirectoryEntryPlus>>> {
+            match self {
+                Step::Yield(name, ino) => Poll::Ready(Some(Ok(DirectoryEntryPlus {
+                    // not the inode that counts
+                    inode: ino + 100,
+                    generation: 0,
+                    kind: FileType::RegularFile,
+                    name: name.into(),
+                    offset: 0,
+                    attr: FileAttr { ino, ..attr() },
+                    entry_ttl: ENTRY_TTL,
+                    attr_ttl: ATTR_TTL,
+                }))),
+                Step::Fail => Poll::Ready(Some(Err(libc::EIO.into()))),
+                Step::Wait => Poll::Pending,
+                Step::Panic => panic!("the listing panics to test on_unsent"),
+            }
+        }
+    }
+
+    #[test]
+    fn on_unsent_gets_the_inodes_of_the_entries_that_were_not_sent() {
+        use Step::{Fail, Panic, Wait, Yield};
+
+        let (a, b, link_to_a) = (Yield("a", 10), Yield("b", 11), Yield("link", 10));
+
+        // The listing ends after the steps. The session polls it this often and then drops it.
+        let cases: [(&str, &[Step], usize, &[Inode]); 11] = [
+            ("not polled", &[a], 0, &[]),
+            ("all entries fit", &[a, b], 3, &[]),
+            ("b does not fit", &[a, b], 2, &[11]),
+            ("a second name does not fit", &[a, link_to_a], 2, &[10]),
+            ("`..` does not fit", &[a, Yield("..", 1)], 2, &[]),
+            ("an error", &[a, b, link_to_a, Fail], 4, &[10, 11, 10]),
+            ("cancelled", &[a, b, Wait], 3, &[10, 11]),
+            ("waits, then all entries fit", &[a, Wait, b], 4, &[]),
+            ("waits, then b does not fit", &[a, Wait, b], 3, &[11]),
+            ("a panic", &[a, b, Panic], 3, &[10, 11]),
+            (
+                "entries without a lookup",
+                &[Yield(".", 1), Yield("..", 1), Yield("zero", 0), a, Fail],
+                5,
+                &[10],
+            ),
+        ];
+
+        for (case, steps, polls, expected) in cases {
+            let mut undone = None;
+
+            let mut steps = steps.iter();
+            let listing = stream::poll_fn(|_| steps.next().map_or(Poll::Ready(None), |s| s.poll()));
+            let entries = ReplyDirectoryPlus::new(listing)
+                .on_unsent(|inodes| undone = Some(inodes))
+                .entries;
+
+            // As in the session, a panic of the listing drops the stream while it unwinds.
+            let outcome = catch_unwind(AssertUnwindSafe(move || {
+                let mut entries = pin!(entries);
+                let mut cx = Context::from_waker(Waker::noop());
+                for _ in 0..polls {
+                    let _ = entries.as_mut().poll_next(&mut cx);
+                }
+            }));
+
+            let expected = (!expected.is_empty()).then(|| expected.to_vec());
+            assert_eq!(undone, expected, "{case}");
+            assert_eq!(outcome.is_err(), case == "a panic", "{case}");
+        }
     }
 }
