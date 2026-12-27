@@ -941,23 +941,19 @@ where
 
     async fn releasedir(&self, req: Request, inode: u64, fh: u64, flags: u32) -> Result<()> {
         let inode_name_manager = self.inode_name_manager.read().await;
-        let path = inode_name_manager
-            .get_absolute_path(inode)
-            .ok_or_else(Errno::new_not_exist)?;
+        let path = inode_name_manager.get_absolute_path(inode);
 
         self.path_filesystem
-            .releasedir(req, path.as_ref(), fh, flags)
+            .releasedir(req, path.as_ref().map(|path| path.as_ref()), fh, flags)
             .await
     }
 
     async fn fsyncdir(&self, req: Request, inode: u64, fh: u64, datasync: bool) -> Result<()> {
         let inode_name_manager = self.inode_name_manager.read().await;
-        let path = inode_name_manager
-            .get_absolute_path(inode)
-            .ok_or_else(Errno::new_not_exist)?;
+        let path = inode_name_manager.get_absolute_path(inode);
 
         self.path_filesystem
-            .fsyncdir(req, path.as_ref(), fh, datasync)
+            .fsyncdir(req, path.as_ref().map(|path| path.as_ref()), fh, datasync)
             .await
     }
 
@@ -1390,6 +1386,7 @@ where
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
     use std::pin::pin;
 
     fn manager() -> InodeNameManager {
@@ -1677,6 +1674,48 @@ mod tests {
 
             Ok(crate::path::reply::ReplyDirectoryPlus { entries })
         }
+
+        async fn opendir(&self, _req: Request, _path: &OsStr, _flags: u32) -> Result<ReplyOpen> {
+            Ok(ReplyOpen::new(7, 0))
+        }
+
+        async fn rmdir(&self, _req: Request, _parent: &OsStr, _name: &OsStr) -> Result<()> {
+            Ok(())
+        }
+
+        async fn releasedir(
+            &self,
+            _req: Request,
+            path: Option<&OsStr>,
+            fh: u64,
+            _flags: u32,
+        ) -> Result<()> {
+            record_dir_call("releasedir", path, fh)
+        }
+
+        async fn fsyncdir(
+            &self,
+            _req: Request,
+            path: Option<&OsStr>,
+            fh: u64,
+            _datasync: bool,
+        ) -> Result<()> {
+            record_dir_call("fsyncdir", path, fh)
+        }
+    }
+
+    type DirCall = (&'static str, Option<OsString>, u64);
+
+    thread_local! {
+        /// What `releasedir` and `fsyncdir` of [`Listing`] got. [`now`] polls them on the thread
+        /// of the test.
+        static DIR_CALLS: RefCell<Vec<DirCall>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_dir_call(call: &'static str, path: Option<&OsStr>, fh: u64) -> Result<()> {
+        DIR_CALLS.with_borrow_mut(|calls| calls.push((call, path.map(OsStr::to_owned), fh)));
+
+        Ok(())
     }
 
     /// Run a future that finishes without waiting.
@@ -1767,6 +1806,40 @@ mod tests {
         drop(entries);
 
         assert_eq!(counted(&bridge), vec!["/f0", "/f1"]);
+    }
+
+    #[test]
+    fn a_directory_removed_while_open_is_still_synced_and_released() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let dir = OsStr::new("dir");
+        let inode = now(bridge.lookup(request(), ROOT_INODE, dir))
+            .unwrap()
+            .attr
+            .ino;
+        let open = || now(bridge.opendir(request(), inode, 0)).unwrap().fh;
+        let sync_and_close = |fh| {
+            now(bridge.fsyncdir(request(), inode, fh, false)).unwrap();
+            now(bridge.releasedir(request(), inode, fh, 0)).unwrap();
+        };
+
+        sync_and_close(open());
+        let fh = open();
+        now(bridge.rmdir(request(), ROOT_INODE, dir)).unwrap();
+        sync_and_close(fh);
+
+        let path = Some(OsString::from("/dir"));
+        assert_eq!(
+            DIR_CALLS.take(),
+            [
+                ("fsyncdir", path.clone(), 7),
+                ("releasedir", path, 7),
+                ("fsyncdir", None, 7),
+                ("releasedir", None, 7),
+            ]
+        );
     }
 
     #[test]

@@ -316,16 +316,33 @@ pub trait PathFilesystem {
     /// release an open directory. For every [`opendir`][PathFilesystem::opendir] call there will
     /// be exactly one `releasedir` call. `fh` will contain the value set by the
     /// [`opendir`][PathFilesystem::opendir] method, or will be undefined if the
-    /// [`opendir`][PathFilesystem::opendir] method didn't set any value.
-    async fn releasedir(&self, req: Request, path: &OsStr, fh: u64, flags: u32) -> Result<()> {
+    /// [`opendir`][PathFilesystem::opendir] method didn't set any value. When `path` is None, the
+    /// path is not known any more, for example because the directory was removed while it was
+    /// open. The state of `fh` must be freed then too.
+    async fn releasedir(
+        &self,
+        req: Request,
+        path: Option<&OsStr>,
+        fh: u64,
+        flags: u32,
+    ) -> Result<()> {
         Ok(())
     }
 
     /// synchronize directory contents. If the `datasync` is true, then only the directory contents
     /// should be flushed, not the metadata. `fh` will contain the value set by the
     /// [`opendir`][PathFilesystem::opendir] method, or will be undefined if the
-    /// [`opendir`][PathFilesystem::opendir] method didn't set any value.
-    async fn fsyncdir(&self, req: Request, path: &OsStr, fh: u64, datasync: bool) -> Result<()> {
+    /// [`opendir`][PathFilesystem::opendir] method didn't set any value. When `path` is None, the
+    /// path is not known any more, for example because the directory was removed while it was
+    /// open. Do not return `ENOSYS` only for that case: Linux then reports success and stops
+    /// sending `fsyncdir` for the whole mount.
+    async fn fsyncdir(
+        &self,
+        req: Request,
+        path: Option<&OsStr>,
+        fh: u64,
+        datasync: bool,
+    ) -> Result<()> {
         Err(libc::ENOSYS.into())
     }
 
