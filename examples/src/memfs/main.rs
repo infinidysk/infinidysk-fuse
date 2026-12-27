@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Cursor};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::Buf;
@@ -172,10 +172,80 @@ struct File {
     mode: mode_t,
 }
 
+/// What the kernel holds of an inode.
+#[derive(Debug, Default)]
+struct Refs {
+    lookups: u64,
+    opens: u64,
+}
+
 #[derive(Debug)]
 struct InnerFs {
     inode_map: BTreeMap<u64, Entry>,
+    /// Only inodes that the kernel holds. Has its own lock, because callbacks that share the outer
+    /// one count too, and `readdirplus` gives lookups back in a destructor, which cannot await.
+    refs: Mutex<BTreeMap<u64, Refs>>,
     inode_gen: AtomicU64,
+}
+
+impl InnerFs {
+    fn refs(&self) -> MutexGuard<'_, BTreeMap<u64, Refs>> {
+        self.refs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add_refs(&self, inode: u64, lookups: u64, opens: u64) {
+        let mut refs = self.refs();
+        let held = refs.entry(inode).or_default();
+
+        held.lookups += lookups;
+        held.opens += opens;
+    }
+
+    fn sub_refs(&self, inode: u64, lookups: u64, opens: u64) {
+        let mut refs = self.refs();
+
+        if let Some(held) = refs.get_mut(&inode) {
+            held.lookups = held.lookups.saturating_sub(lookups);
+            held.opens = held.opens.saturating_sub(opens);
+
+            if held.lookups == 0 && held.opens == 0 {
+                refs.remove(&inode);
+            }
+        }
+    }
+
+    /// Names change only under the exclusive lock, so the shared one is enough to ask.
+    fn has_name(&self, inode: u64) -> bool {
+        // each name has one `Arc`, and `inode_map` has one more
+        let arcs = match self.inode_map.get(&inode) {
+            Some(Entry::Dir(dir)) => Arc::strong_count(dir),
+            Some(Entry::File(file)) => Arc::strong_count(file),
+            None => 0,
+        };
+
+        // nothing names the root, but it always stays
+        inode == 1 || arcs > 1
+    }
+
+    fn is_unused(&self, inode: u64) -> bool {
+        !self.has_name(inode) && !self.refs().contains_key(&inode)
+    }
+
+    /// Removes the inode if it has no name and the kernel does not hold it.
+    fn reclaim(&mut self, inode: u64) {
+        if self.is_unused(inode) {
+            self.inode_map.remove(&inode);
+        }
+    }
+
+    /// The parent for a new name. FreeBSD also asks for one in a removed directory, where the name
+    /// would keep the inode after the directory is gone.
+    fn new_parent(&self, inode: u64) -> Result<&Entry> {
+        self.inode_map
+            .get(&inode)
+            .filter(|_| self.has_name(inode))
+            .ok_or_else(Errno::new_not_exist)
+    }
 }
 
 #[derive(Debug)]
@@ -197,12 +267,27 @@ impl Default for Fs {
 
         Self(RwLock::new(InnerFs {
             inode_map,
+            refs: Mutex::default(),
             inode_gen: AtomicU64::new(2),
         }))
     }
 }
 
 impl Fs {
+    /// Takes references back from the kernel, and removes the inode if nothing uses it any more.
+    async fn put_refs(&self, inode: u64, lookups: u64, opens: u64) {
+        let inner = self.0.read().await;
+        inner.sub_refs(inode, lookups, opens);
+        let unused = inner.is_unused(inode);
+        drop(inner);
+
+        // Most inodes still have a name. A wait for the exclusive lock would also stop every read
+        // that comes after it, for as long as a listing runs.
+        if unused {
+            self.0.write().await.reclaim(inode);
+        }
+    }
+
     /// Swaps two entries. Both must exist.
     async fn exchange(
         &self,
@@ -283,13 +368,17 @@ impl Filesystem for Fs {
                 .attr()
                 .await;
 
+            inner.add_refs(attr.ino, 1, 0);
+
             Ok(ReplyEntry::new(TTL, TTL, attr))
         } else {
             Err(libc::ENOTDIR.into())
         }
     }
 
-    async fn forget(&self, _req: Request, _inode: u64, _nlookup: u64) {}
+    async fn forget(&self, _req: Request, inode: u64, nlookup: u64) {
+        self.put_refs(inode, nlookup, 0).await;
+    }
 
     async fn getattr(
         &self,
@@ -341,10 +430,7 @@ impl Filesystem for Fs {
     ) -> Result<ReplyEntry> {
         let mut inner = self.0.write().await;
 
-        let entry = inner
-            .inode_map
-            .get(&parent)
-            .ok_or_else(Errno::new_not_exist)?;
+        let entry = inner.new_parent(parent)?;
 
         if let Entry::Dir(dir) = entry {
             let mut dir = dir.write().await;
@@ -370,6 +456,7 @@ impl Filesystem for Fs {
             drop(dir); // fix inner can't borrow as mut next line
 
             inner.inode_map.insert(new_inode, entry);
+            inner.add_refs(new_inode, 1, 0);
 
             Ok(ReplyEntry::new(TTL, TTL, attr))
         } else {
@@ -398,15 +485,12 @@ impl Filesystem for Fs {
             }
 
             let child_entry = dir.children.remove(name).unwrap();
+            let child_inode = child_entry.inode().await;
 
             drop(dir); // fix inner can't borrow as mut next line
+            drop(child_entry); // still counts as a name
 
-            if match &child_entry {
-                Entry::Dir(_) => unreachable!(),
-                Entry::File(file) => Arc::strong_count(file) == 1,
-            } {
-                inner.inode_map.remove(&child_entry.inode().await);
-            }
+            inner.reclaim(child_inode);
 
             Ok(())
         } else {
@@ -436,15 +520,12 @@ impl Filesystem for Fs {
             }
 
             let child_entry = dir.children.remove(name).unwrap();
+            let child_inode = child_entry.inode().await;
 
             drop(dir); // fix inner can't borrow as mut next line
+            drop(child_entry); // still counts as a name
 
-            if match &child_entry {
-                Entry::Dir(dir) => Arc::strong_count(dir) == 1,
-                Entry::File(_) => unreachable!(),
-            } {
-                inner.inode_map.remove(&child_entry.inode().await);
-            }
+            inner.reclaim(child_inode);
 
             Ok(())
         } else {
@@ -460,58 +541,53 @@ impl Filesystem for Fs {
         new_parent: u64,
         new_name: &OsStr,
     ) -> Result<()> {
-        // Keeps out every other request that uses the tree, so the check and the move are one step.
-        // The check comes before the write locks of the parents: the target can be the source's
-        // parent.
-        let inner = self.0.write().await;
+        // Keeps out every other request that uses the tree, so the check and the move are one step,
+        // and each directory can be locked on its own: both parents can be the same directory, and
+        // the target can be the source's parent.
+        let mut inner = self.0.write().await;
 
-        if let Some(Entry::Dir(new_parent_dir)) = inner.inode_map.get(&new_parent) {
-            if let Some(Entry::Dir(target)) = new_parent_dir.read().await.children.get(new_name) {
-                if !target.read().await.children.is_empty() {
-                    return Err(libc::ENOTEMPTY.into());
-                }
-            }
-        }
-
-        let parent_entry = inner
+        let dir = inner
             .inode_map
             .get(&parent)
-            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+            .ok_or_else(Errno::new_not_exist)?;
+        let new_dir = inner.new_parent(new_parent)?;
 
-        if let Entry::Dir(parent_dir) = parent_entry {
-            let mut parent_dir = parent_dir.write().await;
+        let (Entry::Dir(dir), Entry::Dir(new_dir)) = (dir, new_dir) else {
+            return Err(Errno::new_is_not_dir());
+        };
 
-            if parent == new_parent {
-                let entry = parent_dir
-                    .children
-                    .remove(name)
-                    .ok_or_else(|| Errno::from(libc::ENOENT))?;
-                parent_dir.children.insert(new_name.to_os_string(), entry);
-
-                return Ok(());
-            }
-
-            let new_parent_entry = inner
-                .inode_map
-                .get(&new_parent)
-                .ok_or_else(|| Errno::from(libc::ENOENT))?;
-
-            if let Entry::Dir(new_parent_dir) = new_parent_entry {
-                let mut new_parent_dir = new_parent_dir.write().await;
-
-                let entry = parent_dir
-                    .children
-                    .remove(name)
-                    .ok_or_else(|| Errno::from(libc::ENOENT))?;
-                new_parent_dir
-                    .children
-                    .insert(new_name.to_os_string(), entry);
-
-                return Ok(());
+        if let Some(Entry::Dir(target)) = new_dir.read().await.children.get(new_name) {
+            if !target.read().await.children.is_empty() {
+                return Err(libc::ENOTEMPTY.into());
             }
         }
 
-        Err(libc::ENOTDIR.into())
+        let entry = dir
+            .write()
+            .await
+            .children
+            .remove(name)
+            .ok_or_else(Errno::new_not_exist)?;
+
+        if let Entry::Dir(dir) = &entry {
+            dir.write().await.parent = new_parent;
+        }
+
+        let replaced = new_dir
+            .write()
+            .await
+            .children
+            .insert(new_name.to_os_string(), entry);
+
+        if let Some(replaced) = replaced {
+            let replaced_inode = replaced.inode().await;
+
+            drop(replaced); // still counts as a name
+
+            inner.reclaim(replaced_inode);
+        }
+
+        Ok(())
     }
 
     async fn link(
@@ -531,10 +607,7 @@ impl Filesystem for Fs {
         let entry_name = entry.name().await;
         debug!(?entry_name, "get entry");
 
-        let new_parent_entry = inner
-            .inode_map
-            .get(&new_parent)
-            .ok_or_else(Errno::new_not_exist)?;
+        let new_parent_entry = inner.new_parent(new_parent)?;
         let new_parent_entry_name = new_parent_entry.name().await;
         debug!(?new_parent_entry_name, "get new parent entry");
 
@@ -553,7 +626,14 @@ impl Filesystem for Fs {
             }
         }
 
-        Ok(ReplyEntry::new(TTL, TTL, entry.attr().await))
+        let attr = entry.attr().await;
+
+        // FreeBSD does not count this reply as a lookup (`fuse_vnop_link`), so it never forgets it
+        if cfg!(not(target_os = "freebsd")) {
+            inner.add_refs(inode, 1, 0);
+        }
+
+        Ok(ReplyEntry::new(TTL, TTL, attr))
     }
 
     async fn open(&self, _req: Request, inode: u64, flags: u32) -> Result<ReplyOpen> {
@@ -569,6 +649,8 @@ impl Filesystem for Fs {
             if flags as i32 & libc::O_TRUNC != 0 {
                 file.write().await.content.clear();
             }
+
+            inner.add_refs(inode, 0, 1);
 
             Ok(ReplyOpen::new(0, 0))
         } else {
@@ -654,12 +736,14 @@ impl Filesystem for Fs {
     async fn release(
         &self,
         _req: Request,
-        _inode: u64,
+        inode: u64,
         _fh: u64,
         _flags: u32,
         _lock_owner: u64,
         _flush: bool,
     ) -> Result<()> {
+        self.put_refs(inode, 0, 1).await;
+
         Ok(())
     }
 
@@ -686,10 +770,7 @@ impl Filesystem for Fs {
     ) -> Result<ReplyCreated> {
         let mut inner = self.0.write().await;
 
-        let entry = inner
-            .inode_map
-            .get(&parent)
-            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let entry = inner.new_parent(parent)?;
 
         if let Entry::Dir(dir) = entry {
             let mut dir = dir.write().await;
@@ -714,6 +795,7 @@ impl Filesystem for Fs {
             drop(dir);
 
             inner.inode_map.insert(new_inode, entry);
+            inner.add_refs(new_inode, 1, 1);
 
             // reply flags are FOPEN_* bits, not the open(2) flags
             Ok(ReplyCreated::new(TTL, TTL, attr, 0, 0))
@@ -803,7 +885,7 @@ impl Filesystem for Fs {
                 inner
                     .inode_map
                     .get(&dir.parent)
-                    .expect("dir parent not exist")
+                    .ok_or_else(Errno::new_not_exist)?
                     .attr()
                     .await
             };
@@ -839,11 +921,29 @@ impl Filesystem for Fs {
                     attr_ttl: TTL,
                 })
                 .skip(offset as _)
-                .map(Ok)
                 .collect::<Vec<_>>()
                 .await;
 
-            Ok(ReplyDirectoryPlus::new(stream::iter(children)))
+            drop(dir);
+
+            // The stream and the undo keep the lock, so each entry still has its name when the undo
+            // runs, and the undo never has to remove an inode.
+            let inner = Arc::new(inner);
+            let counts = inner.clone();
+
+            let children = stream::iter(children).map(move |entry| {
+                if entry.name != "." && entry.name != ".." {
+                    counts.add_refs(entry.attr.ino, 1, 0);
+                }
+
+                Ok(entry)
+            });
+
+            Ok(ReplyDirectoryPlus::new(children).on_unsent(move |inodes| {
+                for inode in inodes {
+                    inner.sub_refs(inode, 1, 0);
+                }
+            }))
         } else {
             Err(libc::ENOTDIR.into())
         }
@@ -863,7 +963,10 @@ impl Filesystem for Fs {
 
             // The kernel checks this too, and keeps both directories locked until the reply.
             RENAME_NOREPLACE => {
-                if self.lookup(req, new_parent, new_name).await.is_ok() {
+                if let Ok(entry) = self.lookup(req, new_parent, new_name).await {
+                    // the kernel does not know of this lookup, so it will not forget it
+                    self.forget(req, entry.attr.ino, 1).await;
+
                     return Err(Errno::new_exist());
                 }
             }
@@ -997,5 +1100,154 @@ async fn main() -> io::Result<()> {
                 Err(err) => return Err(err),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The inode numbers in the map, and how many lookups the kernel has to give back.
+    async fn inodes(fs: &Fs) -> Vec<(u64, u64)> {
+        let inner = fs.0.read().await;
+        let refs = inner.refs();
+        let lookups = |inode| refs.get(inode).map_or(0, |held| held.lookups);
+
+        inner.inode_map.keys().map(|i| (*i, lookups(i))).collect()
+    }
+
+    /// Creates and closes a file. The kernel keeps one lookup.
+    async fn file(fs: &Fs, name: &str) -> u64 {
+        let req = Request::default();
+        let reply = fs.create(req, 1, name.as_ref(), 0o644, 0, 0).await.unwrap();
+        let inode = reply.attr.ino;
+        fs.release(req, inode, 0, 0, 0, false).await.unwrap();
+        inode
+    }
+
+    async fn dir(fs: &Fs, parent: u64, name: &str) -> u64 {
+        let reply = fs.mkdir(Request::default(), parent, name.as_ref(), 0o755, 0);
+        reply.await.unwrap().attr.ino
+    }
+
+    #[tokio::test]
+    async fn removed_file_stays_until_its_last_handle_is_closed() {
+        let (fs, req) = (Fs::default(), Request::default());
+        let name = OsStr::new("file");
+        let reply = fs.create(req, 1, name, 0o644, 0, 0).await.unwrap();
+        let inode = reply.attr.ino;
+        fs.open(req, inode, 0).await.unwrap();
+        fs.write(req, inode, 0, 0, b"12345", 0, 0).await.unwrap();
+        let content = match &fs.0.read().await.inode_map[&inode] {
+            Entry::File(file) => Arc::downgrade(file),
+            Entry::Dir(_) => unreachable!(),
+        };
+
+        fs.unlink(req, 1, name).await.unwrap();
+        fs.release(req, inode, 0, 0, 0, false).await.unwrap();
+        fs.forget(req, inode, 1).await;
+        let read = fs.read(req, inode, 0, 0, 5).await.unwrap();
+        assert_eq!(&read.data[..], b"12345");
+
+        fs.release(req, inode, 0, 0, 0, false).await.unwrap();
+        assert_eq!(inodes(&fs).await, [(1, 0)]);
+        assert!(content.upgrade().is_none(), "the bytes are still there");
+    }
+
+    #[tokio::test]
+    async fn removed_inodes_stay_until_the_last_forget() {
+        let (fs, req) = (Fs::default(), Request::default());
+        let file = file(&fs, "file").await;
+        fs.lookup(req, 1, "file".as_ref()).await.unwrap();
+        let dir = dir(&fs, 1, "dir").await;
+
+        fs.unlink(req, 1, "file".as_ref()).await.unwrap();
+        fs.rmdir(req, 1, "dir".as_ref()).await.unwrap();
+        fs.forget(req, file, 1).await;
+        assert_eq!(inodes(&fs).await, [(1, 0), (file, 1), (dir, 1)]);
+
+        // a name here would be lost with the directory, and keep its inode
+        let child = fs.create(req, dir, "child".as_ref(), 0o644, 0, 0).await;
+        assert_eq!(child.unwrap_err(), Errno::new_not_exist());
+
+        fs.batch_forget(req, &[(file, 1), (1, 1), (dir, 1)]).await;
+        assert_eq!(inodes(&fs).await, [(1, 0)]);
+    }
+
+    #[tokio::test]
+    async fn file_stays_while_it_has_a_second_name() {
+        let (fs, req) = (Fs::default(), Request::default());
+        let inode = file(&fs, "a").await;
+        fs.link(req, inode, 1, "b".as_ref()).await.unwrap();
+        let lookups = if cfg!(target_os = "freebsd") { 1 } else { 2 };
+        assert_eq!(inodes(&fs).await, [(1, 0), (inode, lookups)]);
+
+        fs.forget(req, inode, lookups).await;
+        fs.unlink(req, 1, "a".as_ref()).await.unwrap();
+        assert_eq!(inodes(&fs).await, [(1, 0), (inode, 0)]);
+
+        fs.unlink(req, 1, "b".as_ref()).await.unwrap();
+        assert_eq!(inodes(&fs).await, [(1, 0)]);
+    }
+
+    #[tokio::test]
+    async fn rename_reclaims_the_replaced_file() {
+        let (fs, req) = (Fs::default(), Request::default());
+        let [a, b] = [file(&fs, "a").await, file(&fs, "b").await];
+        fs.forget(req, b, 1).await;
+
+        fs.rename(req, 1, "a".as_ref(), 1, "b".as_ref())
+            .await
+            .unwrap();
+        assert_eq!(inodes(&fs).await, [(1, 0), (a, 1)]);
+    }
+
+    #[tokio::test]
+    async fn moved_directory_can_be_listed_without_its_old_parent() {
+        let (fs, req) = (Fs::default(), Request::default());
+        let [old, new] = [dir(&fs, 1, "old").await, dir(&fs, 1, "new").await];
+        let moved = dir(&fs, old, "dir").await;
+
+        // `old` has a child, so this changes nothing
+        let refused = fs.rename(req, 1, "new".as_ref(), 1, "old".as_ref()).await;
+        assert_eq!(refused.unwrap_err(), Errno::from(libc::ENOTEMPTY));
+        let all = [(1, 0), (old, 1), (new, 1), (moved, 1)];
+        assert_eq!(inodes(&fs).await, all);
+        for (name, inode) in [("old", old), ("new", new)] {
+            let found = fs.lookup(req, 1, name.as_ref()).await.unwrap();
+            assert_eq!(found.attr.ino, inode);
+            fs.forget(req, inode, 1).await;
+        }
+
+        fs.rename(req, old, "dir".as_ref(), new, "dir".as_ref())
+            .await
+            .unwrap();
+        fs.forget(req, old, 1).await;
+        fs.rmdir(req, 1, "old".as_ref()).await.unwrap();
+        assert_eq!(inodes(&fs).await, [(1, 0), (new, 1), (moved, 1)]);
+
+        let reply = fs.readdirplus(req, moved, 0, 0, 0).await.unwrap();
+        let entries: Vec<_> = reply
+            .entries
+            .map(|entry| entry.unwrap().inode)
+            .collect()
+            .await;
+        assert_eq!(entries, [moved, new]);
+    }
+
+    #[tokio::test]
+    async fn listing_counts_only_the_entries_that_are_sent() {
+        let (fs, req) = (Fs::default(), Request::default());
+        let [a, b, c] = [
+            file(&fs, "a").await,
+            file(&fs, "b").await,
+            file(&fs, "c").await,
+        ];
+
+        // `.`, `..`, `a` and `b`. No more after `b`, as if it did not fit.
+        let reply = fs.readdirplus(req, 1, 0, 0, 0).await.unwrap();
+        let taken: Vec<_> = Box::pin(reply.entries).take(4).collect().await;
+        assert_eq!(taken.len(), 4);
+        assert_eq!(inodes(&fs).await, [(1, 0), (a, 2), (b, 1), (c, 1)]);
     }
 }
