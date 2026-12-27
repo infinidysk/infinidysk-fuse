@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use bytes::{Buf, BytesMut};
+use bytes::Buf;
 use futures_util::stream;
 use futures_util::stream::Stream;
 use futures_util::StreamExt;
@@ -22,6 +22,10 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{fmt, Registry};
 
 const TTL: Duration = Duration::from_secs(1);
+
+// Flags of renameat2(2). libc does not have them on macOS.
+const RENAME_NOREPLACE: u32 = 1 << 0;
+const RENAME_EXCHANGE: u32 = 1 << 1;
 
 #[derive(Debug, Clone)]
 enum Entry {
@@ -103,7 +107,7 @@ impl Entry {
                 let mut file = file.write().await;
 
                 if let Some(size) = set_attr.size {
-                    file.content.truncate(size as _);
+                    file.content.resize(size as _, 0);
                 }
 
                 if let Some(mode) = set_attr.mode {
@@ -196,6 +200,60 @@ impl Default for Fs {
             inode_map,
             inode_gen: AtomicU64::new(2),
         }))
+    }
+}
+
+impl Fs {
+    /// Swaps two entries. Both must exist.
+    async fn exchange(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        new_parent: u64,
+        new_name: &OsStr,
+    ) -> Result<()> {
+        // Keeps every other request out, so each directory can be locked on its own. Both parents
+        // can be the same directory.
+        let inner = self.0.write().await;
+
+        let dir = inner
+            .inode_map
+            .get(&parent)
+            .ok_or_else(Errno::new_not_exist)?;
+        let new_dir = inner
+            .inode_map
+            .get(&new_parent)
+            .ok_or_else(Errno::new_not_exist)?;
+
+        let (Entry::Dir(dir), Entry::Dir(new_dir)) = (dir, new_dir) else {
+            return Err(Errno::new_is_not_dir());
+        };
+
+        let entry = dir.read().await.children.get(name).cloned();
+        let new_entry = new_dir.read().await.children.get(new_name).cloned();
+
+        let (Some(entry), Some(new_entry)) = (entry, new_entry) else {
+            return Err(Errno::new_not_exist());
+        };
+
+        if let Entry::Dir(dir) = &entry {
+            dir.write().await.parent = new_parent;
+        }
+        if let Entry::Dir(dir) = &new_entry {
+            dir.write().await.parent = parent;
+        }
+
+        dir.write()
+            .await
+            .children
+            .insert(name.to_os_string(), new_entry);
+        new_dir
+            .write()
+            .await
+            .children
+            .insert(new_name.to_os_string(), entry);
+
+        Ok(())
     }
 }
 
@@ -531,15 +589,7 @@ impl Filesystem for Fs {
 
             let size = cursor.remaining().min(size as _);
 
-            let mut data = BytesMut::with_capacity(size);
-            // safety
-            unsafe {
-                data.set_len(size);
-            }
-
-            cursor.read_exact(&mut data).unwrap();
-
-            Ok(ReplyData::new(data.into()))
+            Ok(ReplyData::new(cursor.copy_to_bytes(size)))
         } else {
             Err(libc::EISDIR.into())
         }
@@ -551,7 +601,7 @@ impl Filesystem for Fs {
         inode: u64,
         _fh: u64,
         offset: u64,
-        mut data: &[u8],
+        data: &[u8],
         _write_flags: u32,
         _flags: u32,
     ) -> Result<ReplyWrite> {
@@ -569,7 +619,7 @@ impl Filesystem for Fs {
                 let mut content = &mut file.content[offset as _..];
 
                 if content.len() > data.len() {
-                    io::copy(&mut data, &mut content).unwrap();
+                    content[..data.len()].copy_from_slice(data);
 
                     return Ok(ReplyWrite::new(data.len() as _));
                 }
@@ -621,7 +671,7 @@ impl Filesystem for Fs {
         parent: u64,
         name: &OsStr,
         mode: u32,
-        flags: u32,
+        _flags: u32,
     ) -> Result<ReplyCreated> {
         let mut inner = self.0.write().await;
 
@@ -655,7 +705,8 @@ impl Filesystem for Fs {
 
             inner.inode_map.insert(new_inode, entry);
 
-            Ok(ReplyCreated::new(TTL, TTL, attr, 0, flags))
+            // reply flags are FOPEN_* bits, not the open(2) flags
+            Ok(ReplyCreated::new(TTL, TTL, attr, 0, 0))
         } else {
             Err(libc::ENOTDIR.into())
         }
@@ -665,6 +716,8 @@ impl Filesystem for Fs {
         Ok(())
     }
 
+    // Not on macOS: the mode bits have another meaning there.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     async fn fallocate(
         &self,
         _req: Request,
@@ -672,7 +725,7 @@ impl Filesystem for Fs {
         _fh: u64,
         offset: u64,
         length: u64,
-        _mode: u32,
+        mode: u32,
     ) -> Result<()> {
         let inner = self.0.read().await;
 
@@ -688,13 +741,26 @@ impl Filesystem for Fs {
 
             let size = file.content.len();
 
-            if new_size > size {
-                file.content.reserve(new_size - size);
-            } else {
-                file.content.truncate(new_size);
-            }
+            match mode as i32 {
+                0 => {
+                    if new_size > size {
+                        file.content.resize(new_size, 0);
+                    }
 
-            Ok(())
+                    Ok(())
+                }
+
+                #[cfg(target_os = "linux")]
+                libc::FALLOC_FL_KEEP_SIZE => {
+                    if new_size > size {
+                        file.content.reserve(new_size - size);
+                    }
+
+                    Ok(())
+                }
+
+                _ => Err(libc::EOPNOTSUPP.into()),
+            }
         } else {
             Err(libc::EISDIR.into())
         }
@@ -783,8 +849,25 @@ impl Filesystem for Fs {
         name: &OsStr,
         new_parent: u64,
         new_name: &OsStr,
-        _flags: u32,
+        flags: u32,
     ) -> Result<()> {
+        match flags {
+            0 => {}
+
+            // The kernel checks this too, and keeps both directories locked until the reply.
+            RENAME_NOREPLACE => {
+                if self.lookup(req, new_parent, new_name).await.is_ok() {
+                    return Err(Errno::new_exist());
+                }
+            }
+
+            RENAME_EXCHANGE => {
+                return self.exchange(parent, name, new_parent, new_name).await;
+            }
+
+            _ => return Err(libc::EINVAL.into()),
+        }
+
         self.rename(req, parent, name, new_parent, new_name).await
     }
 
@@ -803,21 +886,17 @@ impl Filesystem for Fs {
             .get(&inode)
             .ok_or_else(|| Errno::from(libc::ENOENT))?;
 
-        let whence = whence as i32;
-
         if let Entry::File(file) = entry {
-            let offset = if whence == libc::SEEK_CUR || whence == libc::SEEK_SET {
-                offset
-            } else if whence == libc::SEEK_END {
-                let content_size = file.read().await.content.len();
+            let size = file.read().await.content.len() as u64;
 
-                if content_size >= offset as _ {
-                    content_size as u64 - offset
-                } else {
-                    0
+            // The kernel sends only these two. The content has no holes, so the only hole is its end.
+            let offset = match whence as i32 {
+                libc::SEEK_DATA | libc::SEEK_HOLE if offset >= size => {
+                    return Err(libc::ENXIO.into())
                 }
-            } else {
-                return Err(libc::EINVAL.into());
+                libc::SEEK_DATA => offset,
+                libc::SEEK_HOLE => size,
+                _ => return Err(libc::EINVAL.into()),
             };
 
             Ok(ReplyLSeek::new(offset))
