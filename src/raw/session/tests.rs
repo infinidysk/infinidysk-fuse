@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::io::{ErrorKind, Result as IoResult};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::Poll;
 use std::time::Duration;
@@ -69,6 +69,7 @@ struct TestFs {
     /// `destroy` panics directly inside dispatch.
     panic_in_destroy: AtomicBool,
     copy_length: AtomicU64,
+    setxattr_position: AtomicU32,
     notify: Mutex<Option<Notify>>,
     /// What `getattr`, `readdirplus` and `destroy` did, in order.
     events: Mutex<Vec<&'static str>>,
@@ -256,8 +257,21 @@ impl Filesystem for TestFs {
         }
     }
 
-    /// `user.size` always replies with a size and anything else with 4 bytes of data,
-    /// whatever size the kernel asked for.
+    async fn setxattr(
+        &self,
+        _req: Request,
+        _inode: Inode,
+        _name: &OsStr,
+        _value: &[u8],
+        _flags: u32,
+        position: u32,
+    ) -> Result<()> {
+        self.setxattr_position.store(position, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// `user.unsupported` fails with `ENOTSUP`, `user.size` always replies with a size and
+    /// anything else with 4 bytes of data, whatever size the kernel asked for.
     async fn getxattr(
         &self,
         _req: Request,
@@ -265,7 +279,9 @@ impl Filesystem for TestFs {
         name: &OsStr,
         _size: u32,
     ) -> Result<ReplyXAttr> {
-        if name == "user.size" {
+        if name == "user.unsupported" {
+            Err(libc::ENOTSUP.into())
+        } else if name == "user.size" {
             Ok(ReplyXAttr::Size(4))
         } else {
             Ok(ReplyXAttr::Data(XATTR_DATA.into()))
@@ -1105,6 +1121,49 @@ async fn invalid_xattr_reply_is_eio() {
     assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE + FUSE_GETXATTR_OUT_SIZE);
     assert_eq!(out_header(&reply), (reply.len(), 0, 21));
     assert_eq!(u32_at(&reply, FUSE_OUT_HEADER_SIZE), data_len);
+
+    harness.finish().await;
+}
+
+/// XNU writes a resource fork in 128 KiB parts, each at its own position.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn xattr_position_reaches_setxattr_and_is_refused_for_getxattr() {
+    const POSITION: u32 = 128 * 1024;
+    let data_len = XATTR_DATA.len() as u32;
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    let mut body = Vec::new();
+    // size, flags, position, padding
+    for field in [data_len, 0, POSITION, 0] {
+        body.extend_from_slice(&field.to_ne_bytes());
+    }
+    body.extend_from_slice(b"com.apple.ResourceFork\0");
+    body.extend_from_slice(XATTR_DATA);
+    harness.send(fuse_opcode::FUSE_SETXATTR as u32, 2, HELLO, &body);
+    assert_eq!(
+        out_header(&harness.reply().await),
+        (FUSE_OUT_HEADER_SIZE, 0, 2)
+    );
+    assert_eq!(
+        harness.fs.setxattr_position.load(Ordering::SeqCst),
+        POSITION
+    );
+
+    // XNU reads the `._` file after ENOTSUP, so a backend error must not become EINVAL.
+    for (unique, name, errno) in [
+        (3, b"com.apple.ResourceFork\0".as_slice(), libc::EINVAL),
+        (4, b"user.unsupported\0", libc::ENOTSUP),
+    ] {
+        let mut body = xattr_body(data_len, name);
+        body[8..12].copy_from_slice(&POSITION.to_ne_bytes());
+        harness.send(fuse_opcode::FUSE_GETXATTR as u32, unique, HELLO, &body);
+        assert_eq!(
+            out_header(&harness.reply().await),
+            (FUSE_OUT_HEADER_SIZE, -errno, unique)
+        );
+    }
 
     harness.finish().await;
 }
