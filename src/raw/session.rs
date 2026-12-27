@@ -2561,7 +2561,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         if let Err(err) = mount::mount(
             fs_name,
             &canonical_path,
-            Some("fuse"),
+            Some(self.mount_options.fs_type().as_str()),
             self.mount_options.flags(),
             Some(options.as_os_str()),
         ) {

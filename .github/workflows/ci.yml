@@ -78,8 +78,9 @@ jobs:
       - name: Mounted tests (tokio-runtime)
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --test raw_shutdown_hang --features=tokio-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted.log
+          cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --test raw_shutdown_hang --test raw_mount_options --features=tokio-runtime,file-lock,unprivileged -- --ignored --skip direct_mount_honors_the_options 2>&1 | tee mounted.log
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted.log
+          grep -q 'test helper_mount_honors_the_options \.\.\. ok' mounted.log
 
       - name: Mounted tests (async-io-runtime)
         run: |
@@ -98,6 +99,15 @@ jobs:
           grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-root.log
           grep -q 'test unmount_lazy_spares' mounted-root.log
           if grep 'skipped: needs root' mounted-root.log; then exit 1; fi
+
+      - name: Mount options on a direct mount (root)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: |
+          set -o pipefail
+          cargo test --locked -p infinidysk-fuse --test raw_mount_options --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture direct_mount_honors_the_options 2>&1 | tee mount-options-root.log
+          grep -qE 'test result: ok\. [1-9][0-9]* passed' mount-options-root.log
+          if grep 'skipped: needs root' mount-options-root.log; then exit 1; fi
 
   msrv:
     name: MSRV
