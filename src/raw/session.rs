@@ -4264,6 +4264,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     &name,
                     mknod_in.mode,
                     mknod_in.rdev,
+                    mknod_in.umask,
                 )
                 .await
             {
@@ -6023,6 +6024,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     &name,
                     create_in.mode,
                     create_in.flags,
+                    create_in.umask,
                 )
                 .await
             {

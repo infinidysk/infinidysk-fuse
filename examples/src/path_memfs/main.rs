@@ -635,6 +635,7 @@ impl PathFilesystem for Fs {
         name: &OsStr,
         mode: u32,
         _flags: u32,
+        _umask: u32,
     ) -> Result<ReplyCreated> {
         let path = parent.to_string_lossy();
         let paths = split_path(&path);
