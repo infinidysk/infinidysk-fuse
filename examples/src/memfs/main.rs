@@ -672,6 +672,7 @@ impl Filesystem for Fs {
         name: &OsStr,
         mode: u32,
         _flags: u32,
+        _umask: u32,
     ) -> Result<ReplyCreated> {
         let mut inner = self.0.write().await;
 

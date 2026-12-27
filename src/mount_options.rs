@@ -310,6 +310,16 @@ impl MountOptions {
     }
 
     /// don't apply umask to file mode on create operations, default is disable.
+    ///
+    /// This asks the kernel for `FUSE_DONT_MASK`. Linux supports it. FreeBSD does not, and always
+    /// applies the umask. When the flag is negotiated, the filesystem has to apply the `umask`
+    /// argument of `mknod`, `mkdir` and `create` itself, normally with `mode & !umask`. If the
+    /// filesystem supports default POSIX ACLs and the parent directory has one, it has to use that
+    /// ACL instead of the umask.
+    ///
+    /// Linux still applies the umask itself when a program binds a Unix socket. When the flag is
+    /// not negotiated, the kernel has already applied the umask to `mode`, and the `umask` argument
+    /// can be 0 although the caller has a umask.
     pub fn dont_mask(&mut self, dont_mask: bool) -> &mut Self {
         self.dont_mask = dont_mask;
 
@@ -410,6 +420,9 @@ impl MountOptions {
     /// `system.posix_acl_default` extended attributes. The filesystem must store and return those
     /// attributes through `setxattr`/`getxattr`. On Linux the kernel also turns on
     /// `default_permissions` checking for the mount when this is negotiated.
+    ///
+    /// On Linux, also set [`dont_mask`][Self::dont_mask] if you support default ACLs. Otherwise the
+    /// kernel applies the umask before the filesystem can use the ACL.
     pub fn posix_acl(&mut self, posix_acl: bool) -> &mut Self {
         self.posix_acl = posix_acl;
 

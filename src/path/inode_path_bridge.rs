@@ -473,6 +473,7 @@ where
         name: &OsStr,
         mode: u32,
         rdev: u32,
+        umask: u32,
     ) -> Result<ReplyEntry> {
         let mut inode_name_manager = self.inode_name_manager.write().await;
         let parent_path = inode_name_manager
@@ -481,7 +482,7 @@ where
 
         match self
             .path_filesystem
-            .mknod(req, parent_path.as_ref(), name, mode, rdev)
+            .mknod(req, parent_path.as_ref(), name, mode, rdev, umask)
             .await
         {
             // EEXIST says that the name exists, so its mapping stays
@@ -1033,6 +1034,7 @@ where
         name: &OsStr,
         mode: u32,
         flags: u32,
+        umask: u32,
     ) -> Result<ReplyCreated> {
         let mut inode_name_manager = self.inode_name_manager.write().await;
         let parent_path = inode_name_manager
@@ -1041,7 +1043,7 @@ where
 
         match self
             .path_filesystem
-            .create(req, parent_path.as_ref(), name, mode, flags)
+            .create(req, parent_path.as_ref(), name, mode, flags, umask)
             .await
         {
             Err(err) => {
@@ -1380,7 +1382,7 @@ where
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::pin::pin;
 
     fn manager() -> InodeNameManager {
@@ -1623,9 +1625,11 @@ mod tests {
             _req: Request,
             _parent: &OsStr,
             name: &OsStr,
-            _mode: u32,
-            _rdev: u32,
+            mode: u32,
+            rdev: u32,
+            umask: u32,
         ) -> Result<crate::path::reply::ReplyEntry> {
+            LAST_CREATION.set((mode, rdev, umask));
             creation_reply(name)
         }
 
@@ -1655,9 +1659,11 @@ mod tests {
             _req: Request,
             _parent: &OsStr,
             _name: &OsStr,
-            _mode: u32,
-            _flags: u32,
+            mode: u32,
+            flags: u32,
+            umask: u32,
         ) -> Result<crate::path::reply::ReplyCreated> {
+            LAST_CREATION.set((mode, flags, umask));
             Ok(crate::path::reply::ReplyCreated::new(
                 ENTRY_TTL,
                 ATTR_TTL,
@@ -1746,6 +1752,8 @@ mod tests {
         /// What `releasedir` and `fsyncdir` of [`Listing`] got. [`now`] polls them on the thread
         /// of the test.
         static DIR_CALLS: RefCell<Vec<DirCall>> = const { RefCell::new(Vec::new()) };
+        /// The mode, the `rdev` or flags, and the umask of the last `mknod` or `create`.
+        static LAST_CREATION: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
     }
 
     fn record_dir_call(call: &'static str, path: Option<&OsStr>, fh: u64) -> Result<()> {
@@ -1802,7 +1810,7 @@ mod tests {
             ),
             (
                 "mknod",
-                now(bridge.mknod(request(), ROOT_INODE, name, 0, 0)),
+                now(bridge.mknod(request(), ROOT_INODE, name, 1, 2, 3)),
             ),
             (
                 "mkdir",
@@ -1820,8 +1828,10 @@ mod tests {
                 "{operation}"
             );
         }
+        assert_eq!(LAST_CREATION.get(), (1, 2, 3));
 
-        let created = now(bridge.create(request(), ROOT_INODE, name, 0, 0)).unwrap();
+        let created = now(bridge.create(request(), ROOT_INODE, name, 4, 5, 6)).unwrap();
+        assert_eq!(LAST_CREATION.get(), (4, 5, 6));
         assert_eq!((created.entry_ttl, created.attr_ttl), (ENTRY_TTL, ATTR_TTL));
         assert_eq!((created.fh, created.flags), (5, 3));
     }
@@ -1840,7 +1850,7 @@ mod tests {
 
         for operation in ["mknod", "mkdir"] {
             let reply = match operation {
-                "mknod" => now(bridge.mknod(request(), ROOT_INODE, taken, 0, 0)),
+                "mknod" => now(bridge.mknod(request(), ROOT_INODE, taken, 0, 0, 0)),
                 _ => now(bridge.mkdir(request(), ROOT_INODE, taken, 0, 0)),
             };
             assert!(reply.unwrap_err().is_exist(), "{operation}");

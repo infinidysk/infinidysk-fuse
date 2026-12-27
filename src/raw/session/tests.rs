@@ -28,8 +28,8 @@ use crate::raw::mount_ownership::{MockMountOps, MountTarget, UnmountOutcome};
 #[cfg(feature = "file-lock")]
 use crate::raw::reply::ReplyLock;
 use crate::raw::reply::{
-    DirectoryEntryPlus, FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyDirectoryPlus,
-    ReplyEntry, ReplyInit, ReplyXAttr,
+    DirectoryEntryPlus, FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyCreated, ReplyData,
+    ReplyDirectoryPlus, ReplyEntry, ReplyInit, ReplyXAttr,
 };
 use crate::raw::request::Request;
 use crate::{FileType, Inode, MountOptions, Result, Timestamp};
@@ -76,6 +76,8 @@ struct TestFs {
     getattr_entered: Signal,
     getattr_gate: Signal,
     mkdir_calls: Mutex<Vec<(Inode, OsString, u32, u32)>>,
+    /// The mode, the `rdev` or flags, and the umask of each `mknod` and `create`.
+    creations: Mutex<Vec<(&'static str, u32, u32, u32)>>,
     batch_forgets: Mutex<Vec<Vec<(Inode, u64)>>>,
     batch_forget_done: Signal,
     destroy_done: Signal,
@@ -278,6 +280,40 @@ impl Filesystem for TestFs {
         } else {
             Ok(ReplyXAttr::Data(XATTR_DATA.into()))
         }
+    }
+
+    async fn mknod(
+        &self,
+        _req: Request,
+        _parent: Inode,
+        _name: &OsStr,
+        mode: u32,
+        rdev: u32,
+        umask: u32,
+    ) -> Result<ReplyEntry> {
+        self.creations
+            .lock()
+            .expect("no test panics while holding the creations lock")
+            .push(("mknod", mode, rdev, umask));
+
+        Err(libc::EEXIST.into())
+    }
+
+    async fn create(
+        &self,
+        _req: Request,
+        _parent: Inode,
+        _name: &OsStr,
+        mode: u32,
+        flags: u32,
+        umask: u32,
+    ) -> Result<ReplyCreated> {
+        self.creations
+            .lock()
+            .expect("no test panics while holding the creations lock")
+            .push(("create", mode, flags, umask));
+
+        Err(libc::EEXIST.into())
     }
 
     async fn mkdir(
@@ -5187,6 +5223,35 @@ async fn mkdir_replies_with_entry_bytes_or_errno() {
     );
 
     harness.finish().await;
+}
+
+#[tokio::test]
+async fn mknod_and_create_get_the_umask() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    // mode, rdev, umask, padding
+    let mknod = [1u32, 2, 3, 0].map(u32::to_ne_bytes).concat();
+    // flags, mode, umask, padding
+    let create = [4u32, 5, 6, 0].map(u32::to_ne_bytes).concat();
+    for (opcode, unique, body) in [
+        (fuse_opcode::FUSE_MKNOD, 2, mknod),
+        (fuse_opcode::FUSE_CREATE, 3, create),
+    ] {
+        harness.send(opcode as u32, unique, ROOT, &[&body[..], b"a\0"].concat());
+        assert_eq!(
+            out_header(&harness.reply().await),
+            (FUSE_OUT_HEADER_SIZE, -libc::EEXIST, unique)
+        );
+    }
+
+    let fs = harness.finish().await;
+    assert_eq!(
+        *fs.creations
+            .lock()
+            .expect("no test panics while holding the creations lock"),
+        [("mknod", 1, 2, 3), ("create", 5, 4, 6)]
+    );
 }
 
 /// The size of a reply record for an entry with a one-byte name.
