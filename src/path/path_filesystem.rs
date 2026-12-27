@@ -194,8 +194,11 @@ pub trait PathFilesystem {
     }
 
     /// get filesystem statistics.
+    ///
+    /// The default returns [`ReplyStatFs::new`], which reports no blocks and no free space.
+    /// Implement this if callers need real values.
     async fn statfs(&self, req: Request, path: &OsStr) -> Result<ReplyStatFs> {
-        Err(libc::ENOSYS.into())
+        Ok(ReplyStatFs::new())
     }
 
     /// release an open file. Release is called when there are no more references to an open file:
