@@ -240,6 +240,9 @@ pub trait PathFilesystem {
     }
 
     /// set an extended attribute.
+    ///
+    /// `position` is the byte offset in the attribute at which `value` starts. It can be non-zero
+    /// only on macOS, for `com.apple.ResourceFork`.
     async fn setxattr(
         &self,
         req: Request,
@@ -258,6 +261,10 @@ pub trait PathFilesystem {
     /// Otherwise, use [`ReplyXAttr::Data`] to send the value, or return `ERANGE` if it does not fit
     /// in `size` bytes. If the attribute does not exist, return `ENODATA` on Linux or `ENOATTR` on
     /// macOS and FreeBSD.
+    ///
+    /// On macOS, a read of `com.apple.ResourceFork` can start at a non-zero position. This method
+    /// does not get the position, so the session then replies `EINVAL` instead of the value. An
+    /// error from this method still reaches the kernel unchanged.
     async fn getxattr(
         &self,
         req: Request,

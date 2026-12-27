@@ -5163,6 +5163,11 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let data = data.to_vec();
 
+        #[cfg(target_os = "macos")]
+        let position = setxattr_in.position;
+        #[cfg(not(target_os = "macos"))]
+        let position = 0;
+
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
 
@@ -5178,7 +5183,6 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 request.unique, in_header.nodeid
             );
 
-            // TODO handle os X argument
             let resp_value = if let Err(err) = fs
                 .setxattr(
                     request,
@@ -5186,7 +5190,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     &name,
                     &data,
                     setxattr_in.flags,
-                    0,
+                    position,
                 )
                 .await
             {
@@ -5264,6 +5268,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             {
                 Err(err) => {
                     resp_sender.send_err(&request, err).await;
+                    return;
+                }
+
+                // `getxattr` does not get the position, so this value starts at offset 0. Refuse
+                // only now: on ENOTSUP, XNU reads the `._` file instead, at the right position.
+                // ENOSYS would turn off getxattr for the whole mount.
+                #[cfg(target_os = "macos")]
+                Ok(_) if getxattr_in.position != 0 => {
+                    resp_sender.send_err(&request, libc::EINVAL.into()).await;
                     return;
                 }
 
