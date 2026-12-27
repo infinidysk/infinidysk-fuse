@@ -1,8 +1,8 @@
 //! Opt-in Linux checks that shutdown ends while `invalid_inode` waits for a READ.
 //!
 //! The kernel wait cannot be interrupted, so a regression leaves a process that not even SIGKILL
-//! ends. Each case therefore mounts in a child process, and the parent aborts the connection of
-//! that one mount when the child runs out of time.
+//! ends. Each case therefore mounts in a child process, and the parent aborts the connections of
+//! its mounts when the child runs out of time.
 #![cfg(all(
     target_os = "linux",
     feature = "unprivileged",
@@ -15,14 +15,12 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::num::NonZeroU32;
-#[cfg(feature = "tokio-runtime")]
-use std::os::fd::AsRawFd;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use infinidysk_fuse::notify::Notify;
@@ -32,9 +30,10 @@ mod common;
 use common::{escape_mountinfo_path, is_mounted};
 
 const CHILD_DIR_ENV: &str = "INFINIDYSK_SHUTDOWN_HANG_DIR";
+const SECOND_MOUNT: &str = "second-mount";
 /// Limit for one step inside the child.
 const STEP: Duration = Duration::from_secs(10);
-/// Limit for the whole child, after which the parent aborts its connection.
+/// Limit for the whole child, after which the parent aborts its connections.
 const CHILD_LIMIT: Duration = Duration::from_secs(25);
 /// Long enough that the late requests below arrive while the first READ is still unanswered.
 const GRACE: Duration = Duration::from_secs(2);
@@ -129,6 +128,7 @@ impl Filesystem for HangingReads {
     }
 
     async fn lookup(&self, _: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
+        assert!(name != "panic", "handler panic for the regression test");
         if parent != ROOT || name != "file" {
             return Err(libc::ENOENT.into());
         }
@@ -168,8 +168,8 @@ impl Filesystem for HangingReads {
 
     async fn flush(&self, _: Request, _: Inode, _: u64, _: u64) -> Result<()> {
         self.0.flushes.fetch_add(1, Ordering::SeqCst);
-        if self.0.hang_flushes.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+        while self.0.hang_flushes.load(Ordering::SeqCst) {
+            Runtime::sleep(Duration::from_millis(1)).await;
         }
         Err(libc::ENOSYS.into())
     }
@@ -433,8 +433,8 @@ fn drop_runtime_with_write(runtime: Runtime, path: &Path) {
 /// and sends the second FUSE_FLUSH when nobody serves requests any more.
 #[cfg(feature = "tokio-runtime")]
 fn drop_runtime_during_unmount(path: &Path) {
-    // `exec` closes descriptors in ascending order. The files get these low numbers, so the helper
-    // still has its copy of the device when it flushes them.
+    // Without its own close of the device, the helper would still have a copy when it flushes these
+    // files: `exec` closes descriptors in ascending order up to Linux v7.3.
     let low_numbers = [(); 2].map(|()| std::fs::File::open("/dev/null").unwrap());
     let runtime = Runtime::multi_thread();
     let (mut handle, state) = mount(&runtime, path);
@@ -557,6 +557,56 @@ fn drop_handle_with_open_file(runtime: Runtime, path: &Path) {
     drop(file);
 }
 
+/// The helper that unmounts one mount flushes a file of another mount, whose session just ended.
+fn unmount_beside_an_ended_session(runtime: Runtime, path: &Path) {
+    let unmounted_path = path.with_file_name(SECOND_MOUNT);
+    let low_number = std::fs::File::open("/dev/null").unwrap();
+    let (mut unmounted, state) = mount(&runtime, &unmounted_path);
+    let own_device = device_fds();
+    let (ended, _) = mount(&runtime, path);
+    drop(low_number);
+    let files = [unmounted_path.join("file"), path.join("file")];
+    let files = runtime.wait_for("open", move || {
+        files.map(|file| std::fs::File::open(file).unwrap())
+    });
+
+    // The helper must wait for the first flush before it reaches the file of the ended session.
+    // `exec` closes descriptors in ascending order up to Linux v7.3, and in descending order since
+    // v7.4. So the file of `unmounted` has the lowest and the highest number.
+    let duplicate = |file: &std::fs::File, lowest: RawFd| {
+        let fd = nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(lowest)).unwrap();
+        // SAFETY: `fcntl` just created this descriptor, and nothing else owns it.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+    let duplicates = [duplicate(&files[1], 256), duplicate(&files[0], 512)];
+    let between = files[0].as_raw_fd() + 1..256;
+    assert!(between.contains(&files[1].as_raw_fd()));
+    assert!(device_fds().iter().all(|fd| between.contains(fd)));
+
+    state.hang_flushes.store(true, Ordering::SeqCst);
+    let (done, result) = mpsc::channel();
+    runtime.spawn(async move { done.send(unmounted.unmount_lazy().await) });
+    runtime.wait_until("the helper flushes", || {
+        state.flushes.load(Ordering::SeqCst) > 0
+    });
+    let panic = path.join("panic");
+    runtime
+        .wait_for("handler panic", move || std::fs::metadata(panic))
+        .expect_err("the handler panicked");
+    runtime.wait_until("the device of the ended session closes", || {
+        device_fds() == own_device
+    });
+    state.hang_flushes.store(false, Ordering::SeqCst);
+
+    // No limit here: `run_in_child` must abort the connections before this process can end.
+    result
+        .recv()
+        .unwrap()
+        .expect("open files do not refuse a lazy unmount");
+    drop((files, duplicates, ended));
+    runtime.wait_until("teardown ends", teardown_ended);
+}
+
 /// A player keeps a file open and waits for a read, so a normal unmount is refused.
 fn unmount_lazily_under_a_reader(runtime: Runtime, path: &Path) {
     let (mut handle, state) = mount(&runtime, path);
@@ -611,7 +661,8 @@ fn fusectl_dir(path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Runs `case` in a child process that mounts at its own directory.
+/// Runs `case` in a child process that mounts at its own directory. An empty directory for a
+/// [`SECOND_MOUNT`] is next to it.
 fn run_in_child(test: &str, case: impl FnOnce(&Path)) {
     if let Some(path) = std::env::var_os(CHILD_DIR_ENV) {
         case(Path::new(&path));
@@ -619,10 +670,14 @@ fn run_in_child(test: &str, case: impl FnOnce(&Path)) {
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let path = std::fs::canonicalize(directory.path()).unwrap();
+    let parent = std::fs::canonicalize(directory.path()).unwrap();
+    let paths = ["mount", SECOND_MOUNT].map(|name| parent.join(name));
+    for path in &paths {
+        std::fs::create_dir(path).unwrap();
+    }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--ignored", "--nocapture"])
-        .env(CHILD_DIR_ENV, &path)
+        .env(CHILD_DIR_ENV, &paths[0])
         .spawn()
         .unwrap();
     let wait = |child: &mut std::process::Child, limit: Duration| {
@@ -642,19 +697,19 @@ fn run_in_child(test: &str, case: impl FnOnce(&Path)) {
     let hung = status.is_none();
     if hung {
         let _ = child.kill();
-        // SIGKILL alone does not end the notification's wait.
-        if let Some(connection) = fusectl_dir(&path) {
+        // SIGKILL alone does not end the wait of a notification or of an unmount helper.
+        for connection in paths.iter().filter_map(|path| fusectl_dir(path)) {
             let _ = std::fs::write(connection.join("abort"), "1");
         }
         status = wait(&mut child, STEP);
     }
-    if is_mounted(&path) {
+    for path in paths.iter().filter(|path| is_mounted(path)) {
         // A reader that closed late makes the automatic unmount fail with EBUSY.
         let _ = std::process::Command::new("fusermount3")
             .args([OsStr::new("-uz"), OsStr::new("--"), path.as_os_str()])
             .status();
     }
-    if is_mounted(&path) {
+    if paths.iter().any(|path| is_mounted(path)) {
         let _ = directory.keep();
     }
 
@@ -739,6 +794,21 @@ fn a_file_open_in_this_process_does_not_block_teardown() {
             #[cfg(feature = "async-io-runtime")]
             let runtime = Runtime;
             drop_handle_with_open_file(runtime, path);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn unmount_does_not_wait_for_an_ended_session_of_another_mount() {
+    run_in_child(
+        "unmount_does_not_wait_for_an_ended_session_of_another_mount",
+        |path| {
+            #[cfg(feature = "tokio-runtime")]
+            let runtime = Runtime::multi_thread();
+            #[cfg(feature = "async-io-runtime")]
+            let runtime = Runtime;
+            unmount_beside_an_ended_session(runtime, path);
         },
     );
 }

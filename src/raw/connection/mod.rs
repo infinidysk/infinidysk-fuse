@@ -30,7 +30,7 @@ pub use async_io::FuseConnection;
 pub use tokio::FuseConnection;
 
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-pub(crate) use handoff::{mount_with_helper, unmount_unfinished};
+pub(crate) use handoff::{mount_with_helper, spawn_without_devices, unmount_unfinished};
 #[cfg(test)]
 pub(crate) use memory::KernelSide;
 #[cfg(target_os = "linux")]

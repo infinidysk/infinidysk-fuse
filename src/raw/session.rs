@@ -126,6 +126,11 @@ pub struct ConnectionInfo {
 ///
 /// On Linux, `MountHandle::unmount_lazy` detaches the mount even while files on it are open.
 ///
+/// On Linux, close the files that your program has open on the mount before the session ends.
+/// Otherwise a child process that your program starts at that moment can hang in `exec`: the kernel
+/// flushes the child's copies of those files, and the child's copy of the FUSE device keeps the
+/// connection open.
+///
 /// Dropping the handle signals the session owner to stop dispatch and attempt a non-lazy
 /// best-effort unmount without blocking the dropping thread. It never falls back to a lazy detach
 /// (`MNT_DETACH` / `fusermount3 -z`). Keep the runtime alive for teardown. The owner stops
@@ -628,18 +633,24 @@ impl ResponseSender {
 
     /// Send a notification in a single write. An error the kernel scopes to this notification
     /// is returned without ending the session; any other error also signals teardown.
-    pub(crate) async fn send_notification(&self, bufs: &[IoSlice<'_>]) -> IoResult<()> {
+    pub(crate) async fn send_notification(self: Arc<Self>, bufs: &[IoSlice<'_>]) -> IoResult<()> {
         let Some(guard) = self.notifications.enter() else {
             return Err(IoError::from_raw_os_error(libc::ENODEV));
         };
 
         #[cfg(target_os = "linux")]
-        let result = self.write_notification(bufs, guard).await;
+        let (result, sender) = {
+            let sender = Arc::downgrade(&self);
+            let write = self.write_notification(bufs, guard);
+            // The caller can stop polling and keep this future. It must not keep the device open.
+            drop(self);
+            (write.await, sender.upgrade())
+        };
         #[cfg(not(target_os = "linux"))]
-        let result = {
+        let (result, sender) = {
             let res = self.connection.write_vectored(bufs).await;
             drop(guard);
-            res
+            (res, Some(self))
         };
 
         let err = match result {
@@ -657,19 +668,22 @@ impl ResponseSender {
             warn!(%err, "kernel rejected a notification, the session continues");
         } else {
             error!(%err, "notification write failed");
-            self.fail();
+            if let Some(sender) = sender {
+                sender.fail();
+            }
         }
         Err(err)
     }
 
     /// Linux v6.12 fuse_reverse_inval_entry waits for a parent inode lock that a pending lookup holds
-    /// until its reply is written, so the write must not block an executor worker.
+    /// until its reply is written, so the write must not block an executor worker. This call
+    /// queues the write, even when nobody polls the returned future.
     #[cfg(target_os = "linux")]
-    async fn write_notification(
+    fn write_notification(
         &self,
         bufs: &[IoSlice<'_>],
         guard: NotificationGuard,
-    ) -> IoResult<usize> {
+    ) -> impl Future<Output = IoResult<usize>> + Send + use<> {
         let mut message = Vec::with_capacity(bufs.iter().map(|buf| buf.len()).sum());
         for buf in bufs {
             message.extend_from_slice(buf);
@@ -681,14 +695,19 @@ impl ResponseSender {
         };
 
         #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
-        return self
-            .runtime
-            .spawn_blocking(write)
-            .await
-            .map_err(|err| IoError::other(format!("notification write task failed: {err}")))?;
+        {
+            let write = self.runtime.spawn_blocking(write);
+            async move {
+                write.await.unwrap_or_else(|err| {
+                    Err(IoError::other(format!(
+                        "notification write task failed: {err}"
+                    )))
+                })
+            }
+        }
 
         #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
-        task::spawn_blocking(write).await
+        task::spawn_blocking(write)
     }
 }
 
@@ -777,7 +796,7 @@ struct Rejecter {
 }
 
 /// Whether a kernel call of the library can still wait for a request, without the session. The
-/// notification write in flight, and the unmount helper until its `exec` is done, also keep the
+/// notification write in flight, and an unmount helper that still has its copy, also keep the
 /// device open, so the kernel does not end that request by itself.
 #[cfg(target_os = "linux")]
 fn needs_answers(connection: &FuseConnection, notifications: &NotificationGate) -> bool {
@@ -868,7 +887,7 @@ impl Drop for RequestTasks {
     fn drop(&mut self) {
         self.notifications.close();
         // The kernel does not end these while anything else keeps the device open: a notification
-        // in flight, the teardown, or an unmount helper that has not finished `exec`.
+        // in flight, the teardown, or an unmount helper that still has its copy.
         for unique in self
             .running
             .iter()

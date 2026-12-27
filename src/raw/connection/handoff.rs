@@ -9,7 +9,7 @@
 //! another thread forks in that short window can still inherit the descriptor.
 
 #[cfg(target_os = "linux")]
-use std::ffi::OsStr;
+use std::ffi::{CStr, CString, OsStr};
 #[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io::{self, IoSliceMut, Read};
@@ -18,7 +18,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::process::{Command, ExitStatus};
 
 use nix::sys::socket::{self, AddressFamily, ControlMessageOwned, MsgFlags, SockFlag, SockType};
@@ -73,10 +73,90 @@ pub(super) fn spawn_helper<T>(
             Ok(())
         });
     }
+    #[cfg(target_os = "linux")]
+    close_devices_before_exec(&mut command);
 
     let spawned = spawn(command);
     drop(helper_end);
     spawned
+}
+
+/// Makes the child of `command` close its copies of the FUSE devices before `exec`.
+///
+/// `exec` closes the close-on-exec files. For a file on a FUSE mount, the kernel then sends
+/// FUSE_FLUSH and waits for the answer, and no signal ends that wait. When nobody serves the mount
+/// any more, the wait ends when the last copy of its device closes. The child must not hold that
+/// copy, because it would wait for itself.
+#[cfg(target_os = "linux")]
+fn close_devices_before_exec(command: &mut Command) {
+    // ponytail: two cases remain. The child keeps a device that another thread opens while or
+    // after this list is read. A file that the new stdin, stdout or stderr replaces is flushed
+    // before the closure runs. To cover both, start the helpers from a process without copies,
+    // for example one that starts before the first mount.
+    let Ok(entries) = std::fs::read_dir("/proc/thread-self/fd") else {
+        return;
+    };
+    let devices = entries
+        .filter_map(|entry| {
+            let number = entry.ok()?.file_name();
+            let fd: RawFd = number.to_str()?.parse().ok()?;
+            let link = CString::new(format!("/proc/thread-self/fd/{fd}")).ok()?;
+            is_fuse_device(&link).then_some((fd, link))
+        })
+        .collect::<Vec<_>>();
+    if devices.is_empty() {
+        return;
+    }
+
+    // SAFETY: the closure runs in the forked child before exec. It allocates nothing, and only
+    // calls `readlink` and `close`, which are async-signal-safe. The child has its own descriptor
+    // table, so it closes nothing in this process.
+    unsafe {
+        command.pre_exec(move || {
+            for (fd, link) in &devices {
+                // The number can have a new use since the list was read.
+                if is_fuse_device(link) {
+                    libc::close(*fd);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Whether `link`, an entry of a descriptor directory in procfs, names the FUSE device. Unlike
+/// `fstat`, this sends no request to the filesystem of an open file. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn is_fuse_device(link: &CStr) -> bool {
+    const DEVICE: &[u8] = b"/dev/fuse";
+
+    // One byte more, so that a longer target does not match.
+    let mut target = [0_u8; DEVICE.len() + 1];
+    // SAFETY: `link` ends with NUL, and `readlink` writes at most `target.len()` bytes to `target`.
+    let len = unsafe { libc::readlink(link.as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+    usize::try_from(len).is_ok_and(|len| target.get(..len) == Some(DEVICE))
+}
+
+/// Spawns an unmount helper whose child closes the FUSE devices before `exec`.
+///
+/// Such a child needs a `fork`, which can fail with strict overcommit accounting, and two free
+/// descriptors for its error pipe. Without them, the helper starts in the normal way: an unmount
+/// that fails is worse than the rare hang.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_without_devices(build: impl Fn() -> Command) -> io::Result<Child> {
+    let mut command = build();
+    close_devices_before_exec(&mut command);
+    match command.spawn() {
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOMEM | libc::EMFILE | libc::ENFILE)
+            ) =>
+        {
+            build().spawn()
+        }
+        spawned => spawned,
+    }
 }
 
 /// Mounts `mount_path` with `fusermount3` and returns the device. Blocks until the helper exits.
@@ -187,14 +267,17 @@ fn helper_message(helper: &std::path::Path, stderr: &str) -> String {
 /// that this also works when descriptors ran out.
 #[cfg(target_os = "linux")]
 pub(crate) fn unmount_unfinished(fusermount: &std::path::Path, mount_path: &OsStr) {
-    let status = Command::new(fusermount)
-        .args([
+    let helper = || {
+        let mut command = Command::new(fusermount);
+        command.args([
             OsStr::new("-u"),
             OsStr::new("-z"),
             OsStr::new("--"),
             mount_path,
-        ])
-        .status();
+        ]);
+        command
+    };
+    let status = spawn_without_devices(helper).and_then(|mut child| child.wait());
 
     let path = mount_path.display();
     match status {
