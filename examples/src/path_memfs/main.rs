@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Cursor, Write};
 use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, BufMut, BytesMut};
@@ -25,7 +26,8 @@ const RENAME_EXCHANGE: u32 = 1 << 1;
 #[derive(Debug)]
 enum Entry {
     Dir(Dir),
-    File(File),
+    /// Shared with the open handles, so the data outlives the name.
+    File(Arc<Mutex<File>>),
 }
 
 impl Entry {
@@ -50,24 +52,31 @@ impl Entry {
                 blksize: 0,
             },
 
-            Entry::File(file) => FileAttr {
-                size: file.content.len() as _,
-                blocks: 0,
-                atime: SystemTime::UNIX_EPOCH,
-                mtime: SystemTime::UNIX_EPOCH,
-                ctime: SystemTime::UNIX_EPOCH,
-                #[cfg(target_os = "macos")]
-                crtime: SystemTime::UNIX_EPOCH,
-                kind: FileType::RegularFile,
-                perm: infinidysk_fuse::perm_from_mode_and_kind(FileType::RegularFile, file.mode),
-                nlink: 0,
-                uid: 0,
-                gid: 0,
-                rdev: 0,
-                #[cfg(target_os = "macos")]
-                flags: 0,
-                blksize: 0,
-            },
+            Entry::File(file) => {
+                let file = lock(file);
+
+                FileAttr {
+                    size: file.content.len() as _,
+                    blocks: 0,
+                    atime: SystemTime::UNIX_EPOCH,
+                    mtime: SystemTime::UNIX_EPOCH,
+                    ctime: SystemTime::UNIX_EPOCH,
+                    #[cfg(target_os = "macos")]
+                    crtime: SystemTime::UNIX_EPOCH,
+                    kind: FileType::RegularFile,
+                    perm: infinidysk_fuse::perm_from_mode_and_kind(
+                        FileType::RegularFile,
+                        file.mode,
+                    ),
+                    nlink: 0,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    #[cfg(target_os = "macos")]
+                    flags: 0,
+                    blksize: 0,
+                }
+            }
         }
     }
 
@@ -80,6 +89,8 @@ impl Entry {
             }
 
             Entry::File(file) => {
+                let mut file = lock(file);
+
                 if let Some(size) = set_attr.size {
                     file.content.resize(size as _, 0);
                 }
@@ -125,6 +136,25 @@ struct File {
 #[derive(Debug)]
 struct InnerFs {
     root: Entry,
+    handles: BTreeMap<u64, Arc<Mutex<File>>>,
+    last_handle: u64,
+}
+
+impl InnerFs {
+    /// Keeps `file` until the returned handle is released.
+    fn open(&mut self, file: Arc<Mutex<File>>) -> u64 {
+        self.last_handle += 1;
+        self.handles.insert(self.last_handle, file);
+
+        self.last_handle
+    }
+
+    /// Finds the file of an open handle. Its path can be gone, or belong to another file by now.
+    fn file(&self, fh: u64) -> Result<&Arc<Mutex<File>>> {
+        self.handles
+            .get(&fh)
+            .ok_or_else(|| Errno::from(libc::EBADF))
+    }
 }
 
 #[derive(Debug)]
@@ -137,6 +167,8 @@ impl Fs {
                 children: Default::default(),
                 mode: 0o755,
             }),
+            handles: Default::default(),
+            last_handle: 0,
         }))
     }
 
@@ -215,9 +247,15 @@ impl PathFilesystem for Fs {
         &self,
         _req: Request,
         path: Option<&OsStr>,
-        _fh: Option<u64>,
+        fh: Option<u64>,
         _flags: u32,
     ) -> Result<ReplyAttr> {
+        if let Some(fh) = fh {
+            let file = Entry::File(self.0.read().await.file(fh)?.clone());
+
+            return Ok(ReplyAttr::new(TTL, file.attr()));
+        }
+
         let path = path.ok_or_else(Errno::new_not_exist)?.to_string_lossy();
 
         debug!("get attr path {}", path);
@@ -244,9 +282,15 @@ impl PathFilesystem for Fs {
         &self,
         _req: Request,
         path: Option<&OsStr>,
-        _fh: Option<u64>,
+        fh: Option<u64>,
         set_attr: SetAttr,
     ) -> Result<ReplyAttr> {
+        if let Some(fh) = fh {
+            let mut file = Entry::File(self.0.read().await.file(fh)?.clone());
+
+            return Ok(ReplyAttr::new(TTL, file.set_attr(set_attr)));
+        }
+
         let path = path.ok_or_else(Errno::new_not_exist)?.to_string_lossy();
         let paths = split_path(&path);
 
@@ -477,7 +521,8 @@ impl PathFilesystem for Fs {
 
         debug!("open path {}", path);
 
-        let mut entry = &self.0.read().await.root;
+        let inner = &mut *self.0.write().await;
+        let mut entry = &inner.root;
 
         for path in paths {
             if let Entry::Dir(dir) = entry {
@@ -490,45 +535,29 @@ impl PathFilesystem for Fs {
             }
         }
 
-        if entry.is_dir() {
-            Err(Errno::new_is_dir())
-        } else {
-            // reply flags are FOPEN_* bits, not the open(2) flags
-            Ok(ReplyOpen::new(0, 0))
+        match entry {
+            Entry::Dir(_) => Err(Errno::new_is_dir()),
+            Entry::File(file) => {
+                let file = file.clone();
+
+                // reply flags are FOPEN_* bits, not the open(2) flags
+                Ok(ReplyOpen::new(inner.open(file), 0))
+            }
         }
     }
 
     async fn read(
         &self,
         _req: Request,
-        path: Option<&OsStr>,
-        _fh: u64,
+        _path: Option<&OsStr>,
+        fh: u64,
         offset: u64,
         size: u32,
     ) -> Result<ReplyData> {
-        let path = path.ok_or_else(Errno::new_not_exist)?.to_string_lossy();
-        let paths = split_path(&path);
+        debug!(fh, "read");
 
-        debug!("read path {}", path);
-
-        let mut entry = &self.0.read().await.root;
-
-        for path in paths {
-            if let Entry::Dir(dir) = entry {
-                entry = dir
-                    .children
-                    .get(OsStr::new(path))
-                    .ok_or_else(Errno::new_not_exist)?;
-            } else {
-                return Err(Errno::new_is_not_dir());
-            }
-        }
-
-        let file = if let Entry::File(file) = entry {
-            file
-        } else {
-            return Err(Errno::new_is_dir());
-        };
+        let inner = self.0.read().await;
+        let file = lock(inner.file(fh)?);
 
         let mut cursor = Cursor::new(&file.content);
         cursor.set_position(offset);
@@ -541,36 +570,17 @@ impl PathFilesystem for Fs {
     async fn write(
         &self,
         _req: Request,
-        path: Option<&OsStr>,
-        _fh: u64,
+        _path: Option<&OsStr>,
+        fh: u64,
         offset: u64,
         data: &[u8],
         _write_flags: u32,
         _flags: u32,
     ) -> Result<ReplyWrite> {
-        let path = path.ok_or_else(Errno::new_not_exist)?.to_string_lossy();
-        let paths = split_path(&path);
+        debug!(fh, "write");
 
-        debug!("write path {}, paths {:?}", path, paths);
-
-        let mut entry = &mut self.0.write().await.root;
-
-        for path in paths {
-            if let Entry::Dir(dir) = entry {
-                entry = dir
-                    .children
-                    .get_mut(OsStr::new(path))
-                    .ok_or_else(Errno::new_not_exist)?;
-            } else {
-                return Err(Errno::new_is_not_dir());
-            }
-        }
-
-        let file = if let Entry::File(file) = entry {
-            file
-        } else {
-            return Err(Errno::new_is_dir());
-        };
+        let inner = self.0.read().await;
+        let file = &mut *lock(inner.file(fh)?);
 
         let offset = offset as usize;
 
@@ -598,11 +608,13 @@ impl PathFilesystem for Fs {
         &self,
         _req: Request,
         _path: Option<&OsStr>,
-        _fh: u64,
+        fh: u64,
         _flags: u32,
         _lock_owner: u64,
         _flush: bool,
     ) -> Result<()> {
+        self.0.write().await.handles.remove(&fh);
+
         Ok(())
     }
 
@@ -644,7 +656,8 @@ impl PathFilesystem for Fs {
 
         debug!("create parent path {}, name {:?}", path, name);
 
-        let mut entry = &mut self.0.write().await.root;
+        let inner = &mut *self.0.write().await;
+        let mut entry = &mut inner.root;
 
         for path in paths {
             if let Entry::Dir(dir) = entry {
@@ -662,16 +675,17 @@ impl PathFilesystem for Fs {
                 return Err(Errno::new_exist());
             }
 
-            let entry = Entry::File(File {
+            let file = Arc::new(Mutex::new(File {
                 content: Default::default(),
                 mode: mode as mode_t,
-            });
+            }));
+            let entry = Entry::File(file.clone());
             let attr = entry.attr();
 
             dir.children.insert(name.to_owned(), entry);
 
             // reply flags are FOPEN_* bits, not the open(2) flags
-            Ok(ReplyCreated::new(TTL, TTL, attr, 0, 0))
+            Ok(ReplyCreated::new(TTL, TTL, attr, inner.open(file), 0))
         } else {
             Err(Errno::new_is_not_dir())
         }
@@ -684,35 +698,16 @@ impl PathFilesystem for Fs {
     async fn fallocate(
         &self,
         _req: Request,
-        path: Option<&OsStr>,
-        _fh: u64,
+        _path: Option<&OsStr>,
+        fh: u64,
         offset: u64,
         length: u64,
         mode: u32,
     ) -> Result<()> {
         use std::os::raw::c_int;
 
-        let path = path.ok_or_else(Errno::new_not_exist)?.to_string_lossy();
-        let paths = split_path(&path);
-
-        let mut entry = &mut self.0.write().await.root;
-
-        for path in paths {
-            if let Entry::Dir(dir) = entry {
-                entry = dir
-                    .children
-                    .get_mut(OsStr::new(path))
-                    .ok_or_else(Errno::new_not_exist)?;
-            } else {
-                return Err(Errno::new_is_not_dir());
-            }
-        }
-
-        let file = if let Entry::File(file) = entry {
-            file
-        } else {
-            return Err(Errno::new_is_dir());
-        };
+        let inner = self.0.read().await;
+        let file = &mut *lock(inner.file(fh)?);
 
         let offset = offset as usize;
         let length = length as usize;
@@ -839,32 +834,13 @@ impl PathFilesystem for Fs {
     async fn lseek(
         &self,
         _req: Request,
-        path: Option<&OsStr>,
-        _fh: u64,
+        _path: Option<&OsStr>,
+        fh: u64,
         offset: u64,
         whence: u32,
     ) -> Result<ReplyLSeek> {
-        let path = path.ok_or_else(Errno::new_not_exist)?.to_string_lossy();
-        let paths = split_path(&path);
-
-        let mut entry = &self.0.read().await.root;
-
-        for path in paths {
-            if let Entry::Dir(dir) = entry {
-                entry = dir
-                    .children
-                    .get(OsStr::new(path))
-                    .ok_or_else(Errno::new_not_exist)?;
-            } else {
-                return Err(Errno::new_is_not_dir());
-            }
-        }
-
-        let file = if let Entry::File(file) = entry {
-            file
-        } else {
-            return Err(Errno::new_is_dir());
-        };
+        let inner = self.0.read().await;
+        let file = lock(inner.file(fh)?);
 
         let size = file.content.len() as u64;
 
@@ -902,6 +878,10 @@ impl PathFilesystem for Fs {
 
         Ok(ReplyCopyFileRange::new(u64::from(written)))
     }
+}
+
+fn lock(file: &Mutex<File>) -> MutexGuard<'_, File> {
+    file.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Finds the directory at `path`.
@@ -983,5 +963,31 @@ async fn main() -> std::io::Result<()> {
                 Err(err) => return Err(err),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unlinked_file_lives_until_its_last_release() {
+        let fs = Fs::new();
+        let req = Request::default();
+        let [root, name, path] = ["/", "file", "/file"].map(OsStr::new);
+
+        let first = fs.create(req, root, name, 0o600, 0, 0).await.unwrap().fh;
+        let second = fs.open(req, path, 0).await.unwrap().fh;
+        let file = Arc::downgrade(fs.0.read().await.file(first).unwrap());
+
+        fs.unlink(req, root, name).await.unwrap();
+        fs.release(req, None, first, 0, 0, false).await.unwrap();
+        assert_eq!(file.strong_count(), 1);
+        fs.write(req, None, second, 0, b"data", 0, 0).await.unwrap();
+        let released = fs.write(req, None, first, 0, b"data", 0, 0).await;
+        assert_eq!(released.unwrap_err(), libc::EBADF.into());
+
+        fs.release(req, None, second, 0, 0, false).await.unwrap();
+        assert_eq!(file.strong_count(), 0);
     }
 }

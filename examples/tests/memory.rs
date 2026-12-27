@@ -71,6 +71,7 @@ fn check(binary: &str) {
     let (done, wait) = mpsc::channel();
     let checks = thread::spawn(move || {
         check_files(&root);
+        check_unlinked(&root);
         check_rename2(&root);
         check_rename_onto_directory(&root);
         let _ = done.send(());
@@ -83,6 +84,31 @@ fn check(binary: &str) {
     if let Err(err) = checks.join() {
         panic::resume_unwind(err);
     }
+}
+
+fn check_unlinked(root: &Path) {
+    let path = root.join("unlinked");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let first = options.clone().create_new(true).open(&path).unwrap();
+    // `try_clone` would share the handle of the example.
+    let second = options.open(&path).unwrap();
+
+    assert_eq!(first.write_at(b"hello", 0).unwrap(), 5);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(first.write_at(b" world", 5).unwrap(), 6);
+    assert!(!path.try_exists().unwrap());
+
+    // another file with the same name
+    fs::write(&path, b"new").unwrap();
+    assert_eq!(first.write_at(b"!", 11).unwrap(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+
+    // The only read of the old file. The kernel could answer a second one from its cache.
+    drop(first);
+    let mut content = [0; 16];
+    let size = second.read_at(&mut content, 0).unwrap();
+    assert_eq!(&content[..size], b"hello world!");
 }
 
 fn check_files(root: &Path) {
