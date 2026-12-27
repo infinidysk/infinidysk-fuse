@@ -1,10 +1,5 @@
 //! Opt-in Linux checks that a failed session still unmounts.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime"),
-    feature = "unprivileged"
-))]
+#![cfg(all(target_os = "linux", feature = "unprivileged"))]
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::Debug;
@@ -817,6 +812,11 @@ fn run_without_unique_mount_ids<F: Future<Output = ()> + 'static>(test: fn() -> 
         return;
     }
 
+    // Threads inherit the filter. All tests of this process share the threads of this executor, so
+    // they must start before the filter.
+    #[cfg(feature = "async-io-runtime")]
+    async_global_executor::init();
+
     let run = move || {
         let op = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
             code: code as u16,
@@ -975,7 +975,8 @@ fn without_unique_mount_ids_an_external_unmount_is_not_an_error() {
 
 /// The runtime stops after the session failed, but before the owner of the mount knows it. Nobody
 /// serves the device any more, so the unmount must not keep it open: the helper inherits the open
-/// file, and `exec` waits for the reply to its flush.
+/// file, and `exec` waits for the reply to its flush. The global executor of async-io does not stop.
+#[cfg(feature = "tokio-runtime")]
 #[test]
 #[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
 fn without_unique_mount_ids_dropping_the_runtime_closes_the_device() {
@@ -987,6 +988,7 @@ fn without_unique_mount_ids_dropping_the_runtime_closes_the_device() {
     });
 }
 
+#[cfg(feature = "tokio-runtime")]
 fn drop_the_runtime_after_a_session_error() {
     let _ = installed_drop_teardown_tracker();
     let checks = tokio::runtime::Runtime::new().unwrap();

@@ -325,7 +325,7 @@ directory.
 | FreeBSD | `fusefs` | `nmount`. Works without root outside a jail when `vfs.usermount=1` and you own the mount point. See [FreeBSD releases and jails](#freebsd-releases-and-jails). `mount_with_unprivileged` (with `unprivileged` feature) delegates to `mount`. |
 
 CI builds and tests all three platforms (including mounted integration tests
-on Linux). The mount point must be empty unless you set
+on Linux and FreeBSD). The mount point must be empty unless you set
 `MountOptions::nonempty(true)`.
 
 ### Linux `/proc` and seccomp
