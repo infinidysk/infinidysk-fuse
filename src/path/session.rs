@@ -42,8 +42,8 @@ impl Session {
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
     /// [`MountOptions::export_support`] is enabled, which the path layer does not support, or, on
-    /// Linux, when [`MountOptions::custom_options`] includes the `auto_unmount` option, which is not
-    /// supported.
+    /// Linux, when [`MountOptions::allow_root`] is enabled or [`MountOptions::custom_options`]
+    /// includes the `auto_unmount` option, which are not supported.
     ///
     /// On FreeBSD, it also returns this error when [`MountOptions::allow_root`] is enabled, or when
     /// [`MountOptions::custom_options`] includes `max_read=0`.
@@ -75,7 +75,8 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
-    /// [`MountOptions::export_support`] is enabled, which the path layer does not support.
+    /// [`MountOptions::export_support`] is enabled, which the path layer does not support, or, on
+    /// Linux, when [`MountOptions::allow_root`] is enabled, which is not supported.
     ///
     /// On FreeBSD, it also returns this error when [`MountOptions::allow_root`] is enabled, or when
     /// [`MountOptions::custom_options`] includes `max_read=0`.
@@ -181,6 +182,27 @@ mod tests {
             .expect_err("export_support must be rejected");
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mounts_reject_allow_root() {
+        fn check(result: io::Result<raw::MountHandle>) {
+            let err = result.expect_err("allow_root must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("allow_root"), "{err}");
+        }
+
+        for allow_other in [false, true] {
+            let session = || {
+                let mut options = MountOptions::default();
+                options.allow_root(true).allow_other(allow_other);
+                Session::new(options)
+            };
+            check(session().mount(Unused, MOUNT_PATH).await);
+            #[cfg(feature = "unprivileged")]
+            check(session().mount_with_unprivileged(Unused, MOUNT_PATH).await);
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
