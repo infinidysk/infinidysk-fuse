@@ -59,6 +59,7 @@ pub struct MountOptions {
     pub(crate) handle_killpriv: bool,
     pub(crate) write_back: bool,
     pub(crate) force_readdir_plus: bool,
+    pub(crate) disable_readdir_plus: bool,
     pub(crate) atomic_o_trunc: bool,
     pub(crate) export_support: bool,
     pub(crate) posix_acl: bool,
@@ -351,10 +352,28 @@ impl MountOptions {
     /// force filesystem use readdirplus only, when kernel use readdir will return `ENOSYS`,
     /// default is disable.
     ///
+    /// `false` does not turn `readdirplus` off. Use
+    /// [`disable_readdir_plus`](Self::disable_readdir_plus) for that.
+    ///
     /// # Notes:
-    /// this may don't work with some old Linux Kernel.
+    ///
+    /// Every listing fails where the kernel uses only `readdir`, even if the filesystem implements
+    /// it: on FreeBSD, on macOS (FUSE protocol 7.19) and on Linux before 3.9.
     pub fn force_readdir_plus(&mut self, force_readdir_plus: bool) -> &mut Self {
         self.force_readdir_plus = force_readdir_plus;
+
+        self
+    }
+
+    /// do not negotiate `readdirplus`, so that the kernel uses only `readdir`, default is `false`.
+    ///
+    /// Enable this if the filesystem implements `readdir` but not `readdirplus`. By default, Linux
+    /// starts each listing with `readdirplus`, and the listing fails if that returns `ENOSYS`.
+    ///
+    /// This has no effect together with
+    /// [`force_readdir_plus(true)`](Self::force_readdir_plus).
+    pub fn disable_readdir_plus(&mut self, disable_readdir_plus: bool) -> &mut Self {
+        self.disable_readdir_plus = disable_readdir_plus;
 
         self
     }
