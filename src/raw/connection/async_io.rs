@@ -15,6 +15,8 @@ use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "freebsd")]
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(
     all(target_os = "linux", feature = "unprivileged"),
     target_os = "macos"
@@ -421,7 +423,13 @@ impl NonBlockFuseConnection {
     fn new() -> io::Result<Self> {
         const DEV_FUSE: &str = "/dev/fuse";
 
-        let file = OpenOptions::new().write(true).read(true).open(DEV_FUSE)?;
+        // `Async::new` cannot set `O_NONBLOCK` later: `/dev/fuse` has no `d_ioctl`, so `F_SETFL`
+        // fails with ENODEV when it changes that flag.
+        let file = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(DEV_FUSE)?;
 
         Ok(Self {
             fd: Async::new(Arc::new(file.into()))?,
