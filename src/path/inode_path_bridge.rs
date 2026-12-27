@@ -26,6 +26,10 @@ use crate::{Inode, Result};
 
 const ROOT_INODE: Inode = 1;
 
+/// The most directory entries to reserve space for up front. A size hint can be
+/// far larger than the listing, or wrong. Longer listings still grow.
+const MAX_RESERVED_ENTRIES: usize = 16 * 1024;
+
 /// `RENAME_EXCHANGE` of rename2 on Linux.
 const RENAME_EXCHANGE: u32 = 1 << 1;
 
@@ -901,7 +905,7 @@ where
         let entries = children.entries;
         futures_util::pin_mut!(entries);
 
-        let entries_size = entries.size_hint().1.unwrap_or(0);
+        let entries_size = entries.size_hint().0.min(MAX_RESERVED_ENTRIES);
         let mut entry_list = Vec::with_capacity(entries_size);
 
         while let Some(entry) = entries.next().await {
@@ -1220,7 +1224,9 @@ where
         let entries = children.entries;
         futures_util::pin_mut!(entries);
 
-        reply.entries.reserve(entries.size_hint().1.unwrap_or(0));
+        reply
+            .entries
+            .reserve(entries.size_hint().0.min(MAX_RESERVED_ENTRIES));
 
         while let Some(entry) = entries.next().await {
             let entry = match entry {
@@ -1504,6 +1510,28 @@ mod tests {
         stall_after: Option<usize>,
     }
 
+    impl Listing {
+        /// The size hint has an upper bound of `usize::MAX` if the listing does
+        /// not stall. Reserving that much panics.
+        fn entries<T: Send>(
+            &self,
+            entry: impl Fn(usize) -> T + Send,
+        ) -> impl Stream<Item = Result<T>> + Send {
+            let fail_after = self.fail_after;
+            let entries = (0..usize::MAX).map_while(move |i| {
+                if fail_after == Some(i) {
+                    return Some(Err(Errno::from(libc::EIO)));
+                }
+
+                (i < 10).then(|| Ok(entry(i)))
+            });
+
+            stream::iter(entries)
+                .take(self.stall_after.unwrap_or(usize::MAX))
+                .chain(stream::pending().take(usize::from(self.stall_after.is_some())))
+        }
+    }
+
     const ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(1);
     const ATTR_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1643,6 +1671,26 @@ mod tests {
             ))
         }
 
+        async fn readdir<'a>(
+            &'a self,
+            _req: Request,
+            _path: &'a OsStr,
+            _fh: u64,
+            _offset: u64,
+        ) -> Result<
+            crate::path::reply::ReplyDirectory<
+                impl Stream<Item = Result<crate::path::reply::DirectoryEntry>> + Send + 'a,
+            >,
+        > {
+            let entries = self.entries(|i| crate::path::reply::DirectoryEntry {
+                kind: crate::FileType::RegularFile,
+                name: OsString::from(format!("f{i}")),
+                offset: i as u64 + 1,
+            });
+
+            Ok(crate::path::reply::ReplyDirectory { entries })
+        }
+
         async fn readdirplus<'a>(
             &'a self,
             _req: Request,
@@ -1655,25 +1703,14 @@ mod tests {
                 impl Stream<Item = Result<crate::path::reply::DirectoryEntryPlus>> + Send + 'a,
             >,
         > {
-            let entries = (0..10).map(move |i| {
-                if self.fail_after == Some(i) {
-                    return Err(Errno::from(libc::EIO));
-                }
-
-                Ok(crate::path::reply::DirectoryEntryPlus {
-                    kind: crate::FileType::RegularFile,
-                    name: OsString::from(format!("f{i}")),
-                    offset: i as u64 + 1,
-                    attr: file_attr(),
-                    entry_ttl: std::time::Duration::from_secs(1),
-                    attr_ttl: std::time::Duration::from_secs(1),
-                })
+            let entries = self.entries(|i| crate::path::reply::DirectoryEntryPlus {
+                kind: crate::FileType::RegularFile,
+                name: OsString::from(format!("f{i}")),
+                offset: i as u64 + 1,
+                attr: file_attr(),
+                entry_ttl: std::time::Duration::from_secs(1),
+                attr_ttl: std::time::Duration::from_secs(1),
             });
-
-            let stall_after = self.stall_after;
-            let entries = stream::iter(entries)
-                .take(stall_after.unwrap_or(usize::MAX))
-                .chain(stream::iter(stall_after).flat_map(|_| stream::pending()));
 
             Ok(crate::path::reply::ReplyDirectoryPlus { entries })
         }
@@ -1749,6 +1786,17 @@ mod tests {
         let created = now(bridge.create(request(), ROOT_INODE, name, 0, 0)).unwrap();
         assert_eq!((created.entry_ttl, created.attr_ttl), (ENTRY_TTL, ATTR_TTL));
         assert_eq!((created.fh, created.flags), (5, 3));
+    }
+
+    #[test]
+    fn readdir_ignores_a_huge_upper_size_hint() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let reply = now(bridge.readdir(request(), ROOT_INODE, 0, 0)).unwrap();
+
+        assert_eq!(now(reply.entries.collect::<Vec<_>>()).len(), 10);
     }
 
     #[test]
