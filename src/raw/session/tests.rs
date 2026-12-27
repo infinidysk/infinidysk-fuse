@@ -62,6 +62,13 @@ struct TestFs {
     max_background: Option<NonZeroU16>,
     congestion_threshold: Option<NonZeroU16>,
     panic_in_ready: AtomicBool,
+    /// `init` or `ready` signals `startup_entered` and waits for `startup_gate`.
+    gate_init: AtomicBool,
+    gate_ready: AtomicBool,
+    startup_entered: Signal,
+    startup_gate: Signal,
+    /// If set, the gated `init` or `ready` stops the session just before it ends.
+    stop_at_startup_end: std::sync::OnceLock<Arc<async_notify::Notify>>,
     /// `destroy` signals `destroy_entered` and waits for `destroy_gate`.
     gate_destroy: AtomicBool,
     destroy_entered: Signal,
@@ -71,7 +78,7 @@ struct TestFs {
     copy_length: AtomicU64,
     setxattr_position: AtomicU32,
     notify: Mutex<Option<Notify>>,
-    /// What `getattr`, `readdirplus` and `destroy` did, in order.
+    /// What a gated `init` or `ready`, `getattr`, `readdirplus` and `destroy` did, in order.
     events: Mutex<Vec<&'static str>>,
     /// `getattr` signals this on entry, then waits for `getattr_gate`.
     getattr_entered: Signal,
@@ -103,11 +110,30 @@ impl TestFs {
             .clone()
     }
 
+    async fn wait_in_startup(&self) {
+        let _ended = StartupCallEnded(self);
+        self.startup_entered.notify_one();
+        self.startup_gate.notified().await;
+        self.record("startup call resumed");
+        if let Some(stop) = self.stop_at_startup_end.get() {
+            stop.notify();
+        }
+    }
+
     fn unsent(&self) -> Vec<Inode> {
         self.unsent
             .lock()
             .expect("no test panics while holding the unsent lock")
             .clone()
+    }
+}
+
+/// Records `startup call ended` when the wait in `init` or `ready` completes or is dropped.
+struct StartupCallEnded<'a>(&'a TestFs);
+
+impl Drop for StartupCallEnded<'_> {
+    fn drop(&mut self) {
+        self.0.record("startup call ended");
     }
 }
 
@@ -135,6 +161,9 @@ impl Filesystem for TestFs {
             !self.panic_in_init.load(Ordering::SeqCst),
             "init panics to test dispatch panics"
         );
+        if self.gate_init.load(Ordering::SeqCst) {
+            self.wait_in_startup().await;
+        }
         if self.fail_init.load(Ordering::SeqCst) {
             return Err(libc::EXDEV.into());
         }
@@ -157,6 +186,9 @@ impl Filesystem for TestFs {
                 .notify
                 .lock()
                 .expect("no test panics while holding the notify lock") = Some(notify);
+            if self.gate_ready.load(Ordering::SeqCst) {
+                self.wait_in_startup().await;
+            }
         }
     }
 
@@ -3554,6 +3586,147 @@ async fn mount_options_callback_grace_cancels_slow_callbacks_before_destroy() {
     assert_eq!(fs.events(), vec!["getattr", "getattr ended", "destroy"]);
 }
 
+/// A filesystem that waits in `init` or in `ready`.
+fn slow_startup_fs(in_init: bool) -> TestFs {
+    let fs = TestFs::default();
+    let gate = if in_init {
+        &fs.gate_init
+    } else {
+        &fs.gate_ready
+    };
+    gate.store(true, Ordering::SeqCst);
+    fs
+}
+
+async fn send_init_and_wait_for_the_slow_call(kernel: &KernelSide, fs: &TestFs) {
+    kernel
+        .requests
+        .send(Ok(request_frame(
+            fuse_opcode::FUSE_INIT as u32,
+            1,
+            0,
+            &init_body(0),
+        )))
+        .expect("send init");
+    timeout(WAIT, fs.startup_entered.notified())
+        .await
+        .expect("the slow call starts within the timeout");
+}
+
+/// Asserts that the only reply answers INIT: with success before `ready`, and after a stop during
+/// `init` or a panic in it with an error on Linux and not at all elsewhere.
+fn assert_only_init_was_answered(kernel: &mut KernelSide, in_init: bool, case: &str) {
+    let replies: Vec<_> = std::iter::from_fn(|| kernel.replies.try_recv().ok())
+        .map(|reply| {
+            let (_, error, unique) = out_header(&reply);
+            (error, unique)
+        })
+        .collect();
+    let expected = match (in_init, cfg!(target_os = "linux")) {
+        (false, _) => vec![(0, 1)],
+        (true, true) => vec![(-libc::EINTR, 1)],
+        (true, false) => vec![],
+    };
+    assert_eq!(replies, expected, "{case}");
+}
+
+#[tokio::test]
+async fn shutdown_cancels_an_init_or_ready_that_never_returns() {
+    for (in_init, stop) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("in_init: {in_init}, stop: {stop}");
+        let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
+        let mut options = MountOptions::default();
+        options.callback_grace(Duration::from_millis(50));
+        let (mut handle, mut kernel, fs) =
+            mount_handle_with_options(slow_startup_fs(in_init), mount.clone(), options);
+        send_init_and_wait_for_the_slow_call(&kernel, &fs).await;
+
+        let result = if stop {
+            timeout(WAIT, handle.stop()).await
+        } else {
+            timeout(WAIT, handle.unmount()).await
+        };
+        result
+            .unwrap_or_else(|_| panic!("no end within the timeout, {case}"))
+            .unwrap_or_else(|err| panic!("{err}, {case}"));
+
+        let expected: &[_] = if in_init {
+            &["startup call ended"]
+        } else {
+            &["startup call ended", "destroy"]
+        };
+        assert_eq!(fs.events(), expected, "{case}");
+        assert_eq!(mount.calls(), 1, "{case}");
+        assert_only_init_was_answered(&mut kernel, in_init, &case);
+    }
+}
+
+#[tokio::test]
+async fn an_init_or_ready_that_ends_during_the_grace_is_not_followed_by_serving() {
+    // The call ends after the session saw the stop, or raises it itself in its last poll.
+    for stop_seen_first in [true, false] {
+        for (in_init, fail) in [(true, false), (true, true), (false, false)] {
+            let case =
+                format!("stop_seen_first: {stop_seen_first}, in_init: {in_init}, fail: {fail}");
+            let fs = Arc::new(slow_startup_fs(in_init));
+            fs.fail_init.store(fail, Ordering::SeqCst);
+            let (connection, mut kernel) = FuseConnection::memory();
+            let stop = connection.unmount_notify();
+            let mut session = Session::new(MountOptions::default());
+            let notifications = session.notifications_gate.clone();
+            session.fuse_connection = Some(Arc::new(connection));
+            session.filesystem = Some(fs.clone());
+            let session = tokio::spawn(session.inner_mount());
+            send_init_and_wait_for_the_slow_call(&kernel, &fs).await;
+            kernel
+                .requests
+                .send(Ok(request_frame(
+                    fuse_opcode::FUSE_LOOKUP as u32,
+                    2,
+                    ROOT,
+                    b"hello\0",
+                )))
+                .expect("send lookup");
+
+            if stop_seen_first {
+                stop.notify();
+                timeout(WAIT, async {
+                    while !notifications.lock_state().closed {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("the session does not see the stop, {case}"));
+            } else {
+                assert!(fs.stop_at_startup_end.set(stop).is_ok(), "{case}");
+            }
+            fs.startup_gate.notify_one();
+
+            let result = timeout(WAIT, session)
+                .await
+                .unwrap_or_else(|_| panic!("no end within the timeout, {case}"))
+                .expect("session task does not panic");
+            let result = result.map_err(|err| err.raw_os_error());
+            let (expected_result, expected_events): (_, &[_]) = if fail {
+                (
+                    Err(Some(libc::EXDEV)),
+                    &["startup call resumed", "startup call ended"],
+                )
+            } else {
+                (
+                    Ok(()),
+                    &["startup call resumed", "startup call ended", "destroy"],
+                )
+            };
+            assert_eq!(result, expected_result, "{case}");
+            assert_eq!(fs.events(), expected_events, "{case}");
+            let ready_ran = fs.notify.lock().expect("no test panics here").is_some();
+            assert_eq!(ready_ran, !in_init, "{case}");
+            assert_only_init_was_answered(&mut kernel, in_init, &case);
+        }
+    }
+}
+
 async fn wait_ready_notify(kernel: &mut KernelSide, fs: &TestFs) -> Notify {
     // Dispatch starts serving requests only after `Filesystem::ready` finishes, so awaiting one
     // lookup reply guarantees `fs.notify` is populated even when dispatch runs on another executor.
@@ -3831,7 +4004,7 @@ async fn dispatch_panic_preserves_session_error_and_runs_cleanup() {
     let fs = TestFs::default();
     fs.panic_in_init.store(true, Ordering::SeqCst);
     let mount = ScriptedMount::new(|| UnmountOutcome::Unmounted);
-    let (mut handle, kernel, fs) = mount_handle_with(fs, mount.clone());
+    let (mut handle, mut kernel, fs) = mount_handle_with(fs, mount.clone());
 
     send_init(&kernel);
     let err = timeout(WAIT, &mut handle)
@@ -3851,6 +4024,7 @@ async fn dispatch_panic_preserves_session_error_and_runs_cleanup() {
         !fs.destroyed.load(Ordering::SeqCst),
         "destroy must not run when init panicked before succeeding"
     );
+    assert_only_init_was_answered(&mut kernel, true, "init panicked");
 }
 
 #[tokio::test]

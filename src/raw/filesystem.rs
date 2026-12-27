@@ -13,6 +13,10 @@ use crate::{Inode, Result, SetAttr};
 /// Inode based filesystem trait.
 pub trait Filesystem {
     /// initialize filesystem. Called before any other filesystem method.
+    ///
+    /// If the session is asked to stop while this runs, this gets the time of
+    /// [`MountOptions::callback_grace`][crate::MountOptions::callback_grace] to finish, and is then
+    /// dropped at an await point. [`destroy`][Filesystem::destroy] runs only if this returned `Ok`.
     async fn init(&self, req: Request) -> Result<ReplyInit>;
 
     /// Provides a notifier after INIT handling completes, before normal request dispatch.
@@ -25,6 +29,8 @@ pub trait Filesystem {
     /// after out-of-band changes, without waiting for a filesystem `poll` request.
     /// Send invalidations outside locks and handlers that kernel writeback may need.
     /// This is called once when initialization succeeds; the default does nothing.
+    /// It is not called if the session is asked to stop during [`init`][Filesystem::init]. If the
+    /// session is asked to stop while this runs, this has the same time limit as `init`.
     /// Stop background notification work when the session ends. A retained notifier
     /// does not keep a mount logically valid or guarantee notification delivery.
     async fn ready(&self, notify: Notify) {}

@@ -13,6 +13,11 @@ use crate::{Result, SetAttr};
 /// Path based filesystem trait.
 pub trait PathFilesystem {
     /// initialize filesystem. Called before any other filesystem method.
+    ///
+    /// If the session is asked to stop while this runs, this gets the time of
+    /// [`MountOptions::callback_grace`][crate::MountOptions::callback_grace] to finish, and is then
+    /// dropped at an await point. [`destroy`][PathFilesystem::destroy] runs only if this returned
+    /// `Ok`.
     async fn init(&self, req: Request) -> Result<ReplyInit>;
 
     /// clean up filesystem. Called on filesystem exit which is fuseblk, in normal fuse filesystem,
