@@ -81,6 +81,29 @@ pub const FATTR_BKUPTIME: u32 = 1 << 30;
 #[cfg(target_os = "macos")]
 pub const FATTR_FLAGS: u32 = 1 << 31;
 
+// Open reply flags, from Linux `v7.4` (`include/uapi/linux/fuse.h` ABI 7.47)
+/// reads and writes of this open file bypass the page cache
+pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
+
+/// don't invalidate the data cache on open
+pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+
+/// the file is not seekable
+pub const FOPEN_NONSEEKABLE: u32 = 1 << 2;
+
+/// allow caching the entries of this directory, for `opendir` replies (since Linux 4.20)
+pub const FOPEN_CACHE_DIR: u32 = 1 << 3;
+
+/// the file is stream-like, it has no file position (since Linux 5.2)
+pub const FOPEN_STREAM: u32 = 1 << 4;
+
+/// don't flush the data cache or call `flush` on close, unless the writeback cache is on (since
+/// Linux 5.16)
+pub const FOPEN_NOFLUSH: u32 = 1 << 5;
+
+/// allow concurrent direct writes on the same inode, needs `FOPEN_DIRECT_IO` (since Linux 6.2)
+pub const FOPEN_PARALLEL_DIRECT_WRITES: u32 = 1 << 6;
+
 // Init request/reply flags
 /// asynchronous read requests
 pub const FUSE_ASYNC_READ: u32 = 1 << 0;
@@ -165,7 +188,7 @@ pub const FUSE_CACHE_SYMLINKS: u32 = 1 << 23;
 /// kernel supports zero-message opendir
 pub const FUSE_NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 
-#[allow(dead_code)]
+#[cfg(target_os = "linux")]
 /// only invalidate cached pages on explicit request
 pub const FUSE_EXPLICIT_INVAL_DATA: u32 = 1 << 25;
 
@@ -1153,4 +1176,44 @@ pub struct fuse_copy_file_range_in {
     pub off_out: u64,
     pub len: u64,
     pub flags: u64,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use crate::raw::flags::*;
+
+    #[test]
+    fn open_reply_flags_match_the_kernel_header() {
+        const HEADER: &str = "/usr/include/linux/fuse.h";
+
+        let header = std::fs::read_to_string(HEADER).unwrap_or_default();
+        if !header.contains("FOPEN_PARALLEL_DIRECT_WRITES") {
+            let reason = format!("needs {HEADER} from Linux 6.2 or later");
+            assert!(std::env::var_os("CI").is_none(), "{reason}");
+            eprintln!("skipped: {reason}");
+            return;
+        }
+
+        for (name, value) in [
+            ("FOPEN_DIRECT_IO", FOPEN_DIRECT_IO),
+            ("FOPEN_KEEP_CACHE", FOPEN_KEEP_CACHE),
+            ("FOPEN_NONSEEKABLE", FOPEN_NONSEEKABLE),
+            ("FOPEN_CACHE_DIR", FOPEN_CACHE_DIR),
+            ("FOPEN_STREAM", FOPEN_STREAM),
+            ("FOPEN_NOFLUSH", FOPEN_NOFLUSH),
+            ("FOPEN_PARALLEL_DIRECT_WRITES", FOPEN_PARALLEL_DIRECT_WRITES),
+        ] {
+            // ponytail: reads only the `(1 << n)` form, parse more when a flag needs it
+            let bit = header.lines().find_map(|line| {
+                let definition = line.strip_prefix("#define")?.trim_start();
+                let shift = definition.strip_prefix(name)?.trim();
+                shift
+                    .strip_prefix("(1 << ")?
+                    .strip_suffix(')')?
+                    .parse()
+                    .ok()
+            });
+            assert_eq!(bit.map(|bit: u32| 1 << bit), Some(value), "{name}");
+        }
+    }
 }

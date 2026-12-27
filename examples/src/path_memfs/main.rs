@@ -171,10 +171,7 @@ impl PathFilesystem for Fs {
             }
         }
 
-        Ok(ReplyEntry {
-            ttl: TTL,
-            attr: entry.attr(),
-        })
+        Ok(ReplyEntry::new(TTL, TTL, entry.attr()))
     }
 
     async fn forget(&self, _req: Request, _parent: &OsStr, _nlookup: u64) {}
@@ -278,7 +275,7 @@ impl PathFilesystem for Fs {
 
             dir.children.insert(name.to_owned(), entry);
 
-            Ok(ReplyEntry { ttl: TTL, attr })
+            Ok(ReplyEntry::new(TTL, TTL, attr))
         } else {
             Err(Errno::new_is_not_dir())
         }
@@ -648,13 +645,7 @@ impl PathFilesystem for Fs {
 
             dir.children.insert(name.to_owned(), entry);
 
-            Ok(ReplyCreated {
-                ttl: TTL,
-                attr,
-                generation: 0,
-                fh: 0,
-                flags,
-            })
+            Ok(ReplyCreated::new(TTL, TTL, attr, 0, flags))
         } else {
             Err(Errno::new_is_not_dir())
         }

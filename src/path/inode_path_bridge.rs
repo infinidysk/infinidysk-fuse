@@ -343,7 +343,8 @@ where
                 inode_name_manager.looked_up(inode);
 
                 Ok(ReplyEntry {
-                    ttl: entry.ttl,
+                    entry_ttl: entry.entry_ttl,
+                    attr_ttl: entry.attr_ttl,
                     attr: (inode, entry.attr).into(),
                     generation: 0,
                 })
@@ -452,7 +453,8 @@ where
                 inode_name_manager.looked_up(inode);
 
                 Ok(ReplyEntry {
-                    ttl: entry.ttl,
+                    entry_ttl: entry.entry_ttl,
+                    attr_ttl: entry.attr_ttl,
                     attr: (inode, entry.attr).into(),
                     generation: 0,
                 })
@@ -496,7 +498,8 @@ where
                 inode_name_manager.looked_up(inode);
 
                 Ok(ReplyEntry {
-                    ttl: entry.ttl,
+                    entry_ttl: entry.entry_ttl,
+                    attr_ttl: entry.attr_ttl,
                     attr: (inode, entry.attr).into(),
                     generation: 0,
                 })
@@ -540,7 +543,8 @@ where
                 inode_name_manager.looked_up(inode);
 
                 Ok(ReplyEntry {
-                    ttl: entry.ttl,
+                    entry_ttl: entry.entry_ttl,
+                    attr_ttl: entry.attr_ttl,
                     attr: (inode, entry.attr).into(),
                     generation: 0,
                 })
@@ -678,7 +682,8 @@ where
         inode_name_manager.looked_up(inode);
 
         Ok(ReplyEntry {
-            ttl: entry.ttl,
+            entry_ttl: entry.entry_ttl,
+            attr_ttl: entry.attr_ttl,
             attr: (inode, entry.attr).into(),
             generation: 0,
         })
@@ -1072,7 +1077,8 @@ where
                 inode_name_manager.looked_up(inode);
 
                 Ok(ReplyCreated {
-                    ttl: created.ttl,
+                    entry_ttl: created.entry_ttl,
+                    attr_ttl: created.attr_ttl,
                     attr: (inode, created.attr).into(),
                     generation: 0,
                     fh: created.fh,
@@ -1498,6 +1504,39 @@ mod tests {
         stall_after: Option<usize>,
     }
 
+    const ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+    const ATTR_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn file_attr() -> crate::path::reply::FileAttr {
+        let now = std::time::SystemTime::now();
+        crate::path::reply::FileAttr {
+            size: 0,
+            blocks: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            #[cfg(target_os = "macos")]
+            crtime: now,
+            kind: crate::FileType::RegularFile,
+            perm: 0o644,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            #[cfg(target_os = "macos")]
+            flags: 0,
+            blksize: 4096,
+        }
+    }
+
+    fn entry_reply() -> Result<crate::path::reply::ReplyEntry> {
+        Ok(crate::path::reply::ReplyEntry::new(
+            ENTRY_TTL,
+            ATTR_TTL,
+            file_attr(),
+        ))
+    }
+
     impl PathFilesystem for Listing {
         async fn init(&self, _req: Request) -> Result<crate::path::reply::ReplyInit> {
             unimplemented!()
@@ -1536,6 +1575,74 @@ mod tests {
             unimplemented!()
         }
 
+        async fn lookup(
+            &self,
+            _req: Request,
+            _parent: &OsStr,
+            _name: &OsStr,
+        ) -> Result<crate::path::reply::ReplyEntry> {
+            entry_reply()
+        }
+
+        async fn symlink(
+            &self,
+            _req: Request,
+            _parent: &OsStr,
+            _name: &OsStr,
+            _link_path: &OsStr,
+        ) -> Result<crate::path::reply::ReplyEntry> {
+            entry_reply()
+        }
+
+        async fn mknod(
+            &self,
+            _req: Request,
+            _parent: &OsStr,
+            _name: &OsStr,
+            _mode: u32,
+            _rdev: u32,
+        ) -> Result<crate::path::reply::ReplyEntry> {
+            entry_reply()
+        }
+
+        async fn mkdir(
+            &self,
+            _req: Request,
+            _parent: &OsStr,
+            _name: &OsStr,
+            _mode: u32,
+            _umask: u32,
+        ) -> Result<crate::path::reply::ReplyEntry> {
+            entry_reply()
+        }
+
+        async fn link(
+            &self,
+            _req: Request,
+            _path: &OsStr,
+            _new_parent: &OsStr,
+            _new_name: &OsStr,
+        ) -> Result<crate::path::reply::ReplyEntry> {
+            entry_reply()
+        }
+
+        async fn create(
+            &self,
+            _req: Request,
+            _parent: &OsStr,
+            _name: &OsStr,
+            _mode: u32,
+            _flags: u32,
+        ) -> Result<crate::path::reply::ReplyCreated> {
+            Ok(crate::path::reply::ReplyCreated::new(
+                ENTRY_TTL,
+                ATTR_TTL,
+                file_attr(),
+                5,
+                3,
+            ))
+        }
+
         async fn readdirplus<'a>(
             &'a self,
             _req: Request,
@@ -1548,7 +1655,6 @@ mod tests {
                 impl Stream<Item = Result<crate::path::reply::DirectoryEntryPlus>> + Send + 'a,
             >,
         > {
-            let now = std::time::SystemTime::now();
             let entries = (0..10).map(move |i| {
                 if self.fail_after == Some(i) {
                     return Err(Errno::from(libc::EIO));
@@ -1558,24 +1664,7 @@ mod tests {
                     kind: crate::FileType::RegularFile,
                     name: OsString::from(format!("f{i}")),
                     offset: i as i64 + 1,
-                    attr: crate::path::reply::FileAttr {
-                        size: 0,
-                        blocks: 0,
-                        atime: now,
-                        mtime: now,
-                        ctime: now,
-                        #[cfg(target_os = "macos")]
-                        crtime: now,
-                        kind: crate::FileType::RegularFile,
-                        perm: 0o644,
-                        nlink: 1,
-                        uid: 0,
-                        gid: 0,
-                        rdev: 0,
-                        #[cfg(target_os = "macos")]
-                        flags: 0,
-                        blksize: 4096,
-                    },
+                    attr: file_attr(),
                     entry_ttl: std::time::Duration::from_secs(1),
                     attr_ttl: std::time::Duration::from_secs(1),
                 })
@@ -1620,6 +1709,46 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         names
+    }
+
+    #[test]
+    fn entry_and_create_replies_keep_separate_ttls() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let name = OsStr::new("file");
+
+        for (operation, entry) in [
+            ("lookup", now(bridge.lookup(request(), ROOT_INODE, name))),
+            (
+                "symlink",
+                now(bridge.symlink(request(), ROOT_INODE, name, name)),
+            ),
+            (
+                "mknod",
+                now(bridge.mknod(request(), ROOT_INODE, name, 0, 0)),
+            ),
+            (
+                "mkdir",
+                now(bridge.mkdir(request(), ROOT_INODE, name, 0, 0)),
+            ),
+            (
+                "link",
+                now(bridge.link(request(), ROOT_INODE, ROOT_INODE, name)),
+            ),
+        ] {
+            let entry = entry.unwrap();
+            assert_eq!(
+                (entry.entry_ttl, entry.attr_ttl),
+                (ENTRY_TTL, ATTR_TTL),
+                "{operation}"
+            );
+        }
+
+        let created = now(bridge.create(request(), ROOT_INODE, name, 0, 0)).unwrap();
+        assert_eq!((created.entry_ttl, created.attr_ttl), (ENTRY_TTL, ATTR_TTL));
+        assert_eq!((created.fh, created.flags), (5, 3));
     }
 
     #[test]

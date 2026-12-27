@@ -14,6 +14,7 @@ pub struct MountOptions {
     // Options implemented within fuse3
     pub(crate) nonempty: bool,
     pub(crate) callback_grace: Option<Duration>,
+    pub(crate) keep_serving_on_handler_panic: bool,
 
     // mount options
     pub(crate) allow_other: bool,
@@ -50,6 +51,8 @@ pub struct MountOptions {
     pub(crate) export_support: bool,
     pub(crate) posix_acl: bool,
     pub(crate) cache_symlinks: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) explicit_inval_data: bool,
     #[cfg(target_os = "macos")]
     pub(crate) case_insensitive: bool,
 
@@ -126,6 +129,24 @@ impl MountOptions {
     /// expires.
     pub fn callback_grace(&mut self, grace: Duration) -> &mut Self {
         self.callback_grace = Some(grace);
+
+        self
+    }
+
+    /// keep the session alive when a request handler panics, default is disable.
+    ///
+    /// By default such a panic ends the session with an error, because it may leave the filesystem
+    /// in a broken state. When this is enabled, only the request that panicked fails: the kernel
+    /// gets `EIO` if it waits for a reply, and the session goes on. This includes a panic in the
+    /// entry stream of `readdir` or `readdirplus`. The panic is logged as an error either way.
+    ///
+    /// Nothing is rolled back, so enable this only if the filesystem still works after a panic at
+    /// any point of a handler, for example with a poisoned [`Mutex`](std::sync::Mutex).
+    ///
+    /// A panic in `init`, `ready` or `destroy` is always a session error. With `panic = "abort"`
+    /// a panic still ends the process.
+    pub fn keep_serving_on_handler_panic(&mut self, keep_serving: bool) -> &mut Self {
+        self.keep_serving_on_handler_panic = keep_serving;
 
         self
     }
@@ -237,6 +258,37 @@ impl MountOptions {
     /// symlink targets do not change, or invalidate them with the notify API when they do.
     pub fn cache_symlinks(&mut self, cache_symlinks: bool) -> &mut Self {
         self.cache_symlinks = cache_symlinks;
+
+        self
+    }
+
+    /// negotiate `FUSE_EXPLICIT_INVAL_DATA` instead of `FUSE_AUTO_INVAL_DATA`, default is disable.
+    ///
+    /// By default, a buffered read first refreshes expired attributes, and a new size or mtime can
+    /// drop all cached pages of the file. When enabled, neither happens, except that a read that
+    /// asks for bytes past the known end of the file still refreshes expired attributes.
+    ///
+    /// The filesystem must then drop stale pages itself. When file content changes other than
+    /// through this mount, first let reads return the new content, then call
+    /// [`Notify::invalid_inode`] with `(inode, 0, 0)`, or with the old size as the offset if data
+    /// was only appended. If the file grows, report the larger size after that call, and then
+    /// repeat the call. Otherwise readers can get zeros in place of the new bytes, or keep the old
+    /// size.
+    ///
+    /// The kernel also stops refreshing the attributes of a directory before it uses a cached
+    /// listing. It caches listings when `opendir` replies with `ENOSYS`, as the default does, or
+    /// with `FOPEN_CACHE_DIR`. If any directory changes, never reply with either, because
+    /// `invalid_inode` does not always drop a cached listing.
+    ///
+    /// The path layer has no inode numbers for `invalid_inode`, so use it there only when file
+    /// content never changes.
+    ///
+    /// Linux before 5.2 does not support this and keeps the default behavior.
+    ///
+    /// [`Notify::invalid_inode`]: crate::notify::Notify::invalid_inode
+    #[cfg(target_os = "linux")]
+    pub fn explicit_inval_data(&mut self, explicit_inval_data: bool) -> &mut Self {
+        self.explicit_inval_data = explicit_inval_data;
 
         self
     }

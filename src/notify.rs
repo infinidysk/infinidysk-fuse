@@ -264,7 +264,8 @@ impl Notify {
     ///   listing is cached, also change the `mtime` of the directory and call
     ///   [`invalid_inode(parent, 0, 0)`](Self::invalid_inode). The kernel caches a listing with
     ///   `FOPEN_CACHE_DIR`, and all listings after one `ENOSYS` from `opendir`, which is the
-    ///   default.
+    ///   default. With `MountOptions::explicit_inval_data`, these two steps do not always drop the
+    ///   listing. Then do not let the kernel cache listings of directories that change.
     /// - It detaches mounts at or below the name, and can drop the cached data of a file that is
     ///   not open. For changed file bytes, call [`invalid_inode`](Self::invalid_inode) on the file.
     /// - It waits for requests that hold the lock of the directory, such as `lookup`, `readdir` and
@@ -313,7 +314,9 @@ impl Notify {
     /// attributes or data: use [`invalid_inode`](Self::invalid_inode) for those.
     ///
     /// - Before Linux 7.2, cached listings can stay stale. Also change the `mtime` of these
-    ///   directories and call [`invalid_inode(dir, 0, 0)`](Self::invalid_inode).
+    ///   directories and call [`invalid_inode(dir, 0, 0)`](Self::invalid_inode). The limit of
+    ///   `MountOptions::explicit_inval_data` in [`invalid_entry`](Self::invalid_entry) also
+    ///   applies.
     /// - A `readdirplus` reply from before the change that is still in flight can bring old names
     ///   back.
     /// - Linux 6.16, and 6.17 before 6.17.4, can leak a memory page on each call.

@@ -119,12 +119,26 @@ impl ReplyInit {
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// entry reply.
 pub struct ReplyEntry {
-    /// the attribute TTL.
-    pub ttl: Duration,
+    /// the entry TTL: how long the kernel may cache the name.
+    pub entry_ttl: Duration,
+    /// the attribute TTL: how long the kernel may cache `attr`.
+    pub attr_ttl: Duration,
     /// the attribute.
     pub attr: FileAttr,
+}
+
+impl ReplyEntry {
+    /// Create a new `ReplyEntry` with separate TTLs for the name and the attributes.
+    pub const fn new(entry_ttl: Duration, attr_ttl: Duration, attr: FileAttr) -> Self {
+        Self {
+            entry_ttl,
+            attr_ttl,
+            attr,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
@@ -137,18 +151,43 @@ pub struct ReplyAttr {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// crate reply.
 pub struct ReplyCreated {
-    /// the attribute TTL.
-    pub ttl: Duration,
+    /// the entry TTL: how long the kernel may cache the name.
+    pub entry_ttl: Duration,
+    /// the attribute TTL: how long the kernel may cache `attr`.
+    pub attr_ttl: Duration,
     /// the attribute of file.
     pub attr: FileAttr,
     /// the generation of file.
     pub generation: u64,
     /// the file handle.
     pub fh: u64,
-    /// the flags.
+    /// the `FOPEN_*` flags, not the `open(2)` flags from the request. See [`ReplyOpen::flags`].
     pub flags: u32,
+}
+
+impl ReplyCreated {
+    /// Create a new `ReplyCreated` with separate TTLs for the name and the attributes.
+    ///
+    /// `generation` is `0`. The path layer always sends `0`.
+    pub const fn new(
+        entry_ttl: Duration,
+        attr_ttl: Duration,
+        attr: FileAttr,
+        fh: u64,
+        flags: u32,
+    ) -> Self {
+        Self {
+            entry_ttl,
+            attr_ttl,
+            attr,
+            generation: 0,
+            fh,
+            flags,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]

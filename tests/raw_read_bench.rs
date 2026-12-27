@@ -145,20 +145,20 @@ impl Filesystem for SharedBenchFs {
             return Err(libc::ENOENT.into());
         };
         if name == "direct.bin" {
-            return Ok(ReplyEntry {
-                ttl: Duration::from_secs(60),
-                attr: BenchFs::attr(DIRECT_INO, FileType::RegularFile, FILE_SIZE),
-                generation: 0,
-            });
+            return Ok(ReplyEntry::new(
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                BenchFs::attr(DIRECT_INO, FileType::RegularFile, FILE_SIZE),
+            ));
         }
         if let Some(id) = name.strip_prefix("stream-")
             && let Ok(index) = id.parse::<u64>()
         {
-            return Ok(ReplyEntry {
-                ttl: Duration::from_secs(60),
-                attr: BenchFs::attr(STREAM_INO_BASE + index, FileType::RegularFile, FILE_SIZE),
-                generation: 0,
-            });
+            return Ok(ReplyEntry::new(
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                BenchFs::attr(STREAM_INO_BASE + index, FileType::RegularFile, FILE_SIZE),
+            ));
         }
         Err(libc::ENOENT.into())
     }

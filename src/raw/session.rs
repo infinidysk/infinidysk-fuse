@@ -76,6 +76,8 @@ use crate::{Errno, Inode, SetAttr};
 /// readers have exited, and the session has released its filesystem reference. The session
 /// calls `destroy` only if `init` succeeded.
 ///
+/// On Linux, `MountHandle::unmount_lazy` detaches the mount even while files on it are open.
+///
 /// Dropping the handle signals the session owner to stop dispatch and attempt a non-lazy
 /// best-effort unmount without blocking the dropping thread. It never falls back to a lazy detach
 /// (`MNT_DETACH` / `fusermount3 -z`). Keep the runtime alive for teardown. The owner stops
@@ -88,6 +90,7 @@ use crate::{Errno, Inode, SetAttr};
 ///
 /// On Linux, persistent `EBUSY` on drop leaves the mount attached. Once the last `/dev/fuse`
 /// descriptor closes, accesses fail with `ENOTCONN` until something else detaches the mount.
+/// To avoid that, call `unmount_lazy` before you drop the handle.
 /// Use [`MountHandle::unmount`] to observe cleanup completion or errors.
 #[must_use = "dropping a MountHandle starts unmounting the filesystem"]
 #[derive(Debug)]
@@ -108,9 +111,56 @@ impl MountHandle {
     /// Cancelling the returned future does not abandon or duplicate an OS unmount attempt that has
     /// already started. Calling `unmount` again joins the in-flight attempt, returns the committed
     /// result if it already detached, or starts a fresh attempt if a prior attempt was refused.
+    /// If a cancelled `unmount_lazy` is still pending, this joins it, so open files do not refuse
+    /// it.
     ///
     /// A session error is returned even when cleanup succeeds.
     pub async fn unmount(&mut self) -> IoResult<()> {
+        self.request_unmount(false).await
+    }
+
+    /// Detaches the filesystem from its path even while files on it are open (`MNT_DETACH`, or
+    /// `fusermount3 -u -z` for a mount made through it).
+    ///
+    /// Use this when [`unmount`](Self::unmount) keeps failing with `EBUSY` and you must stop. On
+    /// success this mount is gone from the path, and the session has ended as after `unmount`:
+    /// `destroy` has run if `init` succeeded, and the filesystem is released. Nobody serves the
+    /// files that are still open. New requests on them fail, usually with `ENOTCONN`, and data that
+    /// the kernel has not written back yet is lost.
+    ///
+    /// This verifies the mount ownership like `unmount`, and can be cancelled, joined and retried
+    /// like it. A cancelled call can therefore still detach the mount later. If you drop the handle
+    /// before the attempt starts, the unmount on drop is not lazy.
+    ///
+    /// If this process itself has files open on a mount made through `fusermount3`, starting the
+    /// helper can flush them. As for `unmount`, the call then waits for your `flush` handler.
+    ///
+    /// # Errors
+    ///
+    /// If the session is still running, it keeps serving after these errors:
+    ///
+    /// - `EBUSY` if another mount is below this one, for example a bind mount in a subdirectory.
+    ///   A lazy detach would take it along. Open files do not cause `EBUSY`.
+    /// - An error without an OS code if the ownership cannot be verified, for example because
+    ///   another mount covers this one. As for `unmount`, a session that has already failed needs
+    ///   the unique mount IDs of Linux 6.8 or later for this check.
+    /// - Any other error of the system call or of `fusermount3`.
+    ///
+    /// A session error is returned even when the mount was detached.
+    ///
+    /// # Other mounts
+    ///
+    /// Linux cannot check and detach in one step. A mount that another process adds on or below
+    /// this one at the same moment is detached too. As with every unmount on Linux, the detach also
+    /// reaches the places that receive mount events from here: other mount namespaces, for example
+    /// with `rshared` or `rslave` volumes, and bind mounts of a shared parent directory. It can
+    /// detach what is mounted at the same place there, and open files do not prevent that either.
+    #[cfg(target_os = "linux")]
+    pub async fn unmount_lazy(&mut self) -> IoResult<()> {
+        self.request_unmount(true).await
+    }
+
+    async fn request_unmount(&mut self, lazy: bool) -> IoResult<()> {
         let target_gen = {
             let mut state = self.control.lock_state();
             if state.detached {
@@ -119,8 +169,10 @@ impl MountHandle {
             if state.owner_abandoned {
                 return take_abandoned_outcome(&mut state);
             }
-            if state.requested_generation > state.completed_generation {
-                // Join the pending or in-flight attempt instead of duplicating it.
+            let pending = state.requested_generation > state.completed_generation;
+            if pending && (!lazy || state.lazy_generation == state.requested_generation) {
+                // Join the pending or in-flight attempt instead of duplicating it. A lazy request
+                // does not join a normal attempt, whose `EBUSY` is no answer to it.
                 let generation = state.requested_generation;
                 state.explicit_requested_generation =
                     state.explicit_requested_generation.max(generation);
@@ -131,6 +183,9 @@ impl MountHandle {
                 state.requested_generation += 1;
                 let generation = state.requested_generation;
                 state.explicit_requested_generation = generation;
+                if lazy {
+                    state.lazy_generation = generation;
+                }
                 generation
             }
         };
@@ -659,6 +714,9 @@ struct RequestTasks {
 #[derive(Debug)]
 struct RequestTasksShared {
     connection: Arc<FuseConnection>,
+    /// A handler panic fails only its request, see [`MountOptions::keep_serving_on_handler_panic`].
+    keep_serving: bool,
+    /// A handler panicked, and that is a session error.
     panicked: AtomicBool,
 }
 
@@ -706,7 +764,11 @@ fn eintr_reply(unique: u64) -> fuse_out_header {
 }
 
 impl RequestTasks {
-    fn new(connection: Arc<FuseConnection>, notifications: Arc<NotificationGate>) -> Self {
+    fn new(
+        connection: Arc<FuseConnection>,
+        notifications: Arc<NotificationGate>,
+        keep_serving: bool,
+    ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = notifications;
         Self {
@@ -714,6 +776,7 @@ impl RequestTasks {
             reap_at: REAP_AT,
             shared: Arc::new(RequestTasksShared {
                 connection,
+                keep_serving,
                 panicked: AtomicBool::new(false),
             }),
             #[cfg(target_os = "linux")]
@@ -757,8 +820,8 @@ impl RequestTasks {
         self.shared.panicked.load(Ordering::SeqCst)
     }
 
-    /// A panic ends the session. If `reply_unique` is `Some`, sends a header-only `EIO` reply so
-    /// the kernel releases any locks held by the abandoned request.
+    /// A panic ends the session, unless `keep_serving` is set. If `reply_unique` is `Some`, sends a
+    /// header-only `EIO` reply so the kernel releases any locks held by the abandoned request.
     fn spawn<F>(&mut self, reply_unique: Option<u64>, span: Span, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -778,8 +841,12 @@ impl RequestTasks {
                     done.store(true, Ordering::SeqCst);
                 }
             } else {
-                error!("request handler panicked, ending the session");
-                shared.panicked.store(true, Ordering::SeqCst);
+                if shared.keep_serving {
+                    error!(unique = reply_unique, "request handler panicked");
+                } else {
+                    error!("request handler panicked, ending the session");
+                    shared.panicked.store(true, Ordering::SeqCst);
+                }
                 if let Some((unique, ref done)) = task_reply_state {
                     let header = fuse_out_header {
                         len: FUSE_OUT_HEADER_SIZE as u32,
@@ -792,7 +859,9 @@ impl RequestTasks {
                         .await;
                     done.store(true, Ordering::SeqCst);
                 }
-                shared.connection.shut_down();
+                if !shared.keep_serving {
+                    shared.connection.shut_down();
+                }
             }
         }
         .instrument(span);
@@ -837,7 +906,8 @@ impl RequestTasks {
         }
     }
 
-    /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether any panicked.
+    /// Waits up to `grace` for the handlers, then cancels the rest. Returns whether a handler
+    /// panic is a session error.
     async fn settle(&mut self, grace: Duration) -> bool {
         self.settle_with_deadline(grace, grace_expired(grace)).await
     }
@@ -950,6 +1020,8 @@ struct ControlState {
     requested_generation: u64,
     /// Highest generation requested explicitly by [`MountHandle::unmount`].
     explicit_requested_generation: u64,
+    /// Generation of the last `MountHandle::unmount_lazy` request. Only its attempt is lazy.
+    lazy_generation: u64,
     completed_generation: u64,
     committed: bool,
     detached: bool,
@@ -1018,8 +1090,10 @@ fn connection_after_session(
 fn run_try_unmount_catching_panic(
     mount_target: MountTarget,
     conn: UnmountConnection,
+    lazy: bool,
 ) -> (MountTarget, UnmountOutcome) {
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| mount_target.try_unmount(conn)))
+    let unmount = AssertUnwindSafe(|| mount_target.try_unmount(conn, lazy));
+    let outcome = std::panic::catch_unwind(unmount)
         .unwrap_or_else(|_| UnmountOutcome::Refused(IoError::other("fuse unmount panicked")));
     (mount_target, outcome)
 }
@@ -1076,6 +1150,7 @@ fn finish_or_deliver_unmount(
             let (mount_target, drop_outcome) = run_try_unmount_catching_panic(
                 mount_target,
                 connection_after_session(session_failed, live_conn, &connection),
+                false,
             );
             finish_abandoned_outcome(mount_target, drop_outcome, &reads, true, session_failed);
             return;
@@ -1156,6 +1231,7 @@ struct UnmountAttemptPayload {
     unmount_done: Arc<async_notify::Notify>,
     reads: Arc<BlockingReads>,
     on_drop: bool,
+    lazy: bool,
 }
 
 /// Runs one OS unmount attempt on a dedicated OS thread so blocking unmount syscalls never hold
@@ -1172,7 +1248,7 @@ fn spawn_unmount_attempt(
                 return;
             };
             let (mount_target, outcome) =
-                run_try_unmount_catching_panic(payload.mount_target, payload.conn);
+                run_try_unmount_catching_panic(payload.mount_target, payload.conn, payload.lazy);
             payload.reads.unmounting.store(false, Ordering::SeqCst);
             finish_or_deliver_unmount(
                 payload.control,
@@ -1223,7 +1299,7 @@ fn spawn_drop_teardown(payload: FallbackTeardown) {
             } = payload;
             #[cfg(target_os = "macos")]
             block_on(mount_target.wait_for_capture(MACOS_CAPTURE_WAIT));
-            let (mount_target, outcome) = run_try_unmount_catching_panic(mount_target, conn);
+            let (mount_target, outcome) = run_try_unmount_catching_panic(mount_target, conn, false);
             finish_abandoned_outcome(mount_target, outcome, &reads, on_drop, session_failed);
         });
     match spawned {
@@ -1663,6 +1739,9 @@ impl SessionOwner {
             }
         };
         let mount_target = self.mount_target.take()?;
+        // A drop can take over the generation of a lazy request that has not started. It stays
+        // a normal unmount.
+        let lazy = !on_drop && self.control.lock_state().lazy_generation == generation;
         self.in_flight_gen = Some(generation);
         self.in_flight_on_drop = on_drop;
         self.in_flight_automatic = automatic;
@@ -1676,6 +1755,7 @@ impl SessionOwner {
             unmount_done: self.unmount_done.clone(),
             reads: self.reads.clone(),
             on_drop,
+            lazy,
         }) {
             Ok(()) => None,
             Err((mount_target, conn, spawn_err)) => {
@@ -1693,7 +1773,7 @@ impl SessionOwner {
                     self.stop_dispatch().await;
                 }
                 // ponytail: with no thread to spare after dispatch stopped, run unmount inline.
-                Some(run_try_unmount_catching_panic(mount_target, conn))
+                Some(run_try_unmount_catching_panic(mount_target, conn, lazy))
             }
         }
     }
@@ -2154,7 +2234,9 @@ impl Future for MountHandle {
                 "the session result was already returned",
             )));
         }
+        // `detached` also ends a lazy request that still waited when a normal attempt succeeded.
         if state.owner_abandoned
+            || state.detached
             || (state.committed && state.completed_generation >= state.requested_generation)
         {
             state.polled_to_completion = true;
@@ -2642,6 +2724,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         self.tasks.replace(RequestTasks::new(
             connection.clone(),
             sender.notifications.clone(),
+            self.mount_options.keep_serving_on_handler_panic,
         ));
 
         let result = self.dispatch().await;
@@ -3411,6 +3494,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             debug!("enable FUSE_AUTO_INVAL_DATA");
 
             reply_flags |= FUSE_AUTO_INVAL_DATA;
+        }
+
+        // With both flags in the reply, the kernel uses only the automatic mode.
+        #[cfg(target_os = "linux")]
+        if init_in.flags & FUSE_EXPLICIT_INVAL_DATA > 0 && self.mount_options.explicit_inval_data {
+            debug!("enable FUSE_EXPLICIT_INVAL_DATA instead of FUSE_AUTO_INVAL_DATA");
+
+            reply_flags &= !FUSE_AUTO_INVAL_DATA;
+            reply_flags |= FUSE_EXPLICIT_INVAL_DATA;
         }
 
         if init_in.flags & FUSE_DO_READDIRPLUS > 0 || self.mount_options.force_readdir_plus {

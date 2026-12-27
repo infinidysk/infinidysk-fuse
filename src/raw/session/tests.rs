@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use futures_util::stream::{self, Stream};
 use tokio::sync::Notify as Signal;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -17,6 +18,7 @@ use zerocopy::IntoBytes;
 use super::{
     MountHandle, READER_EXIT, RequestTasks, Session, grace_expired_from, parse_batch_forget_entries,
 };
+use crate::helper::get_padding_size;
 use crate::notify::Notify;
 use crate::raw::abi::*;
 use crate::raw::connection::{FuseConnection, KernelSide};
@@ -25,7 +27,8 @@ use crate::raw::mount_ownership::{MockMountOps, MountTarget, UnmountOutcome};
 #[cfg(feature = "file-lock")]
 use crate::raw::reply::ReplyLock;
 use crate::raw::reply::{
-    FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyEntry, ReplyInit, ReplyXAttr,
+    DirectoryEntryPlus, FileAttr, ReplyAttr, ReplyCopyFileRange, ReplyData, ReplyDirectoryPlus,
+    ReplyEntry, ReplyInit, ReplyXAttr,
 };
 use crate::raw::request::Request;
 use crate::{FileType, Inode, MountOptions, Result, Timestamp};
@@ -38,6 +41,8 @@ const SUBDIR: Inode = 3;
 const UNKNOWN_OPCODE: u32 = 9999;
 /// `copy_file_range` reports one byte more than it was asked to copy for this input handle.
 const OVERREPORTING_FH: u64 = 2;
+/// `readdirplus` yields an error in place of its third entry for this handle.
+const FAILING_DIR_FH: u64 = 2;
 const WAIT: Duration = Duration::from_secs(5);
 const XATTR_DATA: &[u8] = b"abcd";
 
@@ -59,7 +64,7 @@ struct TestFs {
     panic_in_destroy: AtomicBool,
     copy_length: AtomicU64,
     notify: Mutex<Option<Notify>>,
-    /// What `getattr` and `destroy` did, in order.
+    /// What `getattr`, `readdirplus` and `destroy` did, in order.
     events: Mutex<Vec<&'static str>>,
     /// `getattr` signals this on entry, then waits for `getattr_gate`.
     getattr_entered: Signal,
@@ -92,6 +97,15 @@ struct GetattrEnded<'a>(&'a TestFs);
 impl Drop for GetattrEnded<'_> {
     fn drop(&mut self) {
         self.0.record("getattr ended");
+    }
+}
+
+/// Records `listing dropped` when the stream that owns it is dropped.
+struct ListingDropped<'a>(&'a TestFs);
+
+impl Drop for ListingDropped<'_> {
+    fn drop(&mut self) {
+        self.0.record("listing dropped");
     }
 }
 
@@ -158,6 +172,29 @@ impl Filesystem for TestFs {
 
     async fn readlink(&self, _req: Request, _inode: Inode) -> Result<ReplyData> {
         panic!("readlink panics to test handler panics");
+    }
+
+    async fn readdir<'a>(
+        &'a self,
+        _req: Request,
+        _parent: Inode,
+        _fh: u64,
+        _offset: i64,
+    ) -> Result<
+        crate::raw::reply::ReplyDirectory<
+            impl futures_util::Stream<Item = Result<crate::raw::reply::DirectoryEntry>> + Send + 'a,
+        >,
+    > {
+        Ok(crate::raw::reply::ReplyDirectory {
+            entries: futures_util::stream::poll_fn(|_| {
+                panic!("the stream panics to test handler panics")
+            }),
+        })
+    }
+
+    async fn forget(&self, _req: Request, _inode: Inode, _nlookup: u64) {
+        self.record("forget");
+        panic!("forget panics to test handler panics");
     }
 
     async fn copy_file_range(
@@ -253,7 +290,8 @@ impl Filesystem for TestFs {
         let time = Timestamp::new(0, 0);
 
         Ok(ReplyEntry {
-            ttl: Duration::from_secs(1),
+            entry_ttl: Duration::from_secs(1),
+            attr_ttl: Duration::from_secs(1),
             attr: FileAttr {
                 ino: HELLO,
                 size: 0,
@@ -274,6 +312,47 @@ impl Filesystem for TestFs {
                 blksize: 4096,
             },
             generation: 0,
+        })
+    }
+
+    /// Lists `a` to `d` with `attr.ino` 10 to 13 and `inode` 110 to 113, and records each name
+    /// when the session polls for it.
+    async fn readdirplus<'a>(
+        &'a self,
+        _req: Request,
+        _parent: Inode,
+        fh: u64,
+        _offset: u64,
+        _lock_owner: u64,
+    ) -> Result<ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>> + Send + 'a>>
+    {
+        let listing = ListingDropped(self);
+        let entries = (0..).zip(["a", "b", "c", "d"]).map(move |(index, name)| {
+            // borrows the whole guard, so the closure owns it until the stream is dropped
+            let ListingDropped(fs) = &listing;
+            if fh == FAILING_DIR_FH && index == 2 {
+                fs.record("error");
+                return Err(libc::EIO.into());
+            }
+            fs.record(name);
+
+            let mut attr = mkdir_entry().attr;
+            attr.ino = 10 + index;
+
+            Ok(DirectoryEntryPlus {
+                inode: 110 + index,
+                generation: 0,
+                kind: attr.kind,
+                name: name.into(),
+                offset: (index + 1) as _,
+                attr,
+                entry_ttl: Duration::ZERO,
+                attr_ttl: Duration::ZERO,
+            })
+        });
+
+        Ok(ReplyDirectoryPlus {
+            entries: stream::iter(entries),
         })
     }
 
@@ -679,6 +758,25 @@ async fn init_negotiates_each_opted_in_capability() {
     // An opt-in is still limited to what the kernel offers.
     let flags = negotiated_flags(options, 0).await;
     assert_eq!(flags & opt_in_flags(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn init_replies_with_one_page_cache_mode() {
+    let default = MountOptions::default();
+    let mut explicit = MountOptions::default();
+    explicit.explicit_inval_data(true);
+    let both = FUSE_AUTO_INVAL_DATA | FUSE_EXPLICIT_INVAL_DATA;
+    for (options, offered, expected) in [
+        (&default, both, FUSE_AUTO_INVAL_DATA),
+        (&explicit, both, FUSE_EXPLICIT_INVAL_DATA),
+        // Linux before 5.2
+        (&explicit, FUSE_AUTO_INVAL_DATA, FUSE_AUTO_INVAL_DATA),
+    ] {
+        let flags = negotiated_flags(options.clone(), offered).await;
+
+        assert_eq!(flags & both, expected, "offered {offered:#x}, {options:?}");
+    }
 }
 
 #[tokio::test]
@@ -1450,18 +1548,21 @@ async fn handlers_past_the_grace_period_are_cancelled_before_destroy() {
 
 #[tokio::test]
 async fn handler_panic_ends_session_after_destroy() {
-    let mut harness = Harness::start();
-    harness.init(0).await;
+    let readlink = (fuse_opcode::FUSE_READLINK as u32, vec![]);
+    let directory_stream = (fuse_opcode::FUSE_READDIR as u32, vec![0; 40]);
 
-    harness.send(fuse_opcode::FUSE_READLINK as u32, 2, HELLO, &[]);
+    for (opcode, body) in [readlink, directory_stream] {
+        let mut harness = Harness::start();
+        harness.init(0).await;
 
-    let err = timeout(WAIT, harness.session)
-        .await
-        .expect("session ends within the timeout")
-        .expect("session task does not panic")
-        .expect_err("a handler panic ends the session");
-    assert_eq!(err.kind(), ErrorKind::Other, "{err}");
-    assert!(harness.fs.destroyed.load(Ordering::SeqCst));
+        harness.send(opcode, 2, HELLO, &body);
+        let reply = harness.reply().await;
+        assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
+
+        let (err, fs) = session_error(harness).await;
+        assert_eq!(err.kind(), ErrorKind::Other, "{opcode}: {err}");
+        assert!(fs.destroyed.load(Ordering::SeqCst), "{opcode}");
+    }
 }
 
 async fn session_error(harness: Harness) -> (std::io::Error, Arc<TestFs>) {
@@ -1533,7 +1634,7 @@ impl ScriptedMount {
 }
 
 impl MockMountOps for ScriptedMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         (self.outcome)()
     }
@@ -1605,7 +1706,7 @@ impl SequenceMount {
 }
 
 impl MockMountOps for SequenceMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.outcomes
             .lock()
@@ -1620,6 +1721,8 @@ impl MockMountOps for SequenceMount {
 #[derive(Debug)]
 struct GatedMount {
     calls: AtomicUsize,
+    /// Whether each call was lazy.
+    lazy: Mutex<Vec<bool>>,
     entered: Signal,
     release: Mutex<Option<mpsc::Receiver<()>>>,
     outcomes: Mutex<VecDeque<UnmountOutcome>>,
@@ -1631,6 +1734,7 @@ impl GatedMount {
         (
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                lazy: Mutex::default(),
                 entered: Signal::new(),
                 release: Mutex::new(Some(rx)),
                 outcomes: Mutex::new(outcomes.into_iter().collect()),
@@ -1645,8 +1749,12 @@ impl GatedMount {
 }
 
 impl MockMountOps for GatedMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.lazy
+            .lock()
+            .expect("no test panics while holding gated mount lock")
+            .push(lazy);
         if let Some(rx) = self
             .release
             .lock()
@@ -2041,6 +2149,71 @@ async fn cancelling_unmount_that_fails_busy_starts_fresh_attempt_on_next_call() 
     assert!(fs.destroyed.load(Ordering::SeqCst));
 }
 
+/// Leaves a normal unmount in flight and a lazy request waiting behind it, both cancelled.
+async fn queue_lazy_request_behind_normal_attempt(handle: &mut MountHandle, mount: &GatedMount) {
+    let entered = mount.entered.notified();
+    tokio::select! {
+        _ = entered => {}
+        res = handle.unmount() => panic!("gated unmount finished early: {res:?}"),
+        _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+    }
+    let lazy = handle.request_unmount(true);
+    assert!(futures_util::FutureExt::now_or_never(lazy).is_none());
+}
+
+#[tokio::test]
+async fn lazy_request_gets_its_own_attempt_after_a_normal_one_is_refused() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    queue_lazy_request_behind_normal_attempt(&mut handle, &mount).await;
+
+    release.send(()).expect("release gated EBUSY");
+    // Joins the waiting lazy request. A third attempt would panic in the mock.
+    timeout(WAIT, handle.request_unmount(true))
+        .await
+        .expect("lazy unmount within timeout")
+        .expect("the EBUSY of the normal attempt is not the result of the lazy one");
+    assert_eq!(*mount.lazy.lock().unwrap(), [false, true]);
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn handle_resolves_when_a_normal_attempt_detaches_before_a_waiting_lazy_request() {
+    let (mount, release) = GatedMount::new([UnmountOutcome::Unmounted]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    queue_lazy_request_behind_normal_attempt(&mut handle, &mount).await;
+
+    release.send(()).expect("release gated unmount");
+    timeout(WAIT, &mut handle)
+        .await
+        .expect("the handle resolves although the lazy request had no attempt")
+        .expect("the normal attempt detached the mount");
+    assert_eq!(*mount.lazy.lock().unwrap(), [false]);
+}
+
+#[tokio::test]
+async fn dropping_the_handle_never_unmounts_lazily() {
+    let (mount, release) = GatedMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let (mut handle, mut kernel, _fs) = mount_handle_with(TestFs::default(), mount.clone());
+    init_reply(&mut kernel).await;
+    let control = handle.control.clone();
+    queue_lazy_request_behind_normal_attempt(&mut handle, &mount).await;
+
+    // The unmount on drop takes over the generation of the waiting lazy request.
+    drop(handle);
+    release.send(()).expect("release gated EBUSY");
+    wait_owner_committed(&control, 2).await;
+    assert_eq!(*mount.lazy.lock().unwrap(), [false, false]);
+}
+
 async fn wait_owner_committed(control: &Arc<super::OwnerControl>, min_generation: u64) {
     timeout(WAIT, async {
         loop {
@@ -2302,7 +2475,7 @@ async fn dropping_handle_while_unmount_stuck_stops_dispatch_and_drops_fs_after_g
 #[tokio::test]
 async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
     let (connection, mut kernel) = FuseConnection::memory();
-    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default(), false);
     let entered = Arc::new(Signal::new());
     let entered_tx = entered.clone();
     tasks.spawn(Some(42), tracing::Span::none(), async move {
@@ -2338,7 +2511,7 @@ async fn settle_cancels_handlers_immediately_when_grace_timer_fails() {
 #[tokio::test]
 async fn settle_does_not_join_a_finished_handler_twice() {
     let (connection, mut kernel) = FuseConnection::memory();
-    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default());
+    let mut tasks = RequestTasks::new(Arc::new(connection), Arc::default(), false);
     tasks.spawn(Some(42), tracing::Span::none(), std::future::pending());
     // A stopping runtime also cancels a handler before the session joins it.
     tasks.running[0].0.abort();
@@ -2724,7 +2897,7 @@ async fn awaiting_handle_after_cancelling_post_commit_retry_waits_for_retry() {
     }
 
     impl MockMountOps for GateSecondMount {
-        fn try_unmount(&self) -> UnmountOutcome {
+        fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call == 1 {
                 return UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY));
@@ -2796,7 +2969,7 @@ struct SignalingMount {
 }
 
 impl MockMountOps for SignalingMount {
-    fn try_unmount(&self) -> UnmountOutcome {
+    fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.unmount_done.notify_one();
         (self.outcome)()
@@ -2852,7 +3025,7 @@ async fn drop_unmount_stops_dispatch_and_runs_destroy_before_os_unmount() {
     }
 
     impl MockMountOps for ObserveDestroyMount {
-        fn try_unmount(&self) -> UnmountOutcome {
+        fn try_unmount(&self, _lazy: bool) -> UnmountOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let destroyed = self
                 .fs
@@ -3503,8 +3676,8 @@ mod request_spans {
     use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
     use super::{
-        HELLO, Harness, MAX_WRITE, Session, UNKNOWN_OPCODE, WAIT, init_body, out_header,
-        ready_notify, request_frame,
+        HELLO, Harness, MAX_WRITE, ROOT, Session, TestFs, UNKNOWN_OPCODE, WAIT, init_body,
+        out_header, ready_notify, request_frame,
     };
     #[cfg(feature = "file-lock")]
     use crate::raw::abi::fuse_lk_in;
@@ -4231,6 +4404,63 @@ mod request_spans {
     }
 
     #[test]
+    fn handler_panic_keeps_the_session_when_opted_in() {
+        let records = run_with_subscriber(Level::INFO, || async {
+            let mut options = MountOptions::default();
+            options.keep_serving_on_handler_panic(true);
+            let mut harness = Harness::start_with_options(TestFs::default(), WAIT, options);
+            harness.init(0).await;
+
+            harness.send(fuse_opcode::FUSE_READLINK as u32, 2, HELLO, &[]);
+            let reply = harness.reply().await;
+            assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
+
+            harness.send(fuse_opcode::FUSE_READDIR as u32, 3, ROOT, &read_body(4096));
+            let reply = harness.reply().await;
+            assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 3));
+
+            harness.send(
+                fuse_opcode::FUSE_FORGET as u32,
+                4,
+                HELLO,
+                &zeroed::<fuse_forget_in>(),
+            );
+            harness.send(fuse_opcode::FUSE_LOOKUP as u32, 5, ROOT, b"hello\0");
+            let reply = harness.reply().await;
+            assert_eq!(out_header(&reply), (reply.len(), 0, 5));
+
+            drop(harness.kernel.requests);
+            timeout(WAIT, harness.session)
+                .await
+                .expect("session ends in time")
+                .expect("session does not panic")
+                .expect("session ends cleanly");
+            assert_eq!(harness.fs.events(), ["forget", "destroy"]);
+            let extra = harness.kernel.replies.try_recv();
+            assert!(extra.is_err(), "FORGET has no reply, got: {extra:?}");
+        });
+
+        // Only under tokio-runtime do the handlers run on the thread with the subscriber.
+        if cfg!(feature = "tokio-runtime") {
+            let panics: Vec<_> = records
+                .events
+                .iter()
+                .filter(|e| {
+                    e.level == Level::ERROR
+                        && e.fields
+                            .iter()
+                            .any(|(_, v)| v == "request handler panicked")
+                })
+                .map(|e| {
+                    let unique = e.fields.iter().find(|(k, _)| *k == "unique");
+                    unique.map(|(_, v)| v.as_str())
+                })
+                .collect();
+            assert_eq!(panics, [Some("2"), Some("3"), None]);
+        }
+    }
+
+    #[test]
     fn debug_subscriber_records_request_spans() {
         let records = drive_all_opcodes(Level::DEBUG);
 
@@ -4489,7 +4719,8 @@ fn mkdir_entry() -> ReplyEntry {
     let time = Timestamp::new(1_700_000_000, 123_456_789);
 
     ReplyEntry {
-        ttl: Duration::new(2, 500_000_000),
+        entry_ttl: Duration::new(2, 500_000_000),
+        attr_ttl: Duration::new(2, 500_000_000),
         attr: FileAttr {
             ino: SUBDIR,
             size: 0,
@@ -4584,6 +4815,71 @@ async fn mkdir_replies_with_entry_bytes_or_errno() {
     );
 
     harness.finish().await;
+}
+
+/// The size of a reply record for an entry with a one-byte name.
+const DIRENTPLUS_RECORD: usize =
+    FUSE_DIRENTPLUS_SIZE + 1 + get_padding_size(FUSE_DIRENTPLUS_SIZE + 1);
+
+/// A `fuse_read_in` for offset 0 with room for `records` records.
+fn readdirplus_body(fh: u64, records: usize) -> Vec<u8> {
+    let size = u32::try_from(records * DIRENTPLUS_RECORD).expect("test replies are small");
+
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&fh.to_ne_bytes());
+    body.extend_from_slice(&0u64.to_ne_bytes());
+    body.extend_from_slice(&size.to_ne_bytes());
+    // read_flags, lock_owner, flags, padding
+    body.extend_from_slice(&[0; 20]);
+    body
+}
+
+#[tokio::test]
+async fn full_readdirplus_reply_leaves_out_the_next_entry() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(
+        fuse_opcode::FUSE_READDIRPLUS as u32,
+        2,
+        ROOT,
+        &readdirplus_body(1, 2),
+    );
+    let reply = harness.reply().await;
+
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE + 2 * DIRENTPLUS_RECORD);
+    assert_eq!(out_header(&reply), (reply.len(), 0, 2));
+    // the nodeid comes first in a record: the kernel counts a lookup of this inode
+    let nodeids =
+        [0, DIRENTPLUS_RECORD].map(|record| u64_at(&reply, FUSE_OUT_HEADER_SIZE + record));
+    assert_eq!(nodeids, [10, 11]);
+
+    // `c` was yielded although the buffer was already full
+    let fs = harness.finish().await;
+    assert_eq!(fs.events(), ["a", "b", "c", "listing dropped", "destroy"]);
+}
+
+#[tokio::test]
+async fn readdirplus_error_discards_the_entries_before_it() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(
+        fuse_opcode::FUSE_READDIRPLUS as u32,
+        2,
+        ROOT,
+        &readdirplus_body(FAILING_DIR_FH, 4),
+    );
+    let reply = harness.reply().await;
+
+    assert_eq!(reply.len(), FUSE_OUT_HEADER_SIZE);
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EIO, 2));
+
+    let fs = harness.finish().await;
+    assert_eq!(
+        fs.events(),
+        ["a", "b", "error", "listing dropped", "destroy"]
+    );
 }
 
 #[tokio::test]

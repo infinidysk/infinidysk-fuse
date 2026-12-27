@@ -131,10 +131,13 @@ impl ReplyInit {
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// entry reply.
 pub struct ReplyEntry {
-    /// the attribute TTL.
-    pub ttl: Duration,
+    /// the entry TTL: how long the kernel may cache the name.
+    pub entry_ttl: Duration,
+    /// the attribute TTL: how long the kernel may cache `attr`.
+    pub attr_ttl: Duration,
     /// the attribute.
     pub attr: FileAttr,
     /// the generation.
@@ -142,6 +145,18 @@ pub struct ReplyEntry {
 }
 
 impl ReplyEntry {
+    /// Create a new `ReplyEntry` with separate TTLs for the name and the attributes.
+    ///
+    /// `generation` is `0`. Set the field to change it.
+    pub const fn new(entry_ttl: Duration, attr_ttl: Duration, attr: FileAttr) -> Self {
+        Self {
+            entry_ttl,
+            attr_ttl,
+            attr,
+            generation: 0,
+        }
+    }
+
     /// Create a `lookup` reply for a name that does not exist, which the kernel may cache for `ttl`.
     ///
     /// The kernel does not cache a plain `ENOENT` error: each access to a missing name sends
@@ -156,7 +171,8 @@ impl ReplyEntry {
         let time = Timestamp::new(0, 0);
 
         Self {
-            ttl,
+            entry_ttl: ttl,
+            attr_ttl: Duration::ZERO,
             attr: FileAttr {
                 ino: 0,
                 size: 0,
@@ -188,10 +204,10 @@ impl From<ReplyEntry> for fuse_entry_out {
         fuse_entry_out {
             nodeid: attr.ino,
             generation: entry.generation,
-            entry_valid: entry.ttl.as_secs(),
-            attr_valid: entry.ttl.as_secs(),
-            entry_valid_nsec: entry.ttl.subsec_nanos(),
-            attr_valid_nsec: entry.ttl.subsec_nanos(),
+            entry_valid: entry.entry_ttl.as_secs(),
+            attr_valid: entry.attr_ttl.as_secs(),
+            entry_valid_nsec: entry.entry_ttl.subsec_nanos(),
+            attr_valid_nsec: entry.attr_ttl.subsec_nanos(),
             attr: attr.into(),
         }
     }
@@ -239,7 +255,14 @@ pub struct ReplyOpen {
     ///
     /// if set fh 0, means use stateless IO.
     pub fh: u64,
-    /// the flags.
+    /// the `FOPEN_*` flags from [`raw::flags`](crate::raw::flags), such as
+    /// [`FOPEN_KEEP_CACHE`](crate::raw::flags::FOPEN_KEEP_CACHE), or 0 for none.
+    ///
+    /// These are not the `open(2)` flags from the request. Do not copy those here: `O_WRONLY` has
+    /// the value of `FOPEN_DIRECT_IO`, and `O_RDWR` has the value of `FOPEN_KEEP_CACHE`.
+    ///
+    /// Not every kernel supports every flag. FreeBSD 15.0, for example, ignores
+    /// `FOPEN_NONSEEKABLE`.
     pub flags: u32,
 }
 
@@ -377,18 +400,43 @@ impl From<ReplyLock> for fuse_lk_out {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// crate reply.
 pub struct ReplyCreated {
-    /// the attribute TTL.
-    pub ttl: Duration,
+    /// the entry TTL: how long the kernel may cache the name.
+    pub entry_ttl: Duration,
+    /// the attribute TTL: how long the kernel may cache `attr`.
+    pub attr_ttl: Duration,
     /// the attribute of file.
     pub attr: FileAttr,
     /// the generation of file.
     pub generation: u64,
     /// the file handle.
     pub fh: u64,
-    /// the flags.
+    /// the `FOPEN_*` flags, not the `open(2)` flags from the request. See [`ReplyOpen::flags`].
     pub flags: u32,
+}
+
+impl ReplyCreated {
+    /// Create a new `ReplyCreated` with separate TTLs for the name and the attributes.
+    ///
+    /// `generation` is `0`. Set the field to change it.
+    pub const fn new(
+        entry_ttl: Duration,
+        attr_ttl: Duration,
+        attr: FileAttr,
+        fh: u64,
+        flags: u32,
+    ) -> Self {
+        Self {
+            entry_ttl,
+            attr_ttl,
+            attr,
+            generation: 0,
+            fh,
+            flags,
+        }
+    }
 }
 
 impl From<ReplyCreated> for (fuse_entry_out, fuse_open_out) {
@@ -398,10 +446,10 @@ impl From<ReplyCreated> for (fuse_entry_out, fuse_open_out) {
         let entry_out = fuse_entry_out {
             nodeid: attr.ino,
             generation: created.generation,
-            entry_valid: created.ttl.as_secs(),
-            attr_valid: created.ttl.as_secs(),
-            entry_valid_nsec: created.ttl.subsec_nanos(),
-            attr_valid_nsec: created.ttl.subsec_nanos(),
+            entry_valid: created.entry_ttl.as_secs(),
+            attr_valid: created.attr_ttl.as_secs(),
+            entry_valid_nsec: created.entry_ttl.subsec_nanos(),
+            attr_valid_nsec: created.attr_ttl.subsec_nanos(),
             attr: attr.into(),
         };
 
@@ -523,48 +571,63 @@ impl From<ReplyCopyFileRange> for fuse_write_out {
 mod tests {
     use super::*;
 
-    #[test]
-    fn negative_entry_has_no_inode_and_keeps_its_ttl() {
-        let wire = fuse_entry_out::from(ReplyEntry::negative(Duration::from_millis(2_500)));
-        assert_eq!(wire.nodeid, 0);
-        assert_eq!(wire.entry_valid, 2);
-        assert_eq!(wire.entry_valid_nsec, 500_000_000);
+    const ENTRY_TTL: Duration = Duration::from_millis(1_250);
+    const ATTR_TTL: Duration = Duration::from_millis(30_750);
+
+    fn attr() -> FileAttr {
+        let time = Timestamp::new(0, 0);
+        FileAttr {
+            ino: 2,
+            size: 0,
+            blocks: 0,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            #[cfg(target_os = "macos")]
+            crtime: time,
+            kind: FileType::RegularFile,
+            perm: 0o644,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            #[cfg(target_os = "macos")]
+            flags: 0,
+            blksize: 4096,
+        }
+    }
+
+    fn assert_separate_ttls(entry_out: &fuse_entry_out) {
+        assert_eq!(entry_out.entry_valid, 1);
+        assert_eq!(entry_out.entry_valid_nsec, 250_000_000);
+        assert_eq!(entry_out.attr_valid, 30);
+        assert_eq!(entry_out.attr_valid_nsec, 750_000_000);
     }
 
     #[test]
-    fn create_reply_ttl_uses_nanoseconds() {
-        let time = Timestamp::new(0, 0);
-        let created = ReplyCreated {
-            ttl: Duration::from_millis(500),
-            attr: FileAttr {
-                ino: 2,
-                size: 0,
-                blocks: 0,
-                atime: time,
-                mtime: time,
-                ctime: time,
-                #[cfg(target_os = "macos")]
-                crtime: time,
-                kind: FileType::RegularFile,
-                perm: 0o644,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                rdev: 0,
-                #[cfg(target_os = "macos")]
-                flags: 0,
-                blksize: 4096,
-            },
-            generation: 0,
-            fh: 1,
-            flags: 0,
-        };
+    fn entry_reply_sends_separate_name_and_attribute_ttls() {
+        let entry = ReplyEntry::new(ENTRY_TTL, ATTR_TTL, attr());
 
-        let (entry_out, _) = <(fuse_entry_out, fuse_open_out)>::from(created);
+        assert_separate_ttls(&entry.into());
+    }
 
-        assert_eq!(entry_out.entry_valid, 0);
-        assert_eq!(entry_out.attr_valid, 0);
-        assert_eq!(entry_out.entry_valid_nsec, 500_000_000);
-        assert_eq!(entry_out.attr_valid_nsec, 500_000_000);
+    #[test]
+    fn negative_entry_has_no_inode_and_keeps_its_ttl() {
+        let entry_out = fuse_entry_out::from(ReplyEntry::negative(ENTRY_TTL));
+
+        assert_eq!(entry_out.nodeid, 0);
+        assert_eq!(entry_out.entry_valid, 1);
+        assert_eq!(entry_out.entry_valid_nsec, 250_000_000);
+        assert_eq!((entry_out.attr_valid, entry_out.attr_valid_nsec), (0, 0));
+    }
+
+    #[test]
+    fn create_reply_sends_separate_name_and_attribute_ttls() {
+        let created = ReplyCreated::new(ENTRY_TTL, ATTR_TTL, attr(), 5, 3);
+
+        let (entry_out, open_out) = <(fuse_entry_out, fuse_open_out)>::from(created);
+
+        assert_separate_ttls(&entry_out);
+        assert_eq!((open_out.fh, open_out.open_flags), (5, 3));
     }
 }

@@ -127,13 +127,15 @@ impl MountTarget {
         }
     }
 
-    pub(crate) fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
+    /// With `lazy`, open files do not refuse the unmount. Only Linux has such a detach, and
+    /// `MountHandle::unmount_lazy` exists only there.
+    pub(crate) fn try_unmount(&self, conn: UnmountConnection, lazy: bool) -> UnmountOutcome {
         match self {
-            MountTarget::Os(os) => os.try_unmount(conn),
+            MountTarget::Os(os) => os.try_unmount(conn, lazy),
             #[cfg(test)]
             MountTarget::Mock(mock) => {
                 drop(conn);
-                mock.try_unmount()
+                mock.try_unmount(lazy)
             }
         }
     }
@@ -164,7 +166,7 @@ impl MountTarget {
 
 #[cfg(test)]
 pub(crate) trait MockMountOps: std::fmt::Debug + Send + Sync {
-    fn try_unmount(&self) -> UnmountOutcome;
+    fn try_unmount(&self, lazy: bool) -> UnmountOutcome;
 }
 
 /// Platform-specific mount identity and unmount implementation.
@@ -224,8 +226,14 @@ impl OsMount {
         }
     }
 
-    fn try_unmount(&self, conn: UnmountConnection) -> UnmountOutcome {
-        self.inner.try_unmount(conn)
+    fn try_unmount(&self, conn: UnmountConnection, lazy: bool) -> UnmountOutcome {
+        #[cfg(target_os = "linux")]
+        return self.inner.try_unmount(conn, lazy);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = lazy;
+            self.inner.try_unmount(conn)
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1192,7 +1200,7 @@ mod linux {
         __NR_listmount, __NR_statmount, MNT_ID_REQ_SIZE_VER0, STATMOUNT_MNT_BASIC,
         STATMOUNT_SB_BASIC, mnt_id_req, statmount,
     };
-    use tracing::warn;
+    use tracing::{debug, warn};
 
     #[cfg(feature = "unprivileged")]
     use super::classify_fusermount3_failure;
@@ -1267,14 +1275,23 @@ mod linux {
         }
 
         fn probe(&self, fuse_fd: Option<BorrowedFd<'_>>) -> MountProbe {
-            probe_linux_with(
+            self.probe_with_children(fuse_fd).0
+        }
+
+        /// Also returns whether the topmost mount at the path has other mounts below it. Both
+        /// answers come from the same mountinfo sample.
+        fn probe_with_children(&self, fuse_fd: Option<BorrowedFd<'_>>) -> (MountProbe, bool) {
+            let mut has_children = false;
+            let probe = probe_linux_with(
                 self.identity,
                 || {
                     read_mountinfo(MOUNTINFO_SETTLE_LIMIT, |table| {
-                        mountinfo_probe_stat(lookup_mountinfo_path(
+                        let stat = mountinfo_probe_stat(lookup_mountinfo_path(
                             table,
                             self.path.as_os_str().as_bytes(),
-                        ))
+                        ))?;
+                        has_children = table.children_of(stat.legacy_mount_id).next().is_some();
+                        Ok(stat)
                     })
                 },
                 || match fuse_fd {
@@ -1282,13 +1299,14 @@ mod linux {
                     None => Ok(true),
                 },
                 |id| stat_mount(id).map(|_| ()),
-            )
+            );
+            (probe, has_children)
         }
 
-        fn probe_initial(&self, conn: &mut UnmountConnection) -> MountProbe {
+        fn probe_initial(&self, conn: &mut UnmountConnection) -> (MountProbe, bool) {
             let live = conn.take_for_probe();
             let fuse_fd = live.as_deref().and_then(FuseConnection::as_fd_opt);
-            self.probe(fuse_fd)
+            self.probe_with_children(fuse_fd)
         }
 
         fn probe_with_conn(&self, conn: &UnmountConnection) -> MountProbe {
@@ -1324,8 +1342,13 @@ mod linux {
             }
         }
 
-        pub(super) fn try_unmount(&self, mut conn: UnmountConnection) -> UnmountOutcome {
-            match self.probe_initial(&mut conn) {
+        pub(super) fn try_unmount(
+            &self,
+            mut conn: UnmountConnection,
+            lazy: bool,
+        ) -> UnmountOutcome {
+            let (probe, has_children) = self.probe_initial(&mut conn);
+            match probe {
                 MountProbe::ConfirmedExternalUnmount => {
                     return UnmountOutcome::ConfirmedExternalUnmount;
                 }
@@ -1337,6 +1360,15 @@ mod linux {
                         err: io::Error::other(reason),
                         unverifiable_dead_conn,
                     };
+                }
+                // Linux v6.12 do_umount: a normal unmount fails with EBUSY here, but MNT_DETACH
+                // has no such check, and umount_tree takes the mounts below along.
+                MountProbe::StillOurs if lazy && has_children => {
+                    debug!(
+                        path = %self.path.display(),
+                        "refusing a lazy unmount because another mount is below this one"
+                    );
+                    return UnmountOutcome::Refused(io::Error::from_raw_os_error(libc::EBUSY));
                 }
                 MountProbe::StillOurs => {}
             }
@@ -1351,21 +1383,21 @@ mod linux {
                 UnmountConnection::Live { .. } => None,
             };
             match unserved {
-                Some(fd) => reject_during(fd, || self.unmount(&conn)),
-                None => self.unmount(&conn),
+                Some(fd) => reject_during(fd, || self.unmount(&conn, lazy)),
+                None => self.unmount(&conn, lazy),
             }
         }
 
-        fn unmount(&self, conn: &UnmountConnection) -> UnmountOutcome {
+        fn unmount(&self, conn: &UnmountConnection, lazy: bool) -> UnmountOutcome {
             #[cfg(feature = "unprivileged")]
             if self.unprivileged {
-                return self.unmount_fusermount3(conn);
+                return self.unmount_fusermount3(conn, lazy);
             }
 
-            self.unmount_direct(conn)
+            self.unmount_direct(conn, lazy)
         }
 
-        fn unmount_direct(&self, conn: &UnmountConnection) -> UnmountOutcome {
+        fn unmount_direct(&self, conn: &UnmountConnection, lazy: bool) -> UnmountOutcome {
             let c_path = match CString::new(self.path.as_os_str().as_bytes()) {
                 Ok(p) => p,
                 Err(err) => {
@@ -1376,8 +1408,9 @@ mod linux {
                 }
             };
 
+            let flags = libc::UMOUNT_NOFOLLOW | if lazy { libc::MNT_DETACH } else { 0 };
             // SAFETY: `c_path` is a valid NUL-terminated path string.
-            let res = unsafe { libc::umount2(c_path.as_ptr(), libc::UMOUNT_NOFOLLOW) };
+            let res = unsafe { libc::umount2(c_path.as_ptr(), flags) };
             if res == 0 {
                 return UnmountOutcome::Unmounted;
             }
@@ -1392,7 +1425,7 @@ mod linux {
         }
 
         #[cfg(feature = "unprivileged")]
-        fn unmount_fusermount3(&self, conn: &UnmountConnection) -> UnmountOutcome {
+        fn unmount_fusermount3(&self, conn: &UnmountConnection, lazy: bool) -> UnmountOutcome {
             let binary = match find_fusermount3() {
                 Ok(b) => b,
                 Err(err) => return UnmountOutcome::Refused(err),
@@ -1400,7 +1433,8 @@ mod linux {
 
             let output = match std::process::Command::new(binary)
                 .env("LC_ALL", "C")
-                .args([OsStr::new("-u"), OsStr::new("--"), self.path.as_os_str()])
+                .arg(if lazy { "-uz" } else { "-u" })
+                .args([OsStr::new("--"), self.path.as_os_str()])
                 .output()
             {
                 Ok(output) => output,

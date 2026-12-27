@@ -489,6 +489,31 @@ pub trait Filesystem {
 
     /// read directory entries, but with their attribute, like [`readdir`][Filesystem::readdir]
     /// + [`lookup`][Filesystem::lookup] at the same time.
+    ///
+    /// # Lookup counts
+    ///
+    /// Each entry that the kernel processes counts as one lookup of its `attr.ino` (not of its
+    /// `inode`, which is only the number shown in the listing). The kernel gives it back with
+    /// [`forget`][Filesystem::forget] or [`batch_forget`][Filesystem::batch_forget]. The entries
+    /// `.` and `..` and entries whose `attr.ino` is 0 do not count.
+    ///
+    /// The session polls the stream until it returns `None`, yields an error, or yields an entry
+    /// that does not fit in the reply buffer. So not every yielded entry reaches the kernel:
+    ///
+    /// - An entry that does not fit is left out. A later call can ask for it again.
+    /// - After an error, only the error is sent, without the entries yielded before it.
+    ///
+    /// A filesystem that counts a lookup when it yields an entry must therefore undo:
+    ///
+    /// - after an error, all counts of this reply;
+    /// - otherwise, if the stream is dropped before it returned `None`, the count of the last
+    ///   yielded entry, if that entry has one.
+    ///
+    /// Do not wait for the drop to count the entries. The stream is dropped after the reply is
+    /// sent, and by then the kernel may already have forgotten them.
+    ///
+    /// If the kernel never processes the reply, counts can be left over. At shutdown, the stream
+    /// can also be dropped before the reply is sent.
     async fn readdirplus<'a>(
         &'a self,
         req: Request,

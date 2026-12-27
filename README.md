@@ -116,6 +116,7 @@ filesystem, so all default to off on `MountOptions`:
 | `export_support` | `FUSE_EXPORT_SUPPORT` | Answer `lookup` of `.` and `..` and of inodes not handed out in this mount. Raw layer only; the path layer rejects it with `InvalidInput`. |
 | `posix_acl` | `FUSE_POSIX_ACL` | Store and return `system.posix_acl_*` extended attributes. On Linux the kernel also enables `default_permissions` checking. `default_permissions(true)` alone does not enable this capability. |
 | `cache_symlinks` | `FUSE_CACHE_SYMLINKS` | Keep symlink targets stable, or invalidate them through `Notify`. |
+| `explicit_inval_data` (Linux) | `FUSE_EXPLICIT_INVAL_DATA` | Replaces the automatic page-cache checks (`FUSE_AUTO_INVAL_DATA`). Call `Notify::invalid_inode` when file content changes other than through the mount, and do not let the kernel cache listings of directories that change. See the method docs. |
 | `case_insensitive` (macOS) | `FUSE_CASE_INSENSITIVE` | Match names in `lookup` without regard to case. |
 | `write_back` | `FUSE_WRITEBACK_CACHE` | Enable the kernel writeback cache for buffered writes. When `write_flags` contains `FUSE_WRITE_CACHE`, the file handle may be guessed. |
 | `no_open_support` | `FUSE_NO_OPEN_SUPPORT` | Allow zero-message file opens when the kernel supports it. |
@@ -189,6 +190,14 @@ FreeBSD ignores both background fields.
   `/dev/fuse` descriptor closes, accesses fail with `ENOTCONN`. The mount
   needs external cleanup. `Drop` never falls back to `MNT_DETACH` or
   `fusermount3 -z`.
+- **Lazy unmount on Linux**: To avoid such a dead mount, call
+  `handle.unmount_lazy().await` when `unmount()` keeps failing with `EBUSY`.
+  It verifies the ownership like `unmount()`, then detaches the mount while
+  files are still open, and ends the session. New requests on those files
+  fail, and data that the kernel has not written back yet is lost. It fails
+  with `EBUSY` if another mount is below this one, because a lazy detach would
+  take it along. If the session has already failed, it needs unique mount IDs
+  (see [Linux `/proc` and seccomp](#linux-proc-and-seccomp)).
 - **Dropping during an unmount**: If a cancelled `unmount()` already started
   an OS attempt, the owner waits up to two seconds after observing the drop
   before requesting dispatch shutdown. The OS attempt can still be running.
@@ -204,6 +213,11 @@ FreeBSD ignores both background fields.
   `FUSE_DESTROY`, the session replies after `destroy` completes. If the grace
   timer cannot start, cancellation begins immediately. The grace period does
   not bound total shutdown time.
+- **Panic in a request handler**: The request gets `EIO` if it expects a reply.
+  By default the session then ends with an error. With
+  `MountOptions::keep_serving_on_handler_panic(true)` the session goes on. This
+  includes a panic in a `readdir` or `readdirplus` stream. Enable it only if the
+  filesystem still works after a panic.
 - **Requests during shutdown (Linux)**: Dispatch stops when the session owner
   sees that the handle was dropped, when an unmount succeeds, or when the
   session fails. From then on until the device closes, new requests are
@@ -252,8 +266,8 @@ means the request was sent; data arrives later through `notify_reply`. A failed
 The kernel can answer repeat lookups and listings itself. The raw layer has
 these parts for it:
 
-- A long `ttl` in `ReplyEntry`, and a long `entry_ttl` in `DirectoryEntryPlus`,
-  for names that exist. `ttl` is also the timeout of the attributes.
+- A long `entry_ttl` in `ReplyEntry` and `DirectoryEntryPlus` for names that
+  exist. `attr_ttl` is the separate timeout of the attributes.
 - `ReplyEntry::negative(ttl)` from `lookup` for names that do not exist. A plain
   `ENOENT` is not cached.
 - `FOPEN_CACHE_DIR` together with `FOPEN_KEEP_CACHE` in the `opendir` reply. The
@@ -281,6 +295,11 @@ listing without any entry, or an old listing reply in flight, can stay visible.
 An old `readdirplus` reply in flight can also bring old names back after
 `increment_epoch()`. Use `invalid_entry` for a name that must not stay. The
 documentation of each method lists its limits.
+
+With `MountOptions::explicit_inval_data`, a new `mtime` and `invalid_inode` do
+not always drop a cached listing. If any directory changes, `opendir` must then
+never return `ENOSYS`, and must reply without `FOPEN_CACHE_DIR` for that
+directory.
 
 ## Platforms
 
@@ -342,8 +361,8 @@ the FUSE mount. Other identity capture errors also require manual cleanup.
   background request tuning (`ReplyInit::max_background` /
   `congestion_threshold`).
 - Opt-in kernel capabilities: atomic `O_TRUNC`, export support (raw layer),
-  POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, and (on macOS)
-  case-insensitive names.
+  POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, explicit
+  page-cache invalidation (on Linux), and case-insensitive names (on macOS).
 - Kernel notifications through `notify::Notify`: invalidate inode or entry,
   expire entry, increment epoch, delete, store, retrieve, and poll wakeup.
 - Cached "not found" replies for `lookup` (`ReplyEntry::negative`, raw layer).
@@ -381,6 +400,12 @@ These limits apply:
 
 See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
+- **0.15**: `ReplyEntry` and `ReplyCreated` (`raw` and `path`) have `entry_ttl`
+  for the name and `attr_ttl` for the attributes instead of one `ttl`. Both are
+  `#[non_exhaustive]`: use `ReplyEntry::new(entry_ttl, attr_ttl, attr)` and
+  `ReplyCreated::new(entry_ttl, attr_ttl, attr, fh, flags)`. Pass the old `ttl`
+  for both to keep the old behavior. `generation` is `0` after `new`; a raw
+  filesystem that uses generations must set the field.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.

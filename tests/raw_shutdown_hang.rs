@@ -132,11 +132,11 @@ impl Filesystem for HangingReads {
         if parent != ROOT || name != "file" {
             return Err(libc::ENOENT.into());
         }
-        Ok(ReplyEntry {
-            ttl: Duration::from_secs(60),
-            attr: attr(FILE),
-            generation: 0,
-        })
+        Ok(ReplyEntry::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            attr(FILE),
+        ))
     }
 
     async fn getattr(&self, _: Request, ino: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
@@ -560,6 +560,45 @@ fn drop_handle_with_open_file(runtime: Runtime, path: &Path) {
     drop(file);
 }
 
+/// A player keeps a file open and waits for a read, so a normal unmount is refused.
+fn unmount_lazily_under_a_reader(runtime: Runtime, path: &Path) {
+    let (mut handle, state) = mount(&runtime, path);
+    let file = path.join("file");
+    let file = runtime
+        .wait_for("open", move || std::fs::File::open(file))
+        .unwrap();
+    let reading = file.try_clone().unwrap();
+    let first_read = reader_thread(move || reading.read_at(&mut [0; 4096], 0));
+    runtime.wait_until("READ arrives", || state.reads.load(Ordering::SeqCst) > 0);
+
+    let busy = runtime.block_on(handle.unmount()).unwrap_err();
+    assert_eq!(busy.raw_os_error(), Some(libc::EBUSY), "{busy}");
+    assert!(is_mounted(path));
+
+    runtime
+        .block_on(handle.unmount_lazy())
+        .expect("open files do not refuse a lazy unmount");
+    assert!(!is_mounted(path));
+    assert!(state.destroyed.load(Ordering::SeqCst));
+    runtime.wait_until("the device closes", teardown_ended);
+
+    runtime.wait_until("first read ends", || first_read.is_finished());
+    first_read
+        .join()
+        .unwrap()
+        .expect_err("the read was cancelled");
+    runtime
+        .wait_for("late READ", move || {
+            file.read_at(&mut [0; 4096], LATE_OFFSET)
+        })
+        .expect_err("nobody serves the open file any more");
+
+    // The path is free for the next session.
+    let (mut next, _) = mount(&runtime, path);
+    runtime.block_on(next.unmount()).unwrap();
+    assert!(!is_mounted(path));
+}
+
 /// The fusectl directory of the mount at `path`, whose number is taken from its own mount table
 /// row. The number stays ours only while that row exists.
 fn fusectl_dir(path: &Path) -> Option<PathBuf> {
@@ -705,4 +744,16 @@ fn a_file_open_in_this_process_does_not_block_teardown() {
             drop_handle_with_open_file(runtime, path);
         },
     );
+}
+
+#[test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn unmount_lazy_frees_the_path_under_a_reader() {
+    run_in_child("unmount_lazy_frees_the_path_under_a_reader", |path| {
+        #[cfg(feature = "tokio-runtime")]
+        let runtime = Runtime::multi_thread();
+        #[cfg(feature = "async-io-runtime")]
+        let runtime = Runtime;
+        unmount_lazily_under_a_reader(runtime, path);
+    });
 }
