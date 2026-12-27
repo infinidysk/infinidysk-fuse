@@ -1,6 +1,6 @@
 //! Opt-in Linux checks that a failed session still unmounts.
 #![cfg(all(target_os = "linux", feature = "unprivileged"))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
@@ -42,6 +42,7 @@ struct DropTeardownTracker {
     next_id: AtomicU64,
     completed: Mutex<HashSet<String>>,
     notify: Notify,
+    on_busy_retry: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -91,6 +92,19 @@ impl Subscriber for &'static DropTeardownTracker {
     fn event(&self, event: &Event<'_>) {
         let mut visitor = TeardownEventVisitor::default();
         event.record(&mut visitor);
+        if visitor.message.as_deref()
+            == Some("mount still busy after the session failed, trying again")
+            && let Some(path) = &visitor.path
+        {
+            let action = self
+                .on_busy_retry
+                .lock()
+                .expect("teardown tracker mutex")
+                .remove(path);
+            if let Some(action) = action {
+                action();
+            }
+        }
         if visitor.message.as_deref() == Some("mount teardown finished")
             && visitor.on_drop == Some(true)
             && let Some(path) = visitor.path
@@ -115,11 +129,22 @@ fn installed_drop_teardown_tracker() -> &'static DropTeardownTracker {
             next_id: AtomicU64::new(1),
             completed: Mutex::new(HashSet::new()),
             notify: Notify::new(),
+            on_busy_retry: Mutex::new(HashMap::new()),
         }));
         tracing::subscriber::set_global_default(leaked)
             .expect("raw_unmount installs the global drop teardown tracker once");
         leaked
     })
+}
+
+/// Runs `action` when the unmount of the failed session at this path was refused with `EBUSY` and is
+/// about to try again. It runs on the unmount thread, so the next attempt waits for it.
+fn on_busy_retry(canonical_path: &Path, action: impl FnOnce() + Send + 'static) {
+    installed_drop_teardown_tracker()
+        .on_busy_retry
+        .lock()
+        .expect("teardown tracker mutex")
+        .insert(canonical_path.display().to_string(), Box::new(action));
 }
 
 async fn wait_for_drop_teardown(canonical_path: &Path) {
@@ -481,6 +506,30 @@ async fn awaiting_handle_after_session_error_detaches_automatically() {
         .await
         .expect("idempotent unmount within timeout")
         .expect("idempotent unmount succeeds");
+}
+
+/// The mount is busy when the session fails, but not for long.
+async fn automatic_unmount_waits_for_a_busy_failed_mount() {
+    let _guard = mount_test_guard().await;
+    let (_directory, path) = temp_mount_dir();
+    let (pin, pinned) = std::sync::mpsc::channel::<OwnedFd>();
+    on_busy_retry(&path, move || drop(pinned.recv_timeout(WAIT)));
+    let (mut handle, gate) = mount_failing_gated(&path).await;
+    pin.send(pin_mount_and_release_init(&path, &gate).await)
+        .expect("the retry waits for the pin");
+
+    let err = timeout(WAIT, &mut handle)
+        .await
+        .expect("session ends within the timeout")
+        .expect_err("init failed");
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
+    assert!(!is_mounted(&path), "the dead mount is still attached");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn a_busy_mount_of_a_failed_session_unmounts() {
+    automatic_unmount_waits_for_a_busy_failed_mount().await;
 }
 
 #[tokio::test]
@@ -900,6 +949,49 @@ fn without_unique_mount_ids_a_handler_panic_unmounts() {
             .await
             .expect("unmount within the timeout")
             .expect("the mount is already gone");
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_a_busy_mount_of_a_failed_session_unmounts() {
+    run_without_unique_mount_ids(automatic_unmount_waits_for_a_busy_failed_mount);
+}
+
+/// Before the unmount tries again, another mount takes the place and the numbers of the dead one.
+#[test]
+#[ignore = "requires root, Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+fn without_unique_mount_ids_a_retry_does_not_detach_a_replacement() {
+    use nix::mount::{MntFlags, MsFlags, mount, umount2};
+
+    run_without_unique_mount_ids(|| async {
+        let _guard = mount_test_guard().await;
+        let (_directory, path) = temp_mount_dir();
+        let (pin, pinned) = std::sync::mpsc::channel::<OwnedFd>();
+        let (replaced, was_replaced) = std::sync::mpsc::channel();
+        let target = path.clone();
+        on_busy_retry(&path, move || {
+            let pin = pinned.recv_timeout(WAIT).expect("the test pins the mount");
+            umount2(&target, MntFlags::MNT_DETACH).expect("detach the dead mount");
+            drop(pin);
+            let (fstype, flags) = (Some("tmpfs"), MsFlags::empty());
+            mount(Some("replacement"), &target, fstype, flags, None::<&str>)
+                .expect("mount the replacement");
+            let _ = replaced.send(());
+        });
+        let (mut handle, gate) = mount_failing_gated(&path).await;
+        let _replacement = ForeignMount(path.clone());
+        pin.send(pin_mount_and_release_init(&path, &gate).await)
+            .expect("the retry waits for the pin");
+
+        timeout(WAIT, &mut handle)
+            .await
+            .expect("session ends within the timeout")
+            .expect_err("init failed");
+        was_replaced
+            .try_recv()
+            .expect("the dead mount was replaced");
+        assert!(is_mounted(&path), "the replacement was detached");
     });
 }
 

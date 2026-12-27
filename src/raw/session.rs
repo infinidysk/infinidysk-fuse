@@ -145,6 +145,10 @@ pub struct ConnectionInfo {
 /// On Linux, persistent `EBUSY` on drop leaves the mount attached. Once the last `/dev/fuse`
 /// descriptor closes, accesses fail with `ENOTCONN` until something else detaches the mount.
 /// To avoid that, call `unmount_lazy` before you drop the handle.
+///
+/// On Linux, only the first normal unmount after a failed session tries again on `EBUSY`, for about
+/// 250 ms. The processes that the failure woke can keep the mount busy for a moment.
+///
 /// Use [`MountHandle::unmount`] to observe cleanup completion or errors, or [`MountHandle::stop`] if
 /// the session must end even when the unmount is refused.
 #[must_use = "dropping a MountHandle starts unmounting the filesystem"]
@@ -234,7 +238,7 @@ impl MountHandle {
     /// This does what dropping the handle does, and also waits for the end and returns the result.
     /// The session stops serving, callbacks that still run get the time of
     /// [`MountOptions::callback_grace`], `destroy` runs if `init` succeeded, and the filesystem is
-    /// released. Then, if the mount is not gone already, the session tries one normal unmount. `Ok`
+    /// released. Then, if the mount is not gone already, the session tries a normal unmount. `Ok`
     /// means that the mount is gone.
     ///
     /// Call [`unmount`](Self::unmount) first, and use this when it keeps failing and you must stop.
@@ -1195,6 +1199,14 @@ struct ControlState {
     in_flight_result: Option<(MountTarget, UnmountOutcome)>,
 }
 
+impl ControlState {
+    /// Whether the session failed and no refused unmount was reported since then. `committed` is
+    /// set with that report, so only the first attempt after the failure sees true.
+    fn first_unmount_after_failure(&self) -> bool {
+        self.session_failed && !self.committed
+    }
+}
+
 /// The result once the mount is detached, or once the owner has finished.
 fn take_detached_outcome(state: &mut ControlState) -> IoResult<()> {
     state.unreported_explicit_error = None;
@@ -1227,9 +1239,11 @@ fn take_abandoned_outcome(state: &mut ControlState) -> IoResult<()> {
 
 /// The connection for an unmount attempt after the session ended. The device of a failed session
 /// closes right after the ownership check on Linux: nobody serves it, and before the reply to
-/// `FUSE_INIT` the kernel even holds other requests back until it closes.
+/// `FUSE_INIT` the kernel even holds other requests back until it closes. `retry_busy` has no effect
+/// if the session did not fail.
 fn connection_after_session(
     session_failed: bool,
+    retry_busy: bool,
     connection: Option<Arc<FuseConnection>>,
     weak: &Weak<FuseConnection>,
 ) -> UnmountConnection {
@@ -1237,6 +1251,7 @@ fn connection_after_session(
         UnmountConnection::Live {
             probe: connection,
             weak: weak.clone(),
+            retry_busy,
         }
     } else {
         UnmountConnection::Owned(connection)
@@ -1305,7 +1320,7 @@ fn finish_or_deliver_unmount(
             block_on(mount_target.wait_for_capture(MACOS_CAPTURE_WAIT));
             let (mount_target, drop_outcome) = run_try_unmount_catching_panic(
                 mount_target,
-                connection_after_session(session_failed, live_conn, &connection),
+                connection_after_session(session_failed, false, live_conn, &connection),
                 false,
             );
             finish_abandoned_outcome(mount_target, drop_outcome, &reads, true, session_failed);
@@ -1910,12 +1925,16 @@ impl SessionOwner {
                 .or(drop_conn)
                 .or_else(|| self.connection.upgrade());
             self.stop_dispatch().await;
-            let session_failed = self.control.lock_state().session_failed;
-            connection_after_session(session_failed, live_conn, &self.connection)
+            let (session_failed, retry_busy) = {
+                let state = self.control.lock_state();
+                (state.session_failed, state.first_unmount_after_failure())
+            };
+            connection_after_session(session_failed, retry_busy, live_conn, &self.connection)
         } else {
             UnmountConnection::Live {
                 probe: failed_conn.or_else(|| self.connection.upgrade()),
                 weak: self.connection.clone(),
+                retry_busy: self.control.lock_state().first_unmount_after_failure(),
             }
         };
         let mount_target = self.mount_target.take()?;
@@ -2291,12 +2310,14 @@ impl Drop for SessionOwner {
             live_connection,
             on_drop,
             session_failed,
+            retry_busy,
             already_detached,
             completed_in_flight,
             waker,
         ) = {
             let mut state = self.control.lock_state();
             state.owner_abandoned = true;
+            let retry_busy = state.first_unmount_after_failure();
             state.committed = true;
             let session_err = self.session_outcome.take().and_then(Result::err);
             if let Some(err) = session_err {
@@ -2328,6 +2349,7 @@ impl Drop for SessionOwner {
                 live_connection,
                 on_drop,
                 session_failed,
+                retry_busy,
                 already_detached,
                 completed_in_flight,
                 waker,
@@ -2361,7 +2383,12 @@ impl Drop for SessionOwner {
         if let Some(mount_target) = self.mount_target.take() {
             spawn_drop_teardown(FallbackTeardown {
                 mount_target,
-                conn: connection_after_session(session_failed, live_connection, &self.connection),
+                conn: connection_after_session(
+                    session_failed,
+                    retry_busy,
+                    live_connection,
+                    &self.connection,
+                ),
                 reads: self.reads.clone(),
                 on_drop,
                 session_failed,
@@ -2383,6 +2410,7 @@ impl Drop for SessionOwner {
                     mount_target,
                     conn: connection_after_session(
                         session_failed,
+                        false,
                         live_connection,
                         &self.connection,
                     ),

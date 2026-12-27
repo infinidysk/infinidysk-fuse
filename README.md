@@ -198,7 +198,10 @@ FreeBSD ignores both background fields.
   mount busy, the owner logs a warning and leaves it attached. Once the last
   `/dev/fuse` descriptor closes, accesses fail with `ENOTCONN`. The mount
   needs external cleanup. `Drop` never falls back to `MNT_DETACH` or
-  `fusermount3 -z`.
+  `fusermount3 -z`. After a session error, the processes that waited for a
+  reply can keep the mount busy for a moment. So the first normal unmount after
+  the error, usually the automatic one, tries again for about 250 ms and
+  verifies the ownership before each attempt.
 - **Lazy unmount on Linux**: To avoid such a dead mount, call
   `handle.unmount_lazy().await` when `unmount()` keeps failing with `EBUSY`.
   It verifies the ownership like `unmount()`, then detaches the mount while
@@ -358,7 +361,9 @@ detach the mount. If a mount with the same device and mount ID is still at the
 path then, `handle.await` returns an error. Usually this is the dead mount,
 which needs external cleanup. But Linux reuses both numbers, so it can also be
 another FUSE mount that replaced yours. Check that first: access to a dead
-mount fails with `ENOTCONN`.
+mount fails with `ENOTCONN`. The first normal unmount after a session error
+checks the live connection once. It then tries again on `EBUSY` only while the
+mount table of its namespace does not change.
 
 Linux can reuse a legacy ID. If you keep a bind mount of the same filesystem,
 unmount the original, then bind it back at the same path, the old handle can
