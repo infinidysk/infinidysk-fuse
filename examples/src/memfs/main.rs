@@ -760,7 +760,7 @@ impl Filesystem for Fs {
                         let inode = entry.inode().await;
                         let attr = entry.attr().await;
 
-                        Some((inode, entry.kind(), name.to_os_string(), attr, i as i64 + 3))
+                        Some((inode, entry.kind(), name.to_os_string(), attr, i as u64 + 3))
                     },
                 ))
                 .map(|(inode, kind, name, attr, offset)| DirectoryEntryPlus {

@@ -756,7 +756,7 @@ impl PathFilesystem for Fs {
                             let name = name.to_owned();
                             let attr = entry.attr();
 
-                            (kind, name, attr, i as i64 + 3)
+                            (kind, name, attr, i as u64 + 3)
                         },
                     ))
                     .map(|(kind, name, attr, offset)| DirectoryEntryPlus {

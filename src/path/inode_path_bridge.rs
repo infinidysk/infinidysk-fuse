@@ -886,7 +886,7 @@ where
         req: Request,
         parent: u64,
         fh: u64,
-        offset: i64,
+        offset: u64,
     ) -> Result<ReplyDirectory<impl Stream<Item = Result<DirectoryEntry>> + Send + '_>> {
         let mut inode_name_manager = self.inode_name_manager.write().await;
         let parent_path = inode_name_manager
@@ -1663,7 +1663,7 @@ mod tests {
                 Ok(crate::path::reply::DirectoryEntryPlus {
                     kind: crate::FileType::RegularFile,
                     name: OsString::from(format!("f{i}")),
-                    offset: i as i64 + 1,
+                    offset: i as u64 + 1,
                     attr: file_attr(),
                     entry_ttl: std::time::Duration::from_secs(1),
                     attr_ttl: std::time::Duration::from_secs(1),

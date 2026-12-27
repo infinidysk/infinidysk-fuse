@@ -169,7 +169,7 @@ impl Filesystem for Poll {
         _req: Request,
         inode: u64,
         _fh: u64,
-        offset: i64,
+        offset: u64,
     ) -> Result<ReplyDirectory<impl Stream<Item = Result<DirectoryEntry>> + Send + '_>> {
         if inode == FILE_INODE {
             return Err(libc::ENOTDIR.into());
