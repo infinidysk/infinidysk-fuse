@@ -336,23 +336,22 @@ impl BlockFuseConnection {
     ) -> io::Result<Self> {
         use crate::find_macfuse_mount;
 
+        let args = mount_options.build(mount_path.as_ref())?;
+
+        debug!(?args, "mount options");
+
         let (helper_end, our_end) = handoff::comm_pair(SockType::Stream)?;
 
         let binary_path = find_macfuse_mount()?;
 
-        let options = mount_options.build();
-
-        debug!("mount options {:?}", options);
-
         let exec_path = env::current_exe()?;
 
-        let mount_path = mount_path.as_ref().as_os_str().to_os_string();
         let mut command = std::process::Command::new(binary_path);
         command
             .env("_FUSE_CALL_BY_LIB", "1")
             .env("_FUSE_COMMVERS", "2")
             .env("_FUSE_DAEMON_PATH", exec_path)
-            .args(vec![options, mount_path]);
+            .args(args);
         let mut child = handoff::spawn_helper(command, helper_end, |command| {
             Command::from(command).spawn()
         })?;
