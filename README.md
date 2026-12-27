@@ -116,6 +116,7 @@ filesystem, so all default to off on `MountOptions`:
 | `export_support` | `FUSE_EXPORT_SUPPORT` | Answer `lookup` of `.` and `..` and of inodes not handed out in this mount. Raw layer only; the path layer rejects it with `InvalidInput`. |
 | `posix_acl` | `FUSE_POSIX_ACL` | Store and return `system.posix_acl_*` extended attributes. On Linux the kernel also enables `default_permissions` checking. `default_permissions(true)` alone does not enable this capability. |
 | `cache_symlinks` | `FUSE_CACHE_SYMLINKS` | Keep symlink targets stable, or invalidate them through `Notify`. |
+| `explicit_inval_data` (Linux) | `FUSE_EXPLICIT_INVAL_DATA` | Replaces the automatic page-cache checks (`FUSE_AUTO_INVAL_DATA`). Call `Notify::invalid_inode` when file content changes other than through the mount, and do not let the kernel cache listings of directories that change. See the method docs. |
 | `case_insensitive` (macOS) | `FUSE_CASE_INSENSITIVE` | Match names in `lookup` without regard to case. |
 | `write_back` | `FUSE_WRITEBACK_CACHE` | Enable the kernel writeback cache for buffered writes. When `write_flags` contains `FUSE_WRITE_CACHE`, the file handle may be guessed. |
 | `no_open_support` | `FUSE_NO_OPEN_SUPPORT` | Allow zero-message file opens when the kernel supports it. |
@@ -310,8 +311,8 @@ the FUSE mount. Other identity capture errors also require manual cleanup.
   background request tuning (`ReplyInit::max_background` /
   `congestion_threshold`).
 - Opt-in kernel capabilities: atomic `O_TRUNC`, export support (raw layer),
-  POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, and (on macOS)
-  case-insensitive names.
+  POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, explicit
+  page-cache invalidation (on Linux), and case-insensitive names (on macOS).
 - Kernel notifications through `notify::Notify`: invalidate inode or entry,
   delete, store, retrieve, and poll wakeup.
 - Ownership-verified unmount cleanup and retryable `MountHandle::unmount`.

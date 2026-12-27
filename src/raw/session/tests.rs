@@ -760,6 +760,25 @@ async fn init_negotiates_each_opted_in_capability() {
     assert_eq!(flags & opt_in_flags(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn init_replies_with_one_page_cache_mode() {
+    let default = MountOptions::default();
+    let mut explicit = MountOptions::default();
+    explicit.explicit_inval_data(true);
+    let both = FUSE_AUTO_INVAL_DATA | FUSE_EXPLICIT_INVAL_DATA;
+    for (options, offered, expected) in [
+        (&default, both, FUSE_AUTO_INVAL_DATA),
+        (&explicit, both, FUSE_EXPLICIT_INVAL_DATA),
+        // Linux before 5.2
+        (&explicit, FUSE_AUTO_INVAL_DATA, FUSE_AUTO_INVAL_DATA),
+    ] {
+        let flags = negotiated_flags(options.clone(), offered).await;
+
+        assert_eq!(flags & both, expected, "offered {offered:#x}, {options:?}");
+    }
+}
+
 #[tokio::test]
 async fn lookup_replies_with_entry_or_errno() {
     let mut harness = Harness::start();
