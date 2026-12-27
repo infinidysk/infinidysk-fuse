@@ -15,14 +15,18 @@ streaming read path gets most of the attention here.
 
 ## Install
 
-Enable exactly one runtime feature:
+Enable exactly one runtime feature. The quick start uses Tokio.
 
 ```toml
 [dependencies]
-infinidysk-fuse = { version = "0.14", features = ["tokio-runtime", "unprivileged"] }
+infinidysk-fuse = { version = "0.15", features = ["tokio-runtime", "unprivileged"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The crate is imported as `infinidysk_fuse`.
+The crate is imported as `infinidysk_fuse`. The quick start needs the direct
+`tokio` dependency for `#[tokio::main]`. To use an unreleased checkout, replace
+`version = "0.15"` with the path of that checkout, for example
+`path = "../infinidysk-fuse"`.
 
 | Feature | What it does |
 |---------|--------------|
@@ -30,9 +34,6 @@ The crate is imported as `infinidysk_fuse`.
 | `async-io-runtime` | Drive IO and tasks with [async-io](https://docs.rs/async-io) and [async-global-executor](https://docs.rs/async-global-executor). |
 | `unprivileged` | Enable `Session::mount_with_unprivileged` (mounts through `fusermount3` on Linux, delegates to `mount` on FreeBSD, and enables it on `path::Session` on macOS). |
 | `file-lock` | Let the filesystem handle POSIX file locks (`FUSE_POSIX_LOCKS`), and add required `getlk` and `setlk` methods to the filesystem traits. On Linux, if one of these returns `ENOSYS`, the `fcntl` caller gets that error, not a local kernel lock. `MountOptions::posix_locks(false)` (Linux) leaves the POSIX locks of a mount to the kernel. |
-
-The two runtime features are mutually exclusive. The crate does not build
-with neither or both.
 
 ## Quick start
 
@@ -43,6 +44,11 @@ Implement `raw::Filesystem` (inode-based) or `path::PathFilesystem`
 space, `raw::Filesystem::batch_forget` calls `forget` for each item, and
 `forget`, `PathFilesystem::batch_forget`, and `raw::Filesystem::ready` default
 to no-ops. Every other method defaults to `ENOSYS`.
+
+This example shows how to start a session and wait for it to end. Create an
+empty directory you own and replace `/mnt/myfs` below with its path. `MyFs`
+leaves the file operations unimplemented. To mount a filesystem with a
+readable file, run the `helloworld` example below.
 
 ```rust
 use std::num::NonZeroU32;
@@ -86,8 +92,15 @@ Runnable examples are in [`examples/`](examples/src):
 |---------|-------|-------|
 | [`helloworld`](examples/src/helloworld/main.rs) | raw | A read-only filesystem with one file. |
 | [`memfs`](examples/src/memfs/main.rs) | raw | A writable in-memory filesystem with retryable `Ctrl-C` unmount. |
-| [`path_memfs`](examples/src/path_memfs/main.rs) | path | The same in-memory filesystem on the path layer. |
+| [`path_memfs`](examples/src/path_memfs/main.rs) | path | A similar in-memory filesystem on the path layer, without hard links. |
 | [`poll`](examples/src/poll/main.rs) | raw | `poll` and `Notify::wakeup` (mounts a temporary directory; takes no path argument). |
+
+`memfs` and `path_memfs` set `force_readdir_plus(true)` and do not implement
+`readdir`. Their directory listings fail on FreeBSD and on macOS with FUSE
+protocol 7.19.
+
+Run `helloworld` from the repository root. The published crate does not
+include the examples.
 
 ```sh
 mkdir -p /tmp/mnt
@@ -108,9 +121,8 @@ cargo run -p infinidysk-fuse-examples --bin helloworld -- /tmp/mnt
 
 ### Opt-in kernel capabilities
 
-The session does not negotiate these `FUSE_INIT` capabilities just because the
-kernel offers them. Each one changes what the kernel expects from your
-filesystem, so all default to off on `MountOptions`:
+These `MountOptions` settings default to off. Enable them to include the
+corresponding flags in the `FUSE_INIT` reply when the kernel offers them.
 
 | Option | Capability | Effect / requirement |
 |--------|------------|----------------------|
@@ -118,11 +130,11 @@ filesystem, so all default to off on `MountOptions`:
 | `export_support` | `FUSE_EXPORT_SUPPORT` | Answer `lookup` of `.` and `..` and of inodes not handed out in this mount. Raw layer only; the path layer rejects it with `InvalidInput`. |
 | `posix_acl` | `FUSE_POSIX_ACL` | Store and return `system.posix_acl_*` extended attributes. On Linux the kernel also enables `default_permissions` checking. `default_permissions(true)` alone does not enable this capability. |
 | `cache_symlinks` | `FUSE_CACHE_SYMLINKS` | Keep symlink targets stable, or invalidate them through `Notify`. No effect on macOS. |
-| `explicit_inval_data` (Linux) | `FUSE_EXPLICIT_INVAL_DATA` | Replaces the automatic page-cache checks (`FUSE_AUTO_INVAL_DATA`). Call `Notify::invalid_inode` when file content changes other than through the mount, and do not let the kernel cache listings of directories that change. See the method docs. |
+| `explicit_inval_data` (Linux) | `FUSE_EXPLICIT_INVAL_DATA` | Replaces the automatic page-cache checks (`FUSE_AUTO_INVAL_DATA`). Call `Notify::invalid_inode` when file content changes outside the mount. See the method docs for extra steps when a file grows. Disable listing caches for directories that change. |
 | `case_insensitive` (macOS) | `FUSE_CASE_INSENSITIVE` | Match names in `lookup` without regard to case. |
 | `write_back` | `FUSE_WRITEBACK_CACHE` | Enable the kernel writeback cache for buffered writes. When `write_flags` contains `FUSE_WRITE_CACHE`, the file handle may be guessed. |
-| `no_open_support` | `FUSE_NO_OPEN_SUPPORT` | Allow zero-message file opens when the kernel supports it. |
-| `no_open_dir_support` | `FUSE_NO_OPENDIR_SUPPORT` | Allow zero-message directory opens when the kernel supports it. No effect on macOS. |
+| `no_open_support` | `FUSE_NO_OPEN_SUPPORT` | Controls only this flag in the `FUSE_INIT` reply. After one `ENOSYS` from `open`, which is the default, Linux sends no more `open` requests for the mount, even with this option off. |
+| `no_open_dir_support` | `FUSE_NO_OPENDIR_SUPPORT` | The same for `opendir`. No effect on macOS. |
 | `dont_mask` | `FUSE_DONT_MASK` | When negotiated, the filesystem has to apply the `umask` argument of `mknod`, `mkdir` and `create`, or the default ACL of the parent directory. |
 | `handle_killpriv` | `FUSE_HANDLE_KILLPRIV` | Clear `suid`/`sgid`/capabilities in the filesystem on write, chown, and truncate. |
 
@@ -138,6 +150,14 @@ your filesystem needs on Linux:
 
 FreeBSD, and macOS with FUSE protocol 7.19, use only `readdir`. Do not set
 `force_readdir_plus(true)` there: every listing fails.
+
+On the raw layer, count one lookup of `attr.ino` for each `readdirplus` entry
+the kernel processes. Skip `.`, `..` and entries with `attr.ino == 0`. If you
+count lookups as the stream yields entries, call `ReplyDirectoryPlus::on_unsent`
+last. Its callback receives the inode numbers whose counts you need to undo,
+for example when an entry does not fit in the reply. The path layer handles
+omitted entries for you. Neither layer can tell whether the kernel processed
+every entry in a reply.
 
 ```rust
 let mut options = MountOptions::default();
@@ -167,9 +187,17 @@ FreeBSD ignores both background fields.
 ## Session lifecycle and shutdown
 
 - **Tokio runtime setup**: With `tokio-runtime`, mounting requires an active
-  Tokio runtime with its I/O driver (`enable_io()` or `enable_all()`). Direct
-  Linux `raw::Session::mount` and `path::Session::mount`, and FreeBSD `mount`,
-  panic before creating the mount if the driver is disabled.
+  Tokio runtime with its I/O driver (`enable_io()` or `enable_all()`). On Linux,
+  `mount` and `mount_with_unprivileged` in both layers panic before creating the
+  mount if the driver is disabled. FreeBSD `mount` does the same.
+- **Cancelling a Linux helper mount** by dropping the pending
+  `mount_with_unprivileged` future starts best-effort cleanup in the background
+  if the process keeps running. The caller gets no result. To reuse the path
+  without racing cleanup, let the mount finish and call `unmount()` on the handle.
+- **`MountHandle::connection_info()`** returns `Option<ConnectionInfo>`. It can
+  be `None` right after mounting. The library records the snapshot after writing
+  the full `FUSE_INIT` reply and before calling `ready`. The snapshot remains
+  available after the session ends.
 - **Mutable handle and retryable unmount**: `MountHandle` is `#[must_use]` and
   `MountHandle::unmount(&mut self)` borrows the handle instead of consuming it.
   If the OS refuses an unmount (for example with `EBUSY` while a file is open)
@@ -177,9 +205,14 @@ FreeBSD ignores both background fields.
   dispatch and notifications stay live, `destroy` does not run, and you can
   retry `handle.unmount().await` on the same handle. Cancelling a pending
   `unmount()` future does not abandon or duplicate an OS unmount attempt that
-  has already started; calling `unmount()` again joins it. Cleanup verifies
-  mount ownership before detaching so it does not unmount a replacement mount
-  at the same path.
+  has already started. Calling `unmount()` again joins a pending attempt,
+  returns the recorded result if the mount has detached, or starts a new
+  attempt if the OS refused the last one. Cleanup checks mount ownership
+  before detaching to protect a replacement mount at the same path. On Linux,
+  this protection has limits (see
+  [Linux `/proc` and seccomp](#linux-proc-and-seccomp)). `unmount()`,
+  `unmount_lazy()` and `stop()` can return a session error even when the mount
+  was detached.
 - **Awaiting the handle**: On normal completion, `handle.await` resolves after
   the session stops, `destroy` runs (if `init` succeeded), and automatic OS
   cleanup finishes. If the session owner is abandoned (for example because the
@@ -210,12 +243,11 @@ FreeBSD ignores both background fields.
   with `EBUSY` if another mount is below this one, because a lazy detach would
   take it along. If the session has already failed, it needs unique mount IDs
   (see [Linux `/proc` and seccomp](#linux-proc-and-seccomp)).
-- **Stopping a busy mount**: To stop the session even if the unmount is refused,
-  call `handle.stop().await`. It does the same as dropping the handle, waits
-  until that has finished, with `destroy` if `init` succeeded, and returns the
-  result. Call `unmount()` first: a refused `unmount()` keeps serving, and
-  `stop()` does not. If the runtime shuts down first, `stop()` returns an error
-  and `destroy` may not have finished.
+- **`handle.stop().await`** consumes the handle and stops the session even if
+  the OS refuses to unmount. It waits for the same cleanup that dropping the
+  handle starts, including `destroy` if `init` succeeded. Try `unmount()` first
+  if you want to keep serving on failure. If the runtime shuts down first,
+  `stop()` returns an error and `destroy` may not have finished.
 - **Dropping during an unmount**: If a cancelled `unmount()` already started
   an OS attempt, the owner waits up to two seconds after observing the drop
   before requesting dispatch shutdown. The OS attempt can still be running.
@@ -296,12 +328,12 @@ these parts for it:
   exist. `attr_ttl` is the separate timeout of the attributes.
 - `ReplyEntry::negative(ttl)` from `lookup` for names that do not exist. A plain
   `ENOENT` is not cached.
-- `FOPEN_CACHE_DIR` together with `FOPEN_KEEP_CACHE` in the `opendir` reply. The
-  kernel also caches all listings of the mount after one `ENOSYS` from
-  `opendir`, which is the default. To prevent that, reply without these flags.
-  Cache listings only with long name timeouts. A `readdirplus` renews those
-  timeouts, and a cached listing does not send one. With short timeouts, a scan
-  then sends one `lookup` for each name.
+- `FOPEN_CACHE_DIR` together with `FOPEN_KEEP_CACHE`, both from `raw::flags`, in
+  the `opendir` reply. The kernel also caches all listings of the mount after
+  one `ENOSYS` from `opendir`, which is the default. To prevent that, reply
+  without these flags. Cache listings only with long name timeouts. A
+  `readdirplus` renews those timeouts, and a cached listing does not send one.
+  With short timeouts, a scan then sends one `lookup` for each name.
 
 With long timeouts, a change that you do not report can stay invisible until
 they end. First make the change visible to your handlers, with a new `mtime` for
@@ -338,6 +370,31 @@ directory.
 CI builds and tests all three platforms (including mounted integration tests
 on Linux and FreeBSD). The mount point must be empty unless you set
 `MountOptions::nonempty(true)`.
+
+### Mount options by platform
+
+Prefer the `MountOptions` setters for the options below.
+
+| Option | Platforms and limits |
+|--------|----------------------|
+| `noatime`, `noexec`, `nosuid`, `sync` | Linux and FreeBSD. |
+| `nodiratime`, `nodev`, `dirsync`, `subtype` | Linux. For `nodiratime`, the helper must be `fusermount3` 3.14.1 or newer. |
+| `intr`, `suiddir` | FreeBSD. |
+| `max_read` | Linux and FreeBSD. The setter raises a value below 4096 to 4096, so `0` does not mean "no limit". |
+| `uid`, `gid`, `rootmode` | Only a direct Linux `mount` uses them. The `rootmode` setter is Linux-only. Write the mode in octal with the file type, for example `0o40755`. |
+| `allow_other` | Opens the mount to all users. On Linux, use `default_permissions(true)` for kernel permission checks. Without root, `fusermount3` needs `user_allow_other` in `/etc/fuse.conf`. FreeBSD requires privileges for `allow_other`. |
+| `allow_root` | macOS only. On Linux and FreeBSD, enabling it makes both mount methods fail with `InvalidInput`. |
+| `fs_name` | On macOS, a comma in the name makes the mount fail with `InvalidInput`. The volume name is a separate option there, `volname=` in `custom_options`. |
+
+`custom_options` takes a raw, comma-separated list. Omit spaces after commas.
+
+- On Linux, `mount` rejects `noatime`, `nodiratime`, `noexec`, `nosuid` and
+  `nodev` in the list. Use their setters. `mount_with_unprivileged` rejects
+  `auto_unmount` with `InvalidInput`.
+- On macOS, an option in the list wins over its setter. For example, `rw` undoes
+  `read_only(true)`.
+- On FreeBSD, a `max_read` value that starts with `0` makes the mount fail with
+  `InvalidInput`.
 
 ### Linux `/proc` and seccomp
 
@@ -403,15 +460,17 @@ attached.
 - Extended attributes (`getxattr`, `setxattr`, `listxattr`, `removexattr`),
   `fallocate`, `lseek`, `rename2`, and `copy_file_range`.
 - Async direct IO, kernel writeback caching (`MountOptions::write_back`),
-  zero-message opens (`no_open_support` / `no_open_dir_support`), and
+  zero-message opens on Linux after an `ENOSYS` from `open` or `opendir`, and
   background request tuning (`ReplyInit::max_background` /
   `congestion_threshold`).
 - `MountHandle::connection_info`: the agreed protocol version, the flags and
   limits sent in the `FUSE_INIT` reply, and on Linux the connection id for
-  `/sys/fs/fuse/connections/<id>` and `/sys/class/bdi/0:<id>`.
+  `/sys/fs/fuse/connections/<id>` and `/sys/class/bdi/0:<id>`. The id is `None`
+  if the library could not identify its mount.
 - Opt-in kernel capabilities: atomic `O_TRUNC`, export support (raw layer),
-  POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, explicit
-  page-cache invalidation (on Linux), and case-insensitive names (on macOS).
+  POSIX ACLs, symlink caching, `dont_mask`, `handle_killpriv`, the
+  `no_open_support` and `no_open_dir_support` reply flags, explicit page-cache
+  invalidation (on Linux), and case-insensitive names (on macOS).
 - Kernel notifications through `notify::Notify`: invalidate inode or entry,
   expire entry, increment epoch, delete, store, retrieve, and poll wakeup.
 - Cached "not found" replies for `lookup` (`ReplyEntry::negative`, raw layer).
@@ -440,6 +499,9 @@ These limits apply:
   `poll`, and `Notify` cache methods take inode numbers).
 - `link` gives the new name its own inode number instead of the number of the
   linked inode, so the kernel sees two inodes for one file.
+- If an open file or directory loses its last name, the bridge passes `/` to
+  `statfs` while it still tracks the inode. The filesystem cannot distinguish
+  this from a request for the root. Unknown inodes still return `ENOENT`.
 - `PathFilesystem::batch_forget` only gets paths, not the `nlookup` of each
   inode, so a path filesystem cannot follow partial forgets.
 - If a reply cannot be delivered to the kernel, the lookup counts taken for
@@ -498,10 +560,11 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   you do, for example because you store attributes of any name, use `position`
   in both methods. In `getxattr` with a non-zero `size`, return the bytes of
   this attribute from `position` on, as many as fit, and empty
-  `ReplyXAttr::Data` at or past the end. In `setxattr`, write `value` at
-  `position`. For all other attributes, and on other systems, a value that does
-  not fit in a non-zero `size` is still `ERANGE`. Before, `getxattr` did not get
-  the position, and `setxattr` always got 0.
+  `ReplyXAttr::Data` at or past the end. With `size` 0, still return the length
+  of the whole attribute. In `setxattr`, write `value` at `position`. For all
+  other attributes, and on other systems, a value that does not fit in a
+  non-zero `size` is still `ERANGE`. Before, `getxattr` did not get the
+  position, and `setxattr` always got 0.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.
@@ -520,8 +583,12 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
 ## Minimum Rust version
 
-Rust 1.91 (edition 2024). The `rust-version` in `Cargo.toml` is the source of
-truth.
+This crate requires Rust 1.91 and uses edition 2024. To have Cargo prefer
+dependencies compatible with Rust 1.91, set `rust-version = "1.91"` in your
+package and use [resolver 3](https://doc.rust-lang.org/edition-guide/rust-2024/cargo-resolver.html)
+at the workspace root (the default for edition 2024 packages). If your
+lockfile already selects a dependency that requires a newer compiler,
+update that dependency to a compatible version.
 
 ## License
 
