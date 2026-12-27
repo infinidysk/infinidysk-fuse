@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::ffi::OsString;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
@@ -9,7 +9,7 @@ use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::time::Duration;
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[cfg(target_os = "freebsd")]
 use nix::mount::Nmount;
@@ -123,6 +123,14 @@ impl MountOptions {
     }
 
     /// set fuse filesystem `allow_root` mount option, default is disable.
+    ///
+    /// Linux does not have this option. Mounting fails there with
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput) when it is enabled. To restrict access
+    /// through the mount path to one user and root, create a directory owned by that user with mode
+    /// `0700`, and mount on a directory inside it with [`allow_other`](Self::allow_other). The mode
+    /// of the mount point itself does not protect the files, because the mount hides it. A bind
+    /// mount outside the private directory bypasses that directory. Without root, `fusermount3`
+    /// accepts `allow_other` only with `user_allow_other` in `/etc/fuse.conf`.
     pub fn allow_root(&mut self, allow_root: bool) -> &mut Self {
         self.allow_root = allow_root;
 
@@ -568,6 +576,23 @@ impl MountOptions {
         }
     }
 
+    /// Rejects `allow_root`, which the Linux kernel does not have.
+    ///
+    /// libfuse mounts with `allow_other` instead and checks the user of most requests. Such a check
+    /// does not see what the kernel serves from its caches. Also, after one `ENOSYS` reply to
+    /// `open`, the kernel sends no more `open` requests.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_allow_root(&self) -> io::Result<()> {
+        if self.allow_root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "allow_root is not supported on Linux",
+            ));
+        }
+
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn build(&self, fd: RawFd) -> OsString {
         let mut opts = vec![
@@ -582,10 +607,6 @@ impl MountOptions {
             ),
             self.rootmode_option(),
         ];
-
-        if self.allow_root {
-            opts.push("allow_root".to_string());
-        }
 
         if self.allow_other {
             opts.push("allow_other".to_string());
@@ -693,10 +714,6 @@ impl MountOptions {
                 escape_helper_value(self.fs_name.as_deref().unwrap_or("fuse"))
             ),
         ];
-
-        if self.allow_root {
-            opts.push("allow_root".to_string());
-        }
 
         if self.allow_other {
             opts.push("allow_other".to_string());
@@ -890,6 +907,7 @@ mod linux_tests {
     fn direct_mount_gets_flags_as_flags_and_the_rest_as_text() {
         const DEFAULT: &str = "fd=3,user_id=1,group_id=2,rootmode=40000";
         assert_eq!(options().build(3), DEFAULT);
+        assert_eq!(options().allow_root(true).build(3), DEFAULT);
         assert_eq!(options().fs_type(), "fuse");
 
         for (set, name, flag) in FLAGS {
@@ -937,6 +955,10 @@ mod linux_tests {
     fn helper_gets_every_option_as_text_before_the_custom_options() {
         const DEFAULT: &str = "user_id=1,group_id=2,rootmode=40000,fsname=fuse";
         assert_eq!(options().build_with_unprivileged(), DEFAULT);
+        assert_eq!(
+            options().allow_root(true).build_with_unprivileged(),
+            DEFAULT
+        );
 
         for (set, name, _) in FLAGS {
             let mut options = options();

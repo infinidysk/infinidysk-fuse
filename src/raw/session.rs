@@ -2576,14 +2576,16 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) when [`MountOptions::custom_options`]
-    /// includes the `auto_unmount` option, which is not supported.
+    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) when [`MountOptions::allow_root`] is
+    /// enabled or [`MountOptions::custom_options`] includes the `auto_unmount` option, which are not
+    /// supported.
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     pub async fn mount_with_unprivileged<P: AsRef<Path>>(
         mut self,
         fs: FS,
         mount_path: P,
     ) -> IoResult<MountHandle> {
+        self.mount_options.check_allow_root()?;
         self.mount_options.check_helper_options()?;
         let mount_path = mount_path.as_ref();
 
@@ -2620,12 +2622,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
     /// Mount the filesystem with root permission.
     ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) when [`MountOptions::allow_root`] is
+    /// enabled, which is not supported.
+    ///
     /// # Panics
     ///
     /// With `tokio-runtime`, panics before creating a mount if called outside a Tokio runtime or
     /// on a Tokio runtime built without its I/O driver enabled (`enable_io` / `enable_all`).
     #[cfg(target_os = "linux")]
     pub async fn mount<P: AsRef<Path>>(mut self, fs: FS, mount_path: P) -> IoResult<MountHandle> {
+        self.mount_options.check_allow_root()?;
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;
