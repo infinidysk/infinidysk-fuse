@@ -3641,13 +3641,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             reply_flags |= FUSE_EXPLICIT_INVAL_DATA;
         }
 
-        if init_in.flags & FUSE_DO_READDIRPLUS > 0 || self.mount_options.force_readdir_plus {
+        if (init_in.flags & FUSE_DO_READDIRPLUS > 0 && !self.mount_options.disable_readdir_plus)
+            || self.mount_options.force_readdir_plus
+        {
             debug!("enable FUSE_DO_READDIRPLUS");
 
             reply_flags |= FUSE_DO_READDIRPLUS;
         }
 
-        if init_in.flags & FUSE_READDIRPLUS_AUTO > 0 && !self.mount_options.force_readdir_plus {
+        if init_in.flags & FUSE_READDIRPLUS_AUTO > 0
+            && !self.mount_options.disable_readdir_plus
+            && !self.mount_options.force_readdir_plus
+        {
             debug!("enable FUSE_READDIRPLUS_AUTO");
 
             reply_flags |= FUSE_READDIRPLUS_AUTO;

@@ -60,7 +60,7 @@ impl Filesystem for MyFs {
 
     async fn destroy(&self, _req: Request) {}
 
-    // lookup, getattr, readdir, open, read, ...
+    // lookup, getattr, readdir, readdirplus, open, read, ...
 }
 
 #[tokio::main]
@@ -126,10 +126,17 @@ filesystem, so all default to off on `MountOptions`:
 | `handle_killpriv` | `FUSE_HANDLE_KILLPRIV` | Clear `suid`/`sgid`/capabilities in the filesystem on write, chown, and truncate. |
 
 By contrast, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO` are negotiated
-by default whenever the kernel offers them. Setting
-`MountOptions::force_readdir_plus(true)` changes the mode rather than enabling
-`FUSE_DO_READDIRPLUS` for the first time: it forces `FUSE_DO_READDIRPLUS` and
-disables `FUSE_READDIRPLUS_AUTO`, so the kernel uses `readdirplus` only.
+by default whenever the kernel offers them. The mode decides which callbacks
+your filesystem needs on Linux:
+
+| Mode | Implement | Behavior |
+|------|-----------|----------|
+| default | `readdir` and `readdirplus` | Linux starts each listing with `readdirplus` and can use either callback for the rest, so each must accept the offsets that the other returned. If `readdirplus` fails, Linux does not try `readdir`. |
+| `disable_readdir_plus(true)` | `readdir` | Neither flag is negotiated. |
+| `force_readdir_plus(true)` | `readdirplus` | Forces `FUSE_DO_READDIRPLUS` without `FUSE_READDIRPLUS_AUTO`. The library answers `readdir` with `ENOSYS`. Wins over `disable_readdir_plus`. |
+
+FreeBSD, and macOS with FUSE protocol 7.19, use only `readdir`. Do not set
+`force_readdir_plus(true)` there: every listing fails.
 
 ```rust
 let mut options = MountOptions::default();
@@ -357,8 +364,9 @@ the FUSE mount. Other identity capture errors also require manual cleanup.
 
 - Unprivileged mounts through `fusermount3` on Linux, `mount_macfuse` on
   macOS, and `vfs.usermount=1` on FreeBSD.
-- `readdirplus` (automatic by default, or forced with
-  `MountOptions::force_readdir_plus`) to cut `lookup` round trips when listing
+- `readdirplus` (automatic by default, forced with
+  `MountOptions::force_readdir_plus`, or off with
+  `MountOptions::disable_readdir_plus`) to cut `lookup` round trips when listing
   directories.
 - POSIX file locks (`file-lock` feature).
 - Extended attributes (`getxattr`, `setxattr`, `listxattr`, `removexattr`),

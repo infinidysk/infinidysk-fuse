@@ -308,6 +308,9 @@ pub trait Filesystem {
     /// read directory. `offset` is used to track the offset of the directory entries. `fh` will
     /// contain the value set by the [`opendir`][Filesystem::opendir] method, or will be
     /// undefined if the [`opendir`][Filesystem::opendir] method didn't set any value.
+    ///
+    /// By default, Linux also needs [`readdirplus`][Filesystem::readdirplus]. Its docs say when
+    /// the kernel uses which callback.
     async fn readdir<'a>(
         &'a self,
         req: Request,
@@ -492,6 +495,19 @@ pub trait Filesystem {
 
     /// read directory entries, but with their attribute, like [`readdir`][Filesystem::readdir]
     /// + [`lookup`][Filesystem::lookup] at the same time.
+    ///
+    /// # When the kernel uses it
+    ///
+    /// - By default, Linux starts each listing with `readdirplus` and can use either callback for
+    ///   the rest. Implement both, and let each accept the offsets that the other returned. If
+    ///   `readdirplus` returns an error such as `ENOSYS`, the listing fails: Linux does not try
+    ///   `readdir`.
+    /// - With [`MountOptions::disable_readdir_plus`][crate::MountOptions::disable_readdir_plus],
+    ///   the kernel uses only `readdir`.
+    /// - With [`MountOptions::force_readdir_plus`][crate::MountOptions::force_readdir_plus], Linux
+    ///   uses only `readdirplus`, also if both options are set.
+    ///
+    /// FreeBSD and macOS use only `readdir`. Every listing fails there with `force_readdir_plus`.
     ///
     /// # Lookup counts
     ///

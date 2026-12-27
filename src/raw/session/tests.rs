@@ -817,6 +817,29 @@ async fn init_replies_with_one_page_cache_mode() {
 }
 
 #[tokio::test]
+async fn init_replies_with_the_requested_readdirplus_mode() {
+    let default = MountOptions::default();
+    let mut forced = MountOptions::default();
+    forced.force_readdir_plus(true);
+    let mut disabled = MountOptions::default();
+    disabled.disable_readdir_plus(true);
+    let mut forced_and_disabled = forced.clone();
+    forced_and_disabled.disable_readdir_plus(true);
+    let both = FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO;
+    for (options, offered, expected) in [
+        (&default, both, both),
+        (&forced, both, FUSE_DO_READDIRPLUS),
+        (&forced, 0, FUSE_DO_READDIRPLUS),
+        (&disabled, both, 0),
+        (&forced_and_disabled, both, FUSE_DO_READDIRPLUS),
+    ] {
+        let flags = negotiated_flags(options.clone(), offered).await;
+
+        assert_eq!(flags & both, expected, "offered {offered:#x}, {options:?}");
+    }
+}
+
+#[tokio::test]
 async fn lookup_replies_with_entry_or_errno() {
     let mut harness = Harness::start();
     harness.init(0).await;
