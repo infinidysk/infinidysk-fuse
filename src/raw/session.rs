@@ -2550,12 +2550,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     /// mount the filesystem without root permission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) when [`MountOptions::custom_options`]
+    /// includes the `auto_unmount` option, which is not supported.
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
     pub async fn mount_with_unprivileged<P: AsRef<Path>>(
         mut self,
         fs: FS,
         mount_path: P,
     ) -> IoResult<MountHandle> {
+        self.mount_options.check_helper_options()?;
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;

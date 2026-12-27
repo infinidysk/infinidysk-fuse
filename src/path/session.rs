@@ -37,7 +37,9 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
-    /// [`MountOptions::export_support`] is enabled, which the path layer does not support.
+    /// [`MountOptions::export_support`] is enabled, which the path layer does not support, or, on
+    /// Linux, when [`MountOptions::custom_options`] includes the `auto_unmount` option, which is not
+    /// supported.
     pub async fn mount_with_unprivileged<P, FS>(
         self,
         fs: FS,
@@ -163,5 +165,19 @@ mod tests {
             .expect_err("export_support must be rejected");
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    #[tokio::test]
+    async fn mount_with_unprivileged_rejects_auto_unmount() {
+        let mut options = MountOptions::default();
+        options.custom_options("auto_unmount");
+        let err = Session::new(options)
+            .mount_with_unprivileged(Unused, MOUNT_PATH)
+            .await
+            .expect_err("auto_unmount must be rejected");
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("auto_unmount"), "{err}");
     }
 }

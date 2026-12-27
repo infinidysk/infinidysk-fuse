@@ -2,6 +2,8 @@ use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
 use std::time::Duration;
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt};
 
 #[cfg(target_os = "freebsd")]
 use nix::mount::Nmount;
@@ -439,7 +441,8 @@ impl MountOptions {
     ///
     /// On Linux, this is a raw, comma-separated option list. It is passed on without escaping.
     /// A direct Linux mount rejects `noatime`, `nodiratime`, `noexec`, `nosuid` and `nodev` here. Use
-    /// their setters.
+    /// their setters. `mount_with_unprivileged` on Linux rejects `auto_unmount`, which it does not
+    /// support.
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
@@ -547,6 +550,21 @@ impl MountOptions {
         }
 
         options
+    }
+
+    /// Rejects `auto_unmount`. With it, `fusermount3` exits only when its socket closes, but the
+    /// mount waits for that exit before it takes the device from the socket.
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    pub(crate) fn check_helper_options(&self) -> io::Result<()> {
+        // ponytail: refused, not supported. Support must take the device before the helper exits
+        // and keep the socket open for the whole session. Then this check can go.
+        match &self.custom_options {
+            Some(options) if has_auto_unmount(options) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "auto_unmount is not supported by mount_with_unprivileged",
+            )),
+            _ => Ok(()),
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "unprivileged"))]
@@ -711,6 +729,25 @@ fn escape_helper_value(value: &str) -> String {
         .replace(',', r"\,")
 }
 
+/// Whether `fusermount3` can find `auto_unmount` in this option list.
+///
+/// It splits the list at commas. Only the values of `fsname=` and `subtype=` can hold an escaped
+/// comma. Since 3.17 it first cuts out each option that starts with `x-`, which can hide an
+/// `auto_unmount` but never adds one. A hidden one counts here, because older versions find it.
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+fn has_auto_unmount(options: &OsStr) -> bool {
+    // Set when the comma in front of a piece is escaped, so that the piece is part of a value.
+    let mut in_value = false;
+    options.as_bytes().split(|&byte| byte == b',').any(|piece| {
+        let found = !in_value && piece == b"auto_unmount";
+        let has_escapes =
+            in_value || piece.starts_with(b"fsname=") || piece.starts_with(b"subtype=");
+        let backslashes = piece.iter().rev().take_while(|&&byte| byte == b'\\');
+        in_value = has_escapes && backslashes.count() % 2 == 1;
+        found
+    })
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use nix::mount::MsFlags;
@@ -807,6 +844,31 @@ mod linux_tests {
             assert!(
                 options.ends_with(&format!(",fsname={escaped},subtype={escaped}")),
                 "{options}"
+            );
+        }
+    }
+
+    #[cfg(feature = "unprivileged")]
+    #[test]
+    fn only_an_auto_unmount_that_the_helper_can_find_is_rejected() {
+        for (custom_options, rejected) in [
+            ("max_read=65536,auto_unmount,ro", true),
+            // An even number of backslashes does not escape the comma.
+            (r"fsname=a\\,auto_unmount", true),
+            (r"subtype=a\,b,auto_unmount", true),
+            // Only names have escapes.
+            (r"x-a\,auto_unmount", true),
+            (r"fsname=a\,auto_unmount", false),
+            (r"subtype=a\,b\\\,auto_unmount", false),
+            ("fsname=auto_unmount", false),
+            ("x-auto_unmount", false),
+        ] {
+            let mut options = MountOptions::default();
+            options.custom_options(custom_options);
+            assert_eq!(
+                options.check_helper_options().is_err(),
+                rejected,
+                "{custom_options}"
             );
         }
     }
