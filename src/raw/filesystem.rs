@@ -479,7 +479,18 @@ pub trait Filesystem {
 
     /// forget more than one inode. This is a batch version [`forget`][Filesystem::forget].
     /// Each item is an inode and its `nlookup`.
-    async fn batch_forget(&self, req: Request, inodes: &[(Inode, u64)]) {}
+    ///
+    /// The default calls [`forget`][Filesystem::forget] for each item, one after another and in
+    /// order. All these calls get the same `req`, so they share its `unique`. Implement this to
+    /// handle a batch at once, for example under one lock or if `forget` is slow.
+    async fn batch_forget(&self, req: Request, inodes: &[(Inode, u64)])
+    where
+        Self: Sync,
+    {
+        for &(inode, nlookup) in inodes {
+            self.forget(req, inode, nlookup).await;
+        }
+    }
 
     /// allocate space for an open file. This function ensures that required space is allocated for
     /// specified file.
@@ -603,4 +614,78 @@ pub trait Filesystem {
     }
 
     // TODO setupmapping and removemapping
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Records the `forget` calls and keeps the default `batch_forget`.
+    #[derive(Default)]
+    struct ForgetOnly(Mutex<Vec<(Request, Inode, u64)>>);
+
+    impl Filesystem for ForgetOnly {
+        async fn init(&self, _req: Request) -> Result<ReplyInit> {
+            Ok(ReplyInit::new(NonZeroU32::MIN))
+        }
+
+        async fn destroy(&self, _req: Request) {}
+
+        async fn forget(&self, req: Request, inode: Inode, nlookup: u64) {
+            self.0
+                .lock()
+                .expect("no test panics while holding the lock")
+                .push((req, inode, nlookup));
+        }
+
+        #[cfg(feature = "file-lock")]
+        async fn getlk(
+            &self,
+            _req: Request,
+            _inode: Inode,
+            _fh: u64,
+            _lock_owner: u64,
+            _start: u64,
+            _end: u64,
+            _type: u32,
+            _pid: u32,
+        ) -> Result<ReplyLock> {
+            Err(libc::ENOSYS.into())
+        }
+
+        #[cfg(feature = "file-lock")]
+        async fn setlk(
+            &self,
+            _req: Request,
+            _inode: Inode,
+            _fh: u64,
+            _lock_owner: u64,
+            _start: u64,
+            _end: u64,
+            _type: u32,
+            _pid: u32,
+            _block: bool,
+        ) -> Result<()> {
+            Err(libc::ENOSYS.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_batch_forget_forwards_each_item_to_forget() {
+        let fs = ForgetOnly::default();
+        let req = Request {
+            unique: 7,
+            uid: 1,
+            gid: 2,
+            pid: 3,
+        };
+
+        fs.batch_forget(req, &[(2, 1), (3, 5), (2, u64::MAX)]).await;
+
+        let calls = fs.0.into_inner().expect("no call panicked");
+        assert_eq!(calls, [(req, 2, 1), (req, 3, 5), (req, 2, u64::MAX)]);
+    }
 }

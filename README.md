@@ -40,8 +40,9 @@ Implement `raw::Filesystem` (inode-based) or `path::PathFilesystem`
 (path-based). `init` and `destroy` are required. When `file-lock` is enabled,
 `getlk` and `setlk` are required too. `fsync` and `releasedir` default to
 `Ok(())`, `statfs` defaults to `ReplyStatFs::new()`, which reports no free
-space, and `forget`, `batch_forget`, and `raw::Filesystem::ready` default to
-no-ops. Every other method defaults to `ENOSYS`.
+space, `raw::Filesystem::batch_forget` calls `forget` for each item, and
+`forget`, `PathFilesystem::batch_forget`, and `raw::Filesystem::ready` default
+to no-ops. Every other method defaults to `ENOSYS`.
 
 ```rust
 use std::num::NonZeroU32;
@@ -459,6 +460,14 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   was open. Before, the filesystem did not get the call in that case. For `None`,
   use `fh`, or, if you keep no state per `fh`, return `Ok(())` from `releasedir`
   and `ENOENT` from `fsyncdir`.
+- **0.15**: The default `raw::Filesystem::batch_forget` calls `forget` for each
+  item of the batch, with the same `Request`. Before, it did nothing, so a
+  filesystem with only `forget` lost these lookup counts. Counts can now reach
+  zero where they did not before: make sure that you count every lookup that the
+  kernel takes, also for entries from `create`, `mkdir` and `readdirplus` (its
+  documentation says which entries count). Generic code that calls
+  `batch_forget` on an `F: Filesystem` now needs `F: Sync`. Your own
+  `batch_forget` does not have to repeat that bound.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.
