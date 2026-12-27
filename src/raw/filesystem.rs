@@ -505,9 +505,12 @@ pub trait Filesystem {
     ///
     /// A filesystem that counts a lookup when it yields an entry must therefore undo:
     ///
-    /// - after an error, all counts of this reply;
+    /// - after an error or a panic of the stream, or if the stream is dropped while it waits, the
+    ///   counts of all entries that it yielded for this reply;
     /// - otherwise, if the stream is dropped before it returned `None`, the count of the last
     ///   yielded entry, if that entry has one.
+    ///
+    /// [`ReplyDirectoryPlus::on_unsent`] does this for you.
     ///
     /// Do not wait for the drop to count the entries. The stream is dropped after the reply is
     /// sent, and by then the kernel may already have forgotten them.

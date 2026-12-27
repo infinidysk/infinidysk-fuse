@@ -6380,6 +6380,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             let entries = directory_plus.entries;
             let mut entries = pin!(entries);
 
+            // `ReplyDirectoryPlus::on_unsent` relies on this loop: it polls again only after it packed
+            // the entry before, and nothing waits between the last poll and the write.
             while let Some(entry) = entries.next().await {
                 let entry = match entry {
                     Err(err) => {
