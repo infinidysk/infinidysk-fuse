@@ -39,8 +39,9 @@ with neither or both.
 Implement `raw::Filesystem` (inode-based) or `path::PathFilesystem`
 (path-based). `init` and `destroy` are required. When `file-lock` is enabled,
 `getlk` and `setlk` are required too. `fsync` and `releasedir` default to
-`Ok(())`, and `forget`, `batch_forget`, and `raw::Filesystem::ready` default
-to no-ops. Every other method defaults to `ENOSYS`.
+`Ok(())`, `statfs` defaults to `ReplyStatFs::new()`, which reports no free
+space, and `forget`, `batch_forget`, and `raw::Filesystem::ready` default to
+no-ops. Every other method defaults to `ENOSYS`.
 
 ```rust
 use std::num::NonZeroU32;

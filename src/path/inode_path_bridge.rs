@@ -1858,6 +1858,18 @@ mod tests {
     }
 
     #[test]
+    fn statfs_has_a_default_reply() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+
+        let reply = now(bridge.statfs(request(), ROOT_INODE)).unwrap();
+
+        assert_eq!(reply, ReplyStatFs::new());
+    }
+
+    #[test]
     fn refunds_wait_for_a_busy_lock() {
         let bridge = InodePathBridge::new(Listing {
             fail_after: None,

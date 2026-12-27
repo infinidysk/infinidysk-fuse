@@ -842,6 +842,25 @@ async fn lookup_replies_with_entry_or_errno() {
 }
 
 #[tokio::test]
+async fn statfs_has_a_default_reply() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(fuse_opcode::FUSE_STATFS as u32, 2, ROOT, &[]);
+    let reply = harness.reply().await;
+    harness.finish().await;
+
+    assert_eq!(
+        out_header(&reply),
+        (FUSE_OUT_HEADER_SIZE + FUSE_STATFS_OUT_SIZE, 0, 2)
+    );
+    let statfs_out = &reply[FUSE_OUT_HEADER_SIZE..];
+    assert_eq!(u32_at(statfs_out, 40), 512, "bsize");
+    assert_eq!(u32_at(statfs_out, 44), 255, "namelen");
+    assert_eq!(u32_at(statfs_out, 48), 512, "frsize");
+}
+
+#[tokio::test]
 async fn unknown_opcode_gets_enosys_and_dispatch_continues() {
     let mut harness = Harness::start();
     harness.init(0).await;
