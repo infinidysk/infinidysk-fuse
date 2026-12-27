@@ -675,7 +675,7 @@ mod macos_helper_tests {
 
         FuseConnection::new_with_unprivileged(
             &helper,
-            MountOptions::default(),
+            MountOptions::default().read_only(true).clone(),
             dir,
             Arc::new(async_notify::Notify::new()),
         )
@@ -694,6 +694,7 @@ mod macos_helper_tests {
         // ignore SIGPIPE.
         let script = format!(
             r#"[ "$_FUSE_COMMVERS" = 2 ] || exit 2
+            [ "$#|$1|$2|$3" = "3|-o|ro|${{0%/*}}" ] || exit 5
             "$_FUSE_DAEMON_PATH" macos_helper_tests::send_descriptor --ignored >/dev/null || exit 3
             tries=0
             until [ -e "${{0%/*}}/serving" ]; do

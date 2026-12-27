@@ -1,6 +1,12 @@
+#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 use std::ffi::OsString;
+#[cfg(target_os = "macos")]
+use std::io;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::time::Duration;
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt};
@@ -88,7 +94,11 @@ impl MountOptions {
         self
     }
 
-    /// set fuse filesystem name, default is **fuse**.
+    /// set fuse filesystem name, default is **fuse** on Linux.
+    ///
+    /// On macOS, the default comes from macFUSE, and a name with a comma makes the mount fail with
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput). This is not the volume name: use
+    /// `volname=` in [`custom_options`](Self::custom_options) for that.
     pub fn fs_name(&mut self, name: impl Into<String>) -> &mut Self {
         self.fs_name.replace(name.into());
 
@@ -443,6 +453,11 @@ impl MountOptions {
     /// A direct Linux mount rejects `noatime`, `nodiratime`, `noexec`, `nosuid` and `nodev` here. Use
     /// their setters. `mount_with_unprivileged` on Linux rejects `auto_unmount`, which it does not
     /// support.
+    ///
+    /// On macOS, this is also a raw, comma-separated option list. Do not put a space after a comma:
+    /// macFUSE ignores a name that it does not know, without an error. The form `-o a -o b` works too:
+    /// text that starts with `-o` is split at every `-o` that has a space on both sides. An option here
+    /// wins over its setter: `rw` undoes [`read_only`](Self::read_only).
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
@@ -530,26 +545,56 @@ impl MountOptions {
         options
     }
 
+    /// The arguments for `mount_macfuse`. It ignores an option that it does not know, without an
+    /// error.
     #[cfg(target_os = "macos")]
-    pub(crate) fn build(&self) -> OsString {
-        let mut opts = vec![String::from("-o fsname=ofs")];
+    pub(crate) fn build(&self, mount_path: &Path) -> io::Result<[OsString; 3]> {
+        let mut opts: Vec<OsString> = Vec::new();
 
         if self.allow_root {
-            opts.push("-o allow_root".to_string());
+            opts.push("allow_root".into());
         }
 
         if self.allow_other {
-            opts.push("-o allow_other".to_string());
+            opts.push("allow_other".into());
         }
 
-        let mut options = OsString::from(opts.join(" "));
+        if self.read_only {
+            opts.push("ro".into());
+        }
+
+        if self.default_permissions {
+            opts.push("default_permissions".into());
+        }
 
         if let Some(custom_options) = &self.custom_options {
-            options.push(" ");
-            options.push(custom_options);
+            let text = custom_options.to_string_lossy();
+            opts.push(match text.trim_start().strip_prefix("-o") {
+                Some(list) => list
+                    .split(" -o ")
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+                None => custom_options.clone(),
+            });
         }
 
-        options
+        // After the custom options: for an option such as `volname=`, the helper uses the first match in
+        // the list, also inside another value.
+        if let Some(fs_name) = &self.fs_name {
+            // The helper splits the list at every comma, also at an escaped one.
+            if fs_name.contains(',') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fs_name must not contain a comma on macOS",
+                ));
+            }
+            // It drops a single backslash. libfuse escapes it the same way.
+            opts.push(format!("fsname={}", fs_name.replace('\\', r"\\")).into());
+        }
+
+        Ok(["-o".into(), opts.join(OsStr::new(",")), mount_path.into()])
     }
 
     /// Rejects `auto_unmount`. With it, `fusermount3` exits only when its socket closes, but the
@@ -895,6 +940,85 @@ mod freebsd_tests {
             let mut options = MountOptions::default();
             set(&mut options, true);
             assert_eq!(options.flags(), flag);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    use super::MountOptions;
+
+    /// The option list that `mount_macfuse` gets after `-o`.
+    fn list(options: &MountOptions) -> String {
+        let [_, list, _] = options.build(Path::new("/mnt")).expect("valid options");
+        list.into_string().expect("UTF-8")
+    }
+
+    #[test]
+    fn helper_gets_one_option_list_and_the_mount_path_as_separate_arguments() {
+        let mut options = MountOptions::default();
+        options
+            .allow_root(true)
+            .allow_other(true)
+            .read_only(true)
+            .default_permissions(true)
+            .fs_name("my fs")
+            .custom_options("volname=My Disk,local");
+        assert_eq!(
+            options.build(Path::new("/tmp/my disk")).unwrap(),
+            [
+                "-o",
+                "allow_root,allow_other,ro,default_permissions,volname=My Disk,local,fsname=my fs",
+                "/tmp/my disk",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_setter_adds_only_its_own_option() {
+        type Set = fn(&mut MountOptions) -> &mut MountOptions;
+        let cases: [(Set, &str); 6] = [
+            (|options| options, ""),
+            (|options| options.allow_root(true), "allow_root"),
+            (|options| options.allow_other(true), "allow_other"),
+            (|options| options.read_only(true), "ro"),
+            (
+                |options| options.default_permissions(true),
+                "default_permissions",
+            ),
+            (|options| options.fs_name(r"a\b"), r"fsname=a\\b"),
+        ];
+        for (set, expected) in cases {
+            assert_eq!(list(set(&mut MountOptions::default())), expected);
+        }
+    }
+
+    #[test]
+    fn a_comma_in_the_name_is_an_error() {
+        let mut options = MountOptions::default();
+        options.fs_name("a,allow_other");
+        let error = options.build(Path::new("/mnt")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn custom_options_can_have_the_older_form_with_dash_o() {
+        for custom_options in [
+            "-o volname=My Disk,local",
+            "-ovolname=My Disk,local",
+            "-o volname=My Disk -o local",
+            " -o volname=My Disk  -o  local ",
+        ] {
+            let mut options = MountOptions::default();
+            options.read_only(true).custom_options(custom_options);
+            assert_eq!(
+                list(&options),
+                "ro,volname=My Disk,local",
+                "{custom_options:?}"
+            );
         }
     }
 }
