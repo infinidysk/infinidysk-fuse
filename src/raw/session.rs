@@ -2503,6 +2503,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
     /// mount the filesystem without root permission. This function will block
     /// until the filesystem is unmounted.
+    ///
+    /// # Errors
+    ///
+    /// See [`mount`](Self::mount).
     // On FreeBSD, no special interface is required to mount unprivileged.
     // Without root, it needs vfs.usermount=1 and a mount point that the user
     // owns, and does not work in a jail. The README lists the releases on
@@ -2679,8 +2683,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     /// mount the filesystem
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](ErrorKind::InvalidInput) when [`MountOptions::allow_root`] is enabled,
+    /// or when [`MountOptions::custom_options`] includes `max_read=0`.
     #[cfg(target_os = "freebsd")]
     pub async fn mount<P: AsRef<Path>>(mut self, fs: FS, mount_path: P) -> IoResult<MountHandle> {
+        self.mount_options.check_options()?;
         let mount_path = mount_path.as_ref();
 
         self.mount_empty_check(mount_path).await?;

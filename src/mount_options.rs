@@ -1,8 +1,10 @@
 #[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::ffi::OsString;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::io;
+#[cfg(target_os = "freebsd")]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::RawFd;
 #[cfg(target_os = "macos")]
@@ -123,6 +125,9 @@ impl MountOptions {
     }
 
     /// set fuse filesystem `allow_root` mount option, default is disable.
+    ///
+    /// FreeBSD does not support it: the mount fails with
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput).
     pub fn allow_root(&mut self, allow_root: bool) -> &mut Self {
         self.allow_root = allow_root;
 
@@ -511,10 +516,33 @@ impl MountOptions {
     /// macFUSE ignores a name that it does not know, without an error. The form `-o a -o b` works too:
     /// text that starts with `-o` is split at every `-o` that has a space on both sides. An option here
     /// wins over its setter: `rw` undoes [`read_only`](Self::read_only).
+    ///
+    /// On FreeBSD, this is also a raw, comma-separated option list. Do not put a space after a comma:
+    /// fusefs ignores a name that it does not know, without an error. `max_read=0` makes the mount fail
+    /// with [`InvalidInput`](std::io::ErrorKind::InvalidInput), because reads would never end. This
+    /// includes any value that starts with `0`, such as `0x10000`.
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
         self
+    }
+
+    /// Rejects options that fusefs accepts without an error, but does not support or cannot handle.
+    #[cfg(target_os = "freebsd")]
+    pub(crate) fn check_options(&self) -> io::Result<()> {
+        let custom_options = self.custom_options.as_deref().unwrap_or_default();
+        let mut custom_options = split_custom_options(custom_options.as_bytes());
+        let error = if self.allow_root {
+            "allow_root is not supported on FreeBSD"
+        } else if custom_options.any(|option| matches!(option, (b"max_read=", Some([b'0', ..])))) {
+            // With 0, the read loop of fusefs never ends. It reads `0x10000` as 0 too. The `max_read`
+            // setter raises 0 to 4096.
+            "max_read must be a decimal number above 0 on FreeBSD"
+        } else {
+            return Ok(());
+        };
+
+        Err(io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
     #[cfg(target_os = "freebsd")]
@@ -525,9 +553,6 @@ impl MountOptions {
             .str_opt(c"from", c"/dev/fuse");
         if self.allow_other {
             nmount.null_opt(c"allow_other");
-        }
-        if self.allow_root {
-            nmount.null_opt(c"allow_root");
         }
         if self.default_permissions {
             nmount.null_opt(c"default_permissions");
@@ -541,8 +566,13 @@ impl MountOptions {
         if let Some(max_read) = self.max_read {
             nmount.str_opt_owned(c"max_read=", max_read.to_string().as_str());
         }
-        if let Some(custom_options) = self.custom_options.as_ref() {
-            nmount.null_opt_owned(custom_options.as_os_str());
+        if let Some(custom_options) = &self.custom_options {
+            for (name, value) in split_custom_options(custom_options.as_bytes()) {
+                match value {
+                    Some(value) => nmount.str_opt_owned(name, value),
+                    None => nmount.null_opt_owned(name),
+                };
+            }
         }
         // TODO: additional options: push_symlinks_in, timeout=
         nmount
@@ -857,6 +887,40 @@ fn has_auto_unmount(options: &OsStr) -> bool {
     })
 }
 
+/// Splits a comma-separated option list into names and values for `nmount(2)`.
+///
+/// The `=` stays in the name, because fusefs looks for names such as `max_read=`.
+#[cfg(any(target_os = "freebsd", test))]
+fn split_custom_options(options: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+    options
+        .split(|&byte| byte == b',')
+        .filter(|option| !option.is_empty())
+        .map(|option| {
+            let Some(equals) = option.iter().position(|&byte| byte == b'=') else {
+                return (option, None);
+            };
+            let (name, value) = option.split_at(equals + 1);
+            (name, Some(value))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_custom_options;
+
+    #[test]
+    fn custom_options_split_into_names_and_values() {
+        let options = b"intr,max_read=65536,,fsname=a=b,subtype=,";
+        let expected: [(&[u8], Option<&[u8]>); 4] = [
+            (b"intr", None),
+            (b"max_read=", Some(b"65536")),
+            (b"fsname=", Some(b"a=b")),
+            (b"subtype=", Some(b"")),
+        ];
+        assert!(split_custom_options(options).eq(expected));
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use nix::mount::MsFlags;
@@ -1003,6 +1067,8 @@ mod linux_tests {
 
 #[cfg(all(test, target_os = "freebsd"))]
 mod freebsd_tests {
+    use std::io::ErrorKind;
+
     use nix::mount::MntFlags;
 
     use super::MountOptions;
@@ -1022,6 +1088,30 @@ mod freebsd_tests {
             let mut options = MountOptions::default();
             set(&mut options, true);
             assert_eq!(options.flags(), flag);
+        }
+    }
+
+    #[test]
+    fn options_that_fusefs_cannot_honor_are_rejected() {
+        type Set = fn(&mut MountOptions) -> &mut MountOptions;
+        let cases: [(Set, bool); 4] = [
+            (|options| options.allow_root(true), true),
+            (|options| options.custom_options("intr,max_read=0"), true),
+            (|options| options.custom_options("max_read=0x10000"), true),
+            (
+                |options| options.custom_options("intr,max_read=8192"),
+                false,
+            ),
+        ];
+        for (set, rejected) in cases {
+            let mut options = MountOptions::default();
+            set(&mut options);
+            let error = options.check_options().err().map(|err| err.kind());
+            assert_eq!(
+                error,
+                rejected.then_some(ErrorKind::InvalidInput),
+                "{options:?}"
+            );
         }
     }
 }

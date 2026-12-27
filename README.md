@@ -472,6 +472,12 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   documentation says which entries count). Generic code that calls
   `batch_forget` on an `F: Filesystem` now needs `F: Sync`. Your own
   `batch_forget` does not have to repeat that bound.
+- **0.15**: On FreeBSD, `MountOptions::allow_root(true)` makes the mount fail
+  with `InvalidInput`. Before, it had no effect. Remove it, or use
+  `allow_other(true)`, which gives access to every user and needs privileges.
+  Lists and `key=value` options in `custom_options`, such as
+  `max_read=65536,intr`, now take effect. Before, only a single option without a
+  value did. `max_read=0` is rejected.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.

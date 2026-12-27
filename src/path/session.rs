@@ -39,7 +39,8 @@ impl Session {
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
     /// [`MountOptions::export_support`] is enabled, which the path layer does not support, or, on
     /// Linux, when [`MountOptions::custom_options`] includes the `auto_unmount` option, which is not
-    /// supported.
+    /// supported. FreeBSD also rejects [`MountOptions::allow_root`], and `max_read=0` in
+    /// [`MountOptions::custom_options`].
     pub async fn mount_with_unprivileged<P, FS>(
         self,
         fs: FS,
@@ -62,7 +63,9 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
-    /// [`MountOptions::export_support`] is enabled, which the path layer does not support.
+    /// [`MountOptions::export_support`] is enabled, which the path layer does not support. FreeBSD
+    /// also rejects [`MountOptions::allow_root`], and `max_read=0` in
+    /// [`MountOptions::custom_options`].
     ///
     /// # Panics
     ///
