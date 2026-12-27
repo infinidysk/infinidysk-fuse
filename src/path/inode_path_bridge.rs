@@ -826,6 +826,7 @@ where
         inode: u64,
         name: &OsStr,
         size: u32,
+        position: u32,
     ) -> Result<ReplyXAttr> {
         let inode_name_manager = self.inode_name_manager.read().await;
         let path = inode_name_manager
@@ -833,7 +834,7 @@ where
             .ok_or_else(Errno::new_not_exist)?;
 
         self.path_filesystem
-            .getxattr(req, path.as_ref(), name, size)
+            .getxattr(req, path.as_ref(), name, size, position)
             .await
     }
 
@@ -1681,6 +1682,18 @@ mod tests {
             ))
         }
 
+        /// Replies with the `size` and the `position` that it got.
+        async fn getxattr(
+            &self,
+            _req: Request,
+            _path: &OsStr,
+            _name: &OsStr,
+            size: u32,
+            position: u32,
+        ) -> Result<ReplyXAttr> {
+            Ok(ReplyXAttr::Data(format!("{size} {position}").into()))
+        }
+
         async fn readdir<'a>(
             &'a self,
             _req: Request,
@@ -1902,6 +1915,19 @@ mod tests {
         drop(entries);
 
         assert_eq!(counted(&bridge), vec!["/f0", "/f1"]);
+    }
+
+    #[test]
+    fn getxattr_forwards_size_and_position() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let name = OsStr::new("com.apple.ResourceFork");
+
+        let reply = now(bridge.getxattr(request(), ROOT_INODE, name, 4096, 8192)).unwrap();
+
+        assert_eq!(reply, ReplyXAttr::Data("4096 8192".into()));
     }
 
     #[test]

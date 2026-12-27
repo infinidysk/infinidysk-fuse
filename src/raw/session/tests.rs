@@ -302,21 +302,26 @@ impl Filesystem for TestFs {
         Ok(())
     }
 
-    /// `user.unsupported` fails with `ENOTSUP`, `user.size` always replies with a size and
-    /// anything else with 4 bytes of data, whatever size the kernel asked for.
+    /// `com.apple.ResourceFork` is read like a file. `user.unsupported` fails with `ENOTSUP`,
+    /// `user.size` always replies with a size and anything else with 4 bytes of data, whatever
+    /// size the kernel asked for.
     async fn getxattr(
         &self,
         _req: Request,
         _inode: Inode,
         name: &OsStr,
-        _size: u32,
+        size: u32,
+        position: u32,
     ) -> Result<ReplyXAttr> {
-        if name == "user.unsupported" {
-            Err(libc::ENOTSUP.into())
-        } else if name == "user.size" {
-            Ok(ReplyXAttr::Size(4))
-        } else {
-            Ok(ReplyXAttr::Data(XATTR_DATA.into()))
+        match name.to_str() {
+            Some("com.apple.ResourceFork") if size != 0 => {
+                let rest = XATTR_DATA.get(position as usize..).unwrap_or_default();
+                let part = &rest[..rest.len().min(size as usize)];
+                Ok(ReplyXAttr::Data(part.into()))
+            }
+            Some("com.apple.ResourceFork" | "user.size") => Ok(ReplyXAttr::Size(4)),
+            Some("user.unsupported") => Err(libc::ENOTSUP.into()),
+            _ => Ok(ReplyXAttr::Data(XATTR_DATA.into())),
         }
     }
 
@@ -1175,7 +1180,7 @@ async fn invalid_xattr_reply_is_eio() {
 /// XNU writes a resource fork in 128 KiB parts, each at its own position.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn xattr_position_reaches_setxattr_and_is_refused_for_getxattr() {
+async fn setxattr_gets_the_position() {
     const POSITION: u32 = 128 * 1024;
     let data_len = XATTR_DATA.len() as u32;
     let mut harness = Harness::start();
@@ -1198,19 +1203,51 @@ async fn xattr_position_reaches_setxattr_and_is_refused_for_getxattr() {
         POSITION
     );
 
-    // XNU reads the `._` file after ENOTSUP, so a backend error must not become EINVAL.
-    for (unique, name, errno) in [
-        (3, b"com.apple.ResourceFork\0".as_slice(), libc::EINVAL),
-        (4, b"user.unsupported\0", libc::ENOTSUP),
-    ] {
-        let mut body = xattr_body(data_len, name);
-        body[8..12].copy_from_slice(&POSITION.to_ne_bytes());
-        harness.send(fuse_opcode::FUSE_GETXATTR as u32, unique, HELLO, &body);
+    harness.finish().await;
+}
+
+/// macOS reads a resource fork in parts. The other systems send no position, only padding.
+#[tokio::test]
+async fn getxattr_reads_a_resource_fork_from_the_position() {
+    let getxattr = fuse_opcode::FUSE_GETXATTR as u32;
+    let fork = b"com.apple.ResourceFork\0";
+    let position_at = if cfg!(target_os = "macos") { 8 } else { 4 };
+    let body = |size: u32, position: u32, name: &[u8]| {
+        let mut body = xattr_body(size, name);
+        body[position_at..position_at + 4].copy_from_slice(&position.to_ne_bytes());
+        body
+    };
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    harness.send(getxattr, 2, HELLO, &body(0, 0, fork));
+    let reply = harness.reply().await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 2));
+    assert_eq!(u32_at(&reply, FUSE_OUT_HEADER_SIZE), 4);
+
+    // The start, the rest and the end of the 4 bytes.
+    for (unique, position, on_macos) in [(3, 0, b"abc".as_slice()), (4, 3, b"d"), (5, 4, b"")] {
+        let data = if cfg!(target_os = "macos") {
+            on_macos
+        } else {
+            b"abc"
+        };
+        harness.send(getxattr, unique, HELLO, &body(3, position, fork));
+        let reply = harness.reply().await;
+        assert_eq!(out_header(&reply), (reply.len(), 0, unique));
         assert_eq!(
-            out_header(&harness.reply().await),
-            (FUSE_OUT_HEADER_SIZE, -errno, unique)
+            &reply[FUSE_OUT_HEADER_SIZE..],
+            data,
+            "from position {position}"
         );
     }
+
+    // An error must arrive unchanged: after ENOTSUP for a fork, XNU reads the `._` file.
+    harness.send(getxattr, 6, HELLO, &body(3, 3, b"user.unsupported\0"));
+    assert_eq!(
+        out_header(&harness.reply().await),
+        (FUSE_OUT_HEADER_SIZE, -libc::ENOTSUP, 6)
+    );
 
     harness.finish().await;
 }
