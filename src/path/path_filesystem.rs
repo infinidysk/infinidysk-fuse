@@ -194,8 +194,11 @@ pub trait PathFilesystem {
     }
 
     /// get filesystem statistics.
+    ///
+    /// The default returns [`ReplyStatFs::new`], which reports no blocks and no free space.
+    /// Implement this if callers need real values.
     async fn statfs(&self, req: Request, path: &OsStr) -> Result<ReplyStatFs> {
-        Err(libc::ENOSYS.into())
+        Ok(ReplyStatFs::new())
     }
 
     /// release an open file. Release is called when there are no more references to an open file:
@@ -242,8 +245,12 @@ pub trait PathFilesystem {
         Err(libc::ENOSYS.into())
     }
 
-    /// get an extended attribute. If size is too small, use [`ReplyXAttr::Size`] to return correct
-    /// size. If size is enough, use [`ReplyXAttr::Data`] to send it, or return error.
+    /// Get an extended attribute.
+    ///
+    /// If `size` is 0, use [`ReplyXAttr::Size`] to return the length of the value in bytes.
+    /// Otherwise, use [`ReplyXAttr::Data`] to send the value, or return `ERANGE` if it does not fit
+    /// in `size` bytes. If the attribute does not exist, return `ENODATA` on Linux or `ENOATTR` on
+    /// macOS and FreeBSD.
     async fn getxattr(
         &self,
         req: Request,
@@ -254,8 +261,11 @@ pub trait PathFilesystem {
         Err(libc::ENOSYS.into())
     }
 
-    /// list extended attribute names. If size is too small, use [`ReplyXAttr::Size`] to return
-    /// correct size. If size is enough, use [`ReplyXAttr::Data`] to send it, or return error.
+    /// List extended attribute names.
+    ///
+    /// The list contains every name followed by a NUL byte. If `size` is 0, use
+    /// [`ReplyXAttr::Size`] to return its length in bytes. Otherwise, use [`ReplyXAttr::Data`] to
+    /// send it, or return `ERANGE` if it does not fit in `size` bytes.
     async fn listxattr(&self, req: Request, path: &OsStr, size: u32) -> Result<ReplyXAttr> {
         Err(libc::ENOSYS.into())
     }
@@ -316,16 +326,33 @@ pub trait PathFilesystem {
     /// release an open directory. For every [`opendir`][PathFilesystem::opendir] call there will
     /// be exactly one `releasedir` call. `fh` will contain the value set by the
     /// [`opendir`][PathFilesystem::opendir] method, or will be undefined if the
-    /// [`opendir`][PathFilesystem::opendir] method didn't set any value.
-    async fn releasedir(&self, req: Request, path: &OsStr, fh: u64, flags: u32) -> Result<()> {
+    /// [`opendir`][PathFilesystem::opendir] method didn't set any value. When `path` is None, the
+    /// path is not known any more, for example because the directory was removed while it was
+    /// open. The state of `fh` must be freed then too.
+    async fn releasedir(
+        &self,
+        req: Request,
+        path: Option<&OsStr>,
+        fh: u64,
+        flags: u32,
+    ) -> Result<()> {
         Ok(())
     }
 
     /// synchronize directory contents. If the `datasync` is true, then only the directory contents
     /// should be flushed, not the metadata. `fh` will contain the value set by the
     /// [`opendir`][PathFilesystem::opendir] method, or will be undefined if the
-    /// [`opendir`][PathFilesystem::opendir] method didn't set any value.
-    async fn fsyncdir(&self, req: Request, path: &OsStr, fh: u64, datasync: bool) -> Result<()> {
+    /// [`opendir`][PathFilesystem::opendir] method didn't set any value. When `path` is None, the
+    /// path is not known any more, for example because the directory was removed while it was
+    /// open. Do not return `ENOSYS` only for that case: Linux then reports success and stops
+    /// sending `fsyncdir` for the whole mount.
+    async fn fsyncdir(
+        &self,
+        req: Request,
+        path: Option<&OsStr>,
+        fh: u64,
+        datasync: bool,
+    ) -> Result<()> {
         Err(libc::ENOSYS.into())
     }
 

@@ -26,6 +26,10 @@ use crate::{Inode, Result};
 
 const ROOT_INODE: Inode = 1;
 
+/// The most directory entries to reserve space for up front. A size hint can be
+/// far larger than the listing, or wrong. Longer listings still grow.
+const MAX_RESERVED_ENTRIES: usize = 16 * 1024;
+
 /// `RENAME_EXCHANGE` of rename2 on Linux.
 const RENAME_EXCHANGE: u32 = 1 << 1;
 
@@ -889,7 +893,7 @@ where
         let entries = children.entries;
         futures_util::pin_mut!(entries);
 
-        let entries_size = entries.size_hint().1.unwrap_or(0);
+        let entries_size = entries.size_hint().0.min(MAX_RESERVED_ENTRIES);
         let mut entry_list = Vec::with_capacity(entries_size);
 
         while let Some(entry) = entries.next().await {
@@ -929,23 +933,19 @@ where
 
     async fn releasedir(&self, req: Request, inode: u64, fh: u64, flags: u32) -> Result<()> {
         let inode_name_manager = self.inode_name_manager.read().await;
-        let path = inode_name_manager
-            .get_absolute_path(inode)
-            .ok_or_else(Errno::new_not_exist)?;
+        let path = inode_name_manager.get_absolute_path(inode);
 
         self.path_filesystem
-            .releasedir(req, path.as_ref(), fh, flags)
+            .releasedir(req, path.as_ref().map(|path| path.as_ref()), fh, flags)
             .await
     }
 
     async fn fsyncdir(&self, req: Request, inode: u64, fh: u64, datasync: bool) -> Result<()> {
         let inode_name_manager = self.inode_name_manager.read().await;
-        let path = inode_name_manager
-            .get_absolute_path(inode)
-            .ok_or_else(Errno::new_not_exist)?;
+        let path = inode_name_manager.get_absolute_path(inode);
 
         self.path_filesystem
-            .fsyncdir(req, path.as_ref(), fh, datasync)
+            .fsyncdir(req, path.as_ref().map(|path| path.as_ref()), fh, datasync)
             .await
     }
 
@@ -1208,7 +1208,9 @@ where
         let entries = children.entries;
         futures_util::pin_mut!(entries);
 
-        reply.entries.reserve(entries.size_hint().1.unwrap_or(0));
+        reply
+            .entries
+            .reserve(entries.size_hint().0.min(MAX_RESERVED_ENTRIES));
 
         while let Some(entry) = entries.next().await {
             let entry = match entry {
@@ -1378,6 +1380,7 @@ where
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
     use std::pin::pin;
 
     fn manager() -> InodeNameManager {
@@ -1490,6 +1493,28 @@ mod tests {
         fail_after: Option<usize>,
         /// the listing waits forever after this many entries
         stall_after: Option<usize>,
+    }
+
+    impl Listing {
+        /// The size hint has an upper bound of `usize::MAX` if the listing does
+        /// not stall. Reserving that much panics.
+        fn entries<T: Send>(
+            &self,
+            entry: impl Fn(usize) -> T + Send,
+        ) -> impl Stream<Item = Result<T>> + Send {
+            let fail_after = self.fail_after;
+            let entries = (0..usize::MAX).map_while(move |i| {
+                if fail_after == Some(i) {
+                    return Some(Err(Errno::from(libc::EIO)));
+                }
+
+                (i < 10).then(|| Ok(entry(i)))
+            });
+
+            stream::iter(entries)
+                .take(self.stall_after.unwrap_or(usize::MAX))
+                .chain(stream::pending().take(usize::from(self.stall_after.is_some())))
+        }
     }
 
     const ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1642,6 +1667,26 @@ mod tests {
             ))
         }
 
+        async fn readdir<'a>(
+            &'a self,
+            _req: Request,
+            _path: &'a OsStr,
+            _fh: u64,
+            _offset: u64,
+        ) -> Result<
+            crate::path::reply::ReplyDirectory<
+                impl Stream<Item = Result<crate::path::reply::DirectoryEntry>> + Send + 'a,
+            >,
+        > {
+            let entries = self.entries(|i| crate::path::reply::DirectoryEntry {
+                kind: crate::FileType::RegularFile,
+                name: OsString::from(format!("f{i}")),
+                offset: i as u64 + 1,
+            });
+
+            Ok(crate::path::reply::ReplyDirectory { entries })
+        }
+
         async fn readdirplus<'a>(
             &'a self,
             _req: Request,
@@ -1654,28 +1699,59 @@ mod tests {
                 impl Stream<Item = Result<crate::path::reply::DirectoryEntryPlus>> + Send + 'a,
             >,
         > {
-            let entries = (0..10).map(move |i| {
-                if self.fail_after == Some(i) {
-                    return Err(Errno::from(libc::EIO));
-                }
-
-                Ok(crate::path::reply::DirectoryEntryPlus {
-                    kind: crate::FileType::RegularFile,
-                    name: OsString::from(format!("f{i}")),
-                    offset: i as u64 + 1,
-                    attr: file_attr(),
-                    entry_ttl: std::time::Duration::from_secs(1),
-                    attr_ttl: std::time::Duration::from_secs(1),
-                })
+            let entries = self.entries(|i| crate::path::reply::DirectoryEntryPlus {
+                kind: crate::FileType::RegularFile,
+                name: OsString::from(format!("f{i}")),
+                offset: i as u64 + 1,
+                attr: file_attr(),
+                entry_ttl: std::time::Duration::from_secs(1),
+                attr_ttl: std::time::Duration::from_secs(1),
             });
-
-            let stall_after = self.stall_after;
-            let entries = stream::iter(entries)
-                .take(stall_after.unwrap_or(usize::MAX))
-                .chain(stream::iter(stall_after).flat_map(|_| stream::pending()));
 
             Ok(crate::path::reply::ReplyDirectoryPlus { entries })
         }
+
+        async fn opendir(&self, _req: Request, _path: &OsStr, _flags: u32) -> Result<ReplyOpen> {
+            Ok(ReplyOpen::new(7, 0))
+        }
+
+        async fn rmdir(&self, _req: Request, _parent: &OsStr, _name: &OsStr) -> Result<()> {
+            Ok(())
+        }
+
+        async fn releasedir(
+            &self,
+            _req: Request,
+            path: Option<&OsStr>,
+            fh: u64,
+            _flags: u32,
+        ) -> Result<()> {
+            record_dir_call("releasedir", path, fh)
+        }
+
+        async fn fsyncdir(
+            &self,
+            _req: Request,
+            path: Option<&OsStr>,
+            fh: u64,
+            _datasync: bool,
+        ) -> Result<()> {
+            record_dir_call("fsyncdir", path, fh)
+        }
+    }
+
+    type DirCall = (&'static str, Option<OsString>, u64);
+
+    thread_local! {
+        /// What `releasedir` and `fsyncdir` of [`Listing`] got. [`now`] polls them on the thread
+        /// of the test.
+        static DIR_CALLS: RefCell<Vec<DirCall>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_dir_call(call: &'static str, path: Option<&OsStr>, fh: u64) -> Result<()> {
+        DIR_CALLS.with_borrow_mut(|calls| calls.push((call, path.map(OsStr::to_owned), fh)));
+
+        Ok(())
     }
 
     /// Run a future that finishes without waiting.
@@ -1782,6 +1858,17 @@ mod tests {
     }
 
     #[test]
+    fn readdir_ignores_a_huge_upper_size_hint() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let reply = now(bridge.readdir(request(), ROOT_INODE, 0, 0)).unwrap();
+
+        assert_eq!(now(reply.entries.collect::<Vec<_>>()).len(), 10);
+    }
+
+    #[test]
     fn readdirplus_counts_only_entries_that_were_packed() {
         let bridge = InodePathBridge::new(Listing {
             fail_after: None,
@@ -1797,6 +1884,40 @@ mod tests {
         drop(entries);
 
         assert_eq!(counted(&bridge), vec!["/f0", "/f1"]);
+    }
+
+    #[test]
+    fn a_directory_removed_while_open_is_still_synced_and_released() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let dir = OsStr::new("dir");
+        let inode = now(bridge.lookup(request(), ROOT_INODE, dir))
+            .unwrap()
+            .attr
+            .ino;
+        let open = || now(bridge.opendir(request(), inode, 0)).unwrap().fh;
+        let sync_and_close = |fh| {
+            now(bridge.fsyncdir(request(), inode, fh, false)).unwrap();
+            now(bridge.releasedir(request(), inode, fh, 0)).unwrap();
+        };
+
+        sync_and_close(open());
+        let fh = open();
+        now(bridge.rmdir(request(), ROOT_INODE, dir)).unwrap();
+        sync_and_close(fh);
+
+        let path = Some(OsString::from("/dir"));
+        assert_eq!(
+            DIR_CALLS.take(),
+            [
+                ("fsyncdir", path.clone(), 7),
+                ("releasedir", path, 7),
+                ("fsyncdir", None, 7),
+                ("releasedir", None, 7),
+            ]
+        );
     }
 
     #[test]
@@ -1837,6 +1958,18 @@ mod tests {
         }
 
         assert!(counted(&bridge).is_empty());
+    }
+
+    #[test]
+    fn statfs_has_a_default_reply() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+
+        let reply = now(bridge.statfs(request(), ROOT_INODE)).unwrap();
+
+        assert_eq!(reply, ReplyStatFs::new());
     }
 
     #[test]

@@ -129,12 +129,13 @@ impl Filesystem for Poll {
         }
     }
 
-    async fn open(&self, _req: Request, inode: u64, flags: u32) -> Result<ReplyOpen> {
+    async fn open(&self, _req: Request, inode: u64, _flags: u32) -> Result<ReplyOpen> {
         if inode != PARENT_INODE && inode != FILE_INODE {
             return Err(libc::ENOENT.into());
         }
 
-        Ok(ReplyOpen::new(1, flags))
+        // reply flags are FOPEN_* bits, not the open(2) flags
+        Ok(ReplyOpen::new(1, 0))
     }
 
     async fn read(

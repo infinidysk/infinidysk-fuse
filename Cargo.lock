@@ -409,6 +409,7 @@ dependencies = [
  "infinidysk-fuse",
  "libc",
  "mio",
+ "nix",
  "tempfile",
  "tokio",
  "tracing",

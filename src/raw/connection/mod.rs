@@ -650,3 +650,124 @@ mod linux_helper_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_helper_tests {
+    use std::fs::{self, File, Permissions};
+    use std::io::{self, ErrorKind, IoSlice};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+
+    use super::handoff::tests::serialize;
+    use super::{FuseConnection, wait_slot_timeout};
+    use crate::MountOptions;
+
+    /// Mounts through a fake `mount_macfuse` in `dir` with this shell script as its body.
+    async fn mount(dir: &Path, script: &str) -> io::Result<FuseConnection> {
+        let helper = dir.join("mount_macfuse");
+        fs::write(&helper, format!("#!/bin/sh\n{script}\n")).expect("write the helper");
+        fs::set_permissions(&helper, Permissions::from_mode(0o755)).expect("make it executable");
+
+        FuseConnection::new_with_unprivileged(
+            &helper,
+            MountOptions::default(),
+            dir,
+            Arc::new(async_notify::Notify::new()),
+        )
+        .await
+    }
+
+    /// The outcome of a helper whose `mount(2)` returned `errno` once the mount call was over.
+    async fn helper_done(errno: i32) -> io::Result<()> {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let status: String = errno
+            .to_ne_bytes()
+            .iter()
+            .map(|byte| format!("\\{byte:03o}"))
+            .collect();
+        // `_FUSE_DAEMON_PATH` is this test binary. The shell sends the status, because Rust programs
+        // ignore SIGPIPE.
+        let script = format!(
+            r#"[ "$_FUSE_COMMVERS" = 2 ] || exit 2
+            "$_FUSE_DAEMON_PATH" macos_helper_tests::send_descriptor --ignored >/dev/null || exit 3
+            tries=0
+            until [ -e "${{0%/*}}/serving" ]; do
+                tries=$((tries + 1))
+                [ $tries -lt 1000 ] || exit 4
+                sleep 0.01
+            done
+            printf '{status}' >&$_FUSE_COMMFD
+            [ {errno} = 0 ]"#
+        );
+
+        let connection = mount(dir.path(), &script)
+            .await
+            .expect("the helper sent a descriptor");
+        // Only now can a session answer FUSE_INIT, which `mount(2)` waits for.
+        File::create(dir.path().join("serving")).expect("let mount(2) return");
+
+        wait_slot_timeout(&connection.macos_helper_done(), Duration::from_secs(30))
+            .await
+            .expect("the helper exits")
+    }
+
+    /// The part of the fake helper that a shell cannot do.
+    #[test]
+    #[ignore = "runs as a child of the fake mount_macfuse"]
+    fn send_descriptor() {
+        let Ok(sock) = std::env::var("_FUSE_COMMFD") else {
+            return;
+        };
+        let device = File::open("/dev/null").expect("open /dev/null");
+        sendmsg::<()>(
+            sock.parse().expect("descriptor number"),
+            &[IoSlice::new(b"\0")],
+            &[ControlMessage::ScmRights(&[device.as_raw_fd()])],
+            MsgFlags::empty(),
+            None,
+        )
+        .expect("send the descriptor");
+    }
+
+    #[test]
+    fn helper_can_report_the_mount_result_after_the_descriptor() {
+        // The children must not hold copies of another test's descriptors.
+        let _serial = serialize();
+        let test = async {
+            helper_done(0).await.expect("the mount succeeded");
+
+            let busy = helper_done(libc::EBUSY)
+                .await
+                .expect_err("the mount failed");
+            assert_eq!(
+                busy.to_string(),
+                "mount_macfuse failed to mount: Resource busy (os error 16)"
+            );
+            assert_eq!(busy.kind(), ErrorKind::ResourceBusy);
+            assert_eq!(busy.raw_os_error(), None);
+
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let refused = mount(dir.path(), "exit 1")
+                .await
+                .expect_err("the helper sent no descriptor");
+            assert_eq!(
+                refused.to_string(),
+                "mount helper sent no fuse fd (mount_macfuse exited with exit status: 1)"
+            );
+        };
+
+        #[cfg(feature = "tokio-runtime")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime")
+            .block_on(test);
+        #[cfg(feature = "async-io-runtime")]
+        async_global_executor::block_on(test);
+    }
+}
