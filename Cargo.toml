@@ -9,7 +9,6 @@ categories = ["api-bindings", "filesystem"]
 license = "MIT"
 include = ["/src", "/tests", "/LICENSE", "/README.md"]
 repository = "https://github.com/infinidysk/infinidysk-fuse"
-homepage = "https://github.com/infinidysk/infinidysk-fuse"
 documentation = "https://docs.rs/infinidysk-fuse"
 description = "Async FUSE user-space library for tokio and async-io. A fork of fuse3 maintained for infinidysk."
 rust-version = "1.91"

@@ -38,7 +38,7 @@ impl Entry {
                 mtime: SystemTime::UNIX_EPOCH,
                 ctime: SystemTime::UNIX_EPOCH,
                 #[cfg(target_os = "macos")]
-                crtime: SystemTime::UNIX_EPOCH.into(),
+                crtime: SystemTime::UNIX_EPOCH,
                 kind: FileType::Directory,
                 perm: infinidysk_fuse::perm_from_mode_and_kind(FileType::Directory, dir.mode),
                 nlink: 0,
@@ -57,7 +57,7 @@ impl Entry {
                 mtime: SystemTime::UNIX_EPOCH,
                 ctime: SystemTime::UNIX_EPOCH,
                 #[cfg(target_os = "macos")]
-                crtime: SystemTime::UNIX_EPOCH.into(),
+                crtime: SystemTime::UNIX_EPOCH,
                 kind: FileType::RegularFile,
                 perm: infinidysk_fuse::perm_from_mode_and_kind(FileType::RegularFile, file.mode),
                 nlink: 0,
@@ -112,14 +112,12 @@ impl Entry {
 
 #[derive(Debug)]
 struct Dir {
-    name: OsString,
     children: BTreeMap<OsString, Entry>,
     mode: mode_t,
 }
 
 #[derive(Debug)]
 struct File {
-    name: OsString,
     content: BytesMut,
     mode: mode_t,
 }
@@ -136,7 +134,6 @@ impl Fs {
     pub fn new() -> Self {
         Self(RwLock::new(InnerFs {
             root: Entry::Dir(Dir {
-                name: OsString::from("/"),
                 children: Default::default(),
                 mode: 0o755,
             }),
@@ -299,7 +296,6 @@ impl PathFilesystem for Fs {
             }
 
             let entry = Entry::Dir(Dir {
-                name: name.to_owned(),
                 children: Default::default(),
                 mode: mode as mode_t,
             });
@@ -661,7 +657,6 @@ impl PathFilesystem for Fs {
             }
 
             let entry = Entry::File(File {
-                name: name.to_owned(),
                 content: Default::default(),
                 mode: mode as mode_t,
             });

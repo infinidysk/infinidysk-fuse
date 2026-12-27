@@ -45,9 +45,9 @@ The maintainer's Rust rules are in the private [`hoivikaj/rust-skills`](https://
 - Edition 2024, MSRV in `Cargo.toml` (`rust-version`). Formatting follows `.rustfmt.toml`.
 - Before committing, run what CI runs, for both runtimes:
   - `cargo fmt --all --check`
-  - `cargo clippy --all-targets --locked --features=tokio-runtime,file-lock,unprivileged`
-  - `cargo clippy --all-targets --locked --features=async-io-runtime,file-lock,unprivileged`
-  - `cargo clippy --all-targets --locked -p infinidysk-fuse-examples`
+  - `cargo clippy --all-targets --locked --features=tokio-runtime,file-lock,unprivileged -- -D warnings`
+  - `cargo clippy --all-targets --locked --features=async-io-runtime,file-lock,unprivileged -- -D warnings`
+  - `cargo clippy --all-targets --locked -p infinidysk-fuse-examples -- -D warnings`
   - `cargo test --locked --features=tokio-runtime,file-lock,unprivileged`
 - Prefer fixing a clippy lint over `#[allow]`; any `#[allow]` needs a one-line reason.
 - The crate version in `Cargo.toml` is owned by release-please. Do not bump it by hand.

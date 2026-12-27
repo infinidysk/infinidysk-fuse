@@ -35,6 +35,7 @@ pub(crate) fn canonicalize_mount_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Ownership state of our mount instance before attempting OS unmount.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MountProbe {
     /// Our mount instance is provably no longer mounted.
@@ -45,11 +46,11 @@ pub(crate) enum MountProbe {
     Unknown {
         reason: String,
         /// Set when the FUSE device connection is already dead or closed and the OS provides no
-        /// non-recyclable mount-instance ID (Linux without `listmount` and `statmount`, FreeBSD
-        /// and macOS with 16-bit wrapping FSIDs). Not set when Linux still shows our device and
-        /// mount ID at the path, because the mount can then still be attached. Explicit
-        /// `unmount()` still returns an error; `Drop` logs at debug level for clean external
-        /// unmounts and warn level after session failure.
+        /// non-recyclable mount-instance ID (Linux without `listmount` and `statmount`, macOS with
+        /// 16-bit wrapping FSIDs). Not set when Linux still shows our device and mount ID at the
+        /// path, because the mount can then still be attached. Explicit `unmount()` still returns
+        /// an error; `Drop` logs at debug level for clean external unmounts and warn level after
+        /// session failure.
         unverifiable_dead_conn: bool,
     },
 }
@@ -288,6 +289,7 @@ pub(crate) use macos::{MacOsCapturedIdentity, capture_macos_after_helper};
 // Portable decision helpers (unit-tested on all platforms)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl MountProbe {
     fn unknown(reason: impl Into<String>) -> Self {
         Self::Unknown {

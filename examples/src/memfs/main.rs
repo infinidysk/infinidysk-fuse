@@ -167,7 +167,6 @@ struct Dir {
 #[derive(Debug)]
 struct File {
     inode: u64,
-    parent: u64,
     name: OsString,
     content: Vec<u8>,
     mode: mode_t,
@@ -350,7 +349,7 @@ impl Filesystem for Fs {
         if let Entry::Dir(dir) = entry {
             let mut dir = dir.write().await;
 
-            if dir.children.get(name).is_some() {
+            if dir.children.contains_key(name) {
                 return Err(libc::EEXIST.into());
             }
 
@@ -684,7 +683,7 @@ impl Filesystem for Fs {
         if let Entry::Dir(dir) = entry {
             let mut dir = dir.write().await;
 
-            if dir.children.get(name).is_some() {
+            if dir.children.contains_key(name) {
                 return Err(libc::EEXIST.into());
             }
 
@@ -692,7 +691,6 @@ impl Filesystem for Fs {
 
             let entry = Entry::File(Arc::new(RwLock::new(File {
                 inode: new_inode,
-                parent,
                 name: name.to_os_string(),
                 content: vec![],
                 mode: mode as mode_t,
@@ -799,19 +797,16 @@ impl Filesystem for Fs {
                     .await
             };
 
-            let pre_children = stream::iter(
-                vec![
-                    (dir.inode, FileType::Directory, OsString::from("."), attr, 1),
-                    (
-                        dir.parent,
-                        FileType::Directory,
-                        OsString::from(".."),
-                        parent_attr,
-                        2,
-                    ),
-                ]
-                .into_iter(),
-            );
+            let pre_children = stream::iter(vec![
+                (dir.inode, FileType::Directory, OsString::from("."), attr, 1),
+                (
+                    dir.parent,
+                    FileType::Directory,
+                    OsString::from(".."),
+                    parent_attr,
+                    2,
+                ),
+            ]);
 
             let children = pre_children
                 .chain(stream::iter(dir.children.iter()).enumerate().filter_map(

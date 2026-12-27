@@ -768,30 +768,6 @@ impl MountOptions {
         flags
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn flags(&self) -> nix::mount::MntFlags {
-        use nix::mount::MntFlags;
-
-        let mut flags = MntFlags::empty();
-        if self.noatime {
-            flags.insert(MntFlags::MNT_NOATIME);
-        }
-        if self.noexec {
-            flags.insert(MntFlags::MNT_NOEXEC);
-        }
-        if self.nosuid {
-            flags.insert(MntFlags::MNT_NOSUID);
-        }
-        if self.read_only {
-            flags.insert(MntFlags::MNT_RDONLY);
-        }
-
-        if self.sync {
-            flags.insert(MntFlags::MNT_SYNCHRONOUS);
-        }
-        flags
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn flags(&self) -> nix::mount::MsFlags {
         use nix::mount::MsFlags;

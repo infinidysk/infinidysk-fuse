@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Only on pull requests: a new lint in stable Rust must not stop a release from `main`.
+  CLIPPY_FLAGS: ${{ github.event_name == 'pull_request' && '-D warnings' || '' }}
 
 jobs:
   linux:
@@ -17,19 +19,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt && rustup default stable
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Not on `main`, for the same reason as `CLIPPY_FLAGS`.
+      - name: Format
+        if: github.event_name == 'pull_request'
+        run: cargo fmt --all --check
+
       - name: Clippy (tokio-runtime)
-        run: cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (async-io-runtime)
-        run: cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (examples)
-        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets -- $CLIPPY_FLAGS
 
       - name: Test (tokio-runtime)
         run: cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
@@ -54,7 +61,7 @@ jobs:
           done
 
       - name: Doc
-        run: cargo doc --features=file-lock,unprivileged,tokio-runtime
+        run: cargo doc --locked --features=file-lock,unprivileged,tokio-runtime
 
   linux-mounted:
     name: Linux mounted tests
@@ -154,13 +161,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Clippy (tokio-runtime)
-        run: cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (async-io-runtime)
-        run: cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (examples)
-        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets -- $CLIPPY_FLAGS
 
       - name: Test (tokio-runtime)
         run: cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
@@ -174,7 +181,7 @@ jobs:
           cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=async-io-runtime
 
       - name: Doc
-        run: cargo doc --features=file-lock,unprivileged,tokio-runtime
+        run: cargo doc --locked --features=file-lock,unprivileged,tokio-runtime
 
   freebsd:
     name: FreeBSD
@@ -196,14 +203,14 @@ jobs:
           run: |
             . $HOME/.cargo/env || true
             rustup component add clippy
-            cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
-            cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
-            cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+            cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- ${{ env.CLIPPY_FLAGS }}
+            cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- ${{ env.CLIPPY_FLAGS }}
+            cargo clippy --locked -p infinidysk-fuse-examples --all-targets -- ${{ env.CLIPPY_FLAGS }}
             cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
             cargo test --locked -p infinidysk-fuse --lib --features=async-io-runtime,file-lock,unprivileged
             cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=tokio-runtime
             cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=async-io-runtime
-            cargo doc --features=file-lock,unprivileged,tokio-runtime
+            cargo doc --locked --features=file-lock,unprivileged,tokio-runtime
 
             # As root and as a user. FreeBSD lets a user mount only with `vfs.usermount=1`.
             set -o pipefail
@@ -234,5 +241,5 @@ jobs:
       - name: MinVer check
         run: |
           cargo update -Zdirect-minimal-versions
-          cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
-          cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+          cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged
+          cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged
