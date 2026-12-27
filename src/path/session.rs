@@ -45,6 +45,9 @@ impl Session {
     /// Linux, when [`MountOptions::custom_options`] includes the `auto_unmount` option, which is not
     /// supported.
     ///
+    /// On FreeBSD, it also returns this error when [`MountOptions::allow_root`] is enabled, or when
+    /// [`MountOptions::custom_options`] includes `max_read=0`.
+    ///
     /// # Panics
     ///
     /// With `tokio-runtime`, panics if called outside a Tokio runtime or on a Tokio runtime built
@@ -73,6 +76,9 @@ impl Session {
     ///
     /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) when
     /// [`MountOptions::export_support`] is enabled, which the path layer does not support.
+    ///
+    /// On FreeBSD, it also returns this error when [`MountOptions::allow_root`] is enabled, or when
+    /// [`MountOptions::custom_options`] includes `max_read=0`.
     ///
     /// # Panics
     ///
