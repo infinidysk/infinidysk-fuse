@@ -877,6 +877,33 @@ async fn unknown_opcode_gets_enosys_and_dispatch_continues() {
     harness.finish().await;
 }
 
+/// macFUSE ends the whole mount when one of these requests stays unanswered.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn unsupported_macos_requests_get_one_enosys_each() {
+    let mut harness = Harness::start();
+    harness.init(FUSE_VOL_RENAME | FUSE_XTIMES).await;
+
+    for (unique, opcode) in [
+        (2, fuse_opcode::FUSE_SETVOLNAME),
+        (3, fuse_opcode::FUSE_GETXTIMES),
+        (4, fuse_opcode::FUSE_EXCHANGE),
+    ] {
+        harness.send(opcode as u32, unique, ROOT, &[]);
+        assert_eq!(
+            out_header(&harness.reply().await),
+            (FUSE_OUT_HEADER_SIZE, -libc::ENOSYS, unique)
+        );
+    }
+
+    // Replies are in order here, so a second one would arrive before the LOOKUP reply.
+    harness.send(fuse_opcode::FUSE_LOOKUP as u32, 5, ROOT, b"hello\0");
+    let reply = harness.reply().await;
+    assert_eq!(out_header(&reply), (reply.len(), 0, 5));
+
+    harness.finish().await;
+}
+
 fn copy_file_range_body(fh_in: u64, len: u64) -> Vec<u8> {
     let mut body = Vec::new();
     // fh_in, off_in, nodeid_out, fh_out, off_out, len, flags

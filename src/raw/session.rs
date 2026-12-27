@@ -3499,14 +3499,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                         .await;
                 }
 
+                // Not supported, but macFUSE ends the whole mount when a request gets no reply.
                 #[cfg(target_os = "macos")]
-                fuse_opcode::FUSE_SETVOLNAME => {}
-
-                #[cfg(target_os = "macos")]
-                fuse_opcode::FUSE_GETXTIMES => {}
-
-                #[cfg(target_os = "macos")]
-                fuse_opcode::FUSE_EXCHANGE => {} // fuse_opcode::CUSE_INIT => {}
+                fuse_opcode::FUSE_SETVOLNAME
+                | fuse_opcode::FUSE_GETXTIMES
+                | fuse_opcode::FUSE_EXCHANGE => {
+                    self.response_sender()
+                        .send_err(&request, libc::ENOSYS.into())
+                        .await;
+                } // fuse_opcode::CUSE_INIT => {}
             }
         }
     }
