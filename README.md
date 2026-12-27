@@ -428,6 +428,12 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   starts with `bsize` and `frsize` 512, `namelen` 255 and `0` for the rest: set
   every field that differs. `blocks`, `bfree` and `bavail` count in units of
   `frsize`. Add `..` when you match on a reply struct.
+- **0.15**: `PathFilesystem::releasedir` and `fsyncdir` take
+  `path: Option<&OsStr>`, like `release` and `fsync`. `None` means that the path
+  is not known any more, for example because the directory was removed while it
+  was open. Before, the filesystem did not get the call in that case. For `None`,
+  use `fh`, or, if you keep no state per `fh`, return `Ok(())` from `releasedir`
+  and `ENOENT` from `fsyncdir`.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.
