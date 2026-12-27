@@ -81,6 +81,9 @@ pub trait PathFilesystem {
     /// create file node. Create a regular file, character device, block device, fifo or socket
     /// node. When creating file, most cases user only need to implement
     /// [`create`][PathFilesystem::create].
+    ///
+    /// `umask` is the value that the kernel sent with the request. The filesystem has to apply it to
+    /// `mode` only if [`dont_mask`][crate::MountOptions::dont_mask] is negotiated.
     async fn mknod(
         &self,
         req: Request,
@@ -88,11 +91,15 @@ pub trait PathFilesystem {
         name: &OsStr,
         mode: u32,
         rdev: u32,
+        umask: u32,
     ) -> Result<ReplyEntry> {
         Err(libc::ENOSYS.into())
     }
 
     /// create a directory.
+    ///
+    /// `umask` is the value that the kernel sent with the request. The filesystem has to apply it to
+    /// `mode` only if [`dont_mask`][crate::MountOptions::dont_mask] is negotiated.
     async fn mkdir(
         &self,
         req: Request,
@@ -422,6 +429,9 @@ pub trait PathFilesystem {
     /// than 2.6.15, the [`mknod`][PathFilesystem::mknod] and [`open`][PathFilesystem::open]
     /// methods will be called instead.
     ///
+    /// `umask` is the value that the kernel sent with the request. The filesystem has to apply it to
+    /// `mode` only if [`dont_mask`][crate::MountOptions::dont_mask] is negotiated.
+    ///
     /// # Notes:
     ///
     /// See `fuse_file_info` structure in
@@ -434,6 +444,7 @@ pub trait PathFilesystem {
         name: &OsStr,
         mode: u32,
         flags: u32,
+        umask: u32,
     ) -> Result<ReplyCreated> {
         Err(libc::ENOSYS.into())
     }

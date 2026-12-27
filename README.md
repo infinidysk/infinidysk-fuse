@@ -123,7 +123,7 @@ filesystem, so all default to off on `MountOptions`:
 | `write_back` | `FUSE_WRITEBACK_CACHE` | Enable the kernel writeback cache for buffered writes. When `write_flags` contains `FUSE_WRITE_CACHE`, the file handle may be guessed. |
 | `no_open_support` | `FUSE_NO_OPEN_SUPPORT` | Allow zero-message file opens when the kernel supports it. |
 | `no_open_dir_support` | `FUSE_NO_OPENDIR_SUPPORT` | Allow zero-message directory opens when the kernel supports it. |
-| `dont_mask` | `FUSE_DONT_MASK` | Do not apply the caller's umask to modes on create operations. |
+| `dont_mask` | `FUSE_DONT_MASK` | When negotiated, the filesystem has to apply the `umask` argument of `mknod`, `mkdir` and `create`, or the default ACL of the parent directory. |
 | `handle_killpriv` | `FUSE_HANDLE_KILLPRIV` | Clear `suid`/`sgid`/capabilities in the filesystem on write, chown, and truncate. |
 
 By contrast, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO` are negotiated
@@ -460,6 +460,10 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   was open. Before, the filesystem did not get the call in that case. For `None`,
   use `fh`, or, if you keep no state per `fh`, return `Ok(())` from `releasedir`
   and `ENOENT` from `fsyncdir`.
+- **0.15**: `mknod` and `create` in both layers have a new last argument,
+  `umask: u32`. Add `_umask: u32` if you do not use `MountOptions::dont_mask`.
+  If you do, and `FUSE_DONT_MASK` is negotiated, apply the argument yourself,
+  normally with `mode & !umask`. The `dont_mask` docs have the details.
 - **0.15**: The default `raw::Filesystem::batch_forget` calls `forget` for each
   item of the batch, with the same `Request`. Before, it did nothing, so a
   filesystem with only `forget` lost these lookup counts. Counts can now reach

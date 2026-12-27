@@ -611,7 +611,7 @@ pub struct fuse_getxtimes_out {
 pub struct fuse_mknod_in {
     pub mode: u32,
     pub rdev: u32,
-    pub(crate) _umask: u32,
+    pub umask: u32,
     _padding: u32,
 }
 
@@ -711,7 +711,7 @@ pub struct fuse_open_in {
 pub struct fuse_create_in {
     pub flags: u32,
     pub mode: u32,
-    pub(crate) _umask: u32,
+    pub umask: u32,
     _padding: u32,
 }
 
