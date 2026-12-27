@@ -1207,6 +1207,8 @@ mod linux {
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    #[cfg(feature = "unprivileged")]
+    use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1226,9 +1228,9 @@ mod linux {
     };
     #[cfg(feature = "unprivileged")]
     use crate::find_fusermount3;
-    #[cfg(feature = "unprivileged")]
-    use crate::raw::connection::unmount_unfinished;
     use crate::raw::connection::{FuseConnection, reject_during};
+    #[cfg(feature = "unprivileged")]
+    use crate::raw::connection::{spawn_without_devices, unmount_unfinished};
 
     #[derive(Debug)]
     pub(super) struct LinuxMount {
@@ -1462,12 +1464,18 @@ mod linux {
                 Err(err) => return UnmountOutcome::Refused(err),
             };
 
-            let output = match std::process::Command::new(binary)
-                .env("LC_ALL", "C")
-                .arg(if lazy { "-uz" } else { "-u" })
-                .args([OsStr::new("--"), self.path.as_os_str()])
-                .output()
-            {
+            let helper = || {
+                let mut command = Command::new(&binary);
+                command
+                    .env("LC_ALL", "C")
+                    .arg(if lazy { "-uz" } else { "-u" })
+                    .args([OsStr::new("--"), self.path.as_os_str()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                command
+            };
+            let output = match spawn_without_devices(helper).and_then(Child::wait_with_output) {
                 Ok(output) => output,
                 Err(err) => return UnmountOutcome::Refused(err),
             };

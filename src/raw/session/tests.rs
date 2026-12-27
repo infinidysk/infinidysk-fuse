@@ -3010,6 +3010,45 @@ async fn retained_notify_does_not_keep_connection_alive_after_session_ends() {
     drop(kernel.replies);
 }
 
+/// A caller can stop polling a notification and keep its future.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unpolled_notification_does_not_keep_connection_alive_after_its_write() {
+    let mut harness = Harness::start();
+    let notify = ready_notify(&mut harness).await;
+    let Harness {
+        mut kernel,
+        session,
+        ..
+    } = harness;
+
+    let gate = kernel.gate_next_write();
+    let mut notification = Box::pin(notify.invalid_inode(HELLO, 0, 0));
+    assert!(
+        futures_util::poll!(notification.as_mut()).is_pending(),
+        "the write waits at the gate"
+    );
+    assert!(gate.release(), "the gate gave up before its release");
+    timeout(WAIT, kernel.replies.recv())
+        .await
+        .expect("the write ends without the caller")
+        .expect("notification frame");
+
+    drop(kernel.requests);
+    timeout(WAIT, session)
+        .await
+        .expect("session ends within timeout")
+        .expect("session does not panic")
+        .expect("session ends cleanly");
+    assert!(
+        timeout(WAIT, kernel.replies.recv())
+            .await
+            .expect("the connection closes while the caller keeps the future")
+            .is_none()
+    );
+    drop(notification);
+}
+
 #[tokio::test]
 async fn kernel_fuse_destroy_confirms_external_unmount_when_dead_conn_unverifiable() {
     let mount = ScriptedMount::new(|| UnmountOutcome::UnknownOwnership {
