@@ -274,6 +274,9 @@ impl MountOptions {
     ///
     /// Passing [`Duration::ZERO`] cancels remaining handlers immediately without waiting.
     ///
+    /// An `init` or `ready` that still runs when the session is asked to stop gets the same time,
+    /// and is then dropped. `destroy` does not run if `init` did not succeed.
+    ///
     /// This is a grace period for filesystem callbacks, not a deadline for total shutdown:
     /// bounded notification drain, OS unmount, and blocking-reader teardown still run after it
     /// expires.

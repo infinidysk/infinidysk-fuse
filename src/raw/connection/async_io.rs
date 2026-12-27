@@ -125,7 +125,7 @@ impl FuseConnection {
         )
     }
 
-    #[cfg(test)]
+    /// The signal that the session has to stop. A wait consumes it.
     pub(crate) fn unmount_notify(&self) -> Arc<Notify> {
         self.unmount_notify.clone()
     }

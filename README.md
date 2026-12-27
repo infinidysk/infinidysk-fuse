@@ -228,6 +228,12 @@ FreeBSD ignores both background fields.
   `FUSE_DESTROY`, the session replies after `destroy` completes. If the grace
   timer cannot start, cancellation begins immediately. The grace period does
   not bound total shutdown time.
+- **Shutdown during `init` or `ready`**: The callback gets the same grace period
+  and is then dropped. `destroy` runs only if `init` succeeded, and `ready` is not
+  called after a stop during `init`. On FreeBSD and macOS, `unmount()` can first
+  wait in the kernel for a minute or more, or fail. Use `stop()` or drop the
+  handle there. On macOS, both can take 5 seconds longer during `init`, and
+  `stop()` can return an error although the session has ended.
 - **Panic in a request handler**: The request gets `EIO` if it expects a reply.
   By default the session then ends with an error. With
   `MountOptions::keep_serving_on_handler_panic(true)` the session goes on. This
@@ -240,6 +246,8 @@ FreeBSD ignores both background fields.
   some kernels report `EIO` to the application instead. This also holds when
   the runtime is dropped while a notification or an unmount is already in
   flight. A refused unmount, for example with `EBUSY`, does not stop dispatch.
+  After a stop during `init`, new requests wait until `init` ends or is
+  dropped, and the kernel then fails them, usually with `ECONNREFUSED`.
 
 ## Notifications
 

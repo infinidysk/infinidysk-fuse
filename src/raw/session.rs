@@ -6,13 +6,14 @@ use std::io::ErrorKind;
 use std::io::IoSlice;
 use std::io::Result as IoResult;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::ops::ControlFlow;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::os::unix::io::AsRawFd;
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -226,7 +227,7 @@ impl MountHandle {
     /// unmount.
     ///
     /// This does what dropping the handle does, and also waits for the end and returns the result.
-    /// The session stops serving, handlers that still run get the time of
+    /// The session stops serving, callbacks that still run get the time of
     /// [`MountOptions::callback_grace`], `destroy` runs if `init` succeeded, and the filesystem is
     /// released. Then, if the mount is not gone already, the session tries one normal unmount. `Ok`
     /// means that the mount is gone.
@@ -1083,7 +1084,7 @@ impl RequestTasks {
 }
 
 /// Completes after `grace`, or immediately if the timer thread cannot start so shutdown still
-/// cancels remaining request handlers instead of waiting without a deadline.
+/// cancels remaining callbacks instead of waiting without a deadline.
 async fn grace_expired(grace: Duration) {
     grace_expired_from(cancellable_thread_deadline("fuse-shutdown-grace", grace)).await;
 }
@@ -1092,7 +1093,7 @@ async fn grace_expired_from(deadline: impl Future<Output = IoResult<()>>) {
     if let Err(err) = deadline.await {
         warn!(
             %err,
-            "no shutdown timer, cancelling remaining request handlers immediately"
+            "no shutdown timer, cancelling remaining callbacks immediately"
         );
     }
 }
@@ -3024,20 +3025,66 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let data_size = in_header.len as usize - FUSE_IN_HEADER_SIZE;
         let data_ref = &data_buffer[..data_size];
 
-        let max_write = self
+        let Some(max_write) = self
             .handle_init(request, data_ref, fuse_connection, fs)
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
         let notify = self.get_notify();
         // An implementation can panic before it returns its future.
-        if AssertUnwindSafe(async { fs.ready(notify).await })
-            .catch_unwind()
-            .await
-            .is_err()
-        {
+        let ready = AssertUnwindSafe(async { fs.ready(notify).await }).catch_unwind();
+        let (result, max_write) = match self.run_startup_call(fuse_connection, ready).await {
+            ControlFlow::Continue(result) => (result, Some(max_write)),
+            ControlFlow::Break(result) => (result.unwrap_or(Ok(())), None),
+        };
+        if result.is_err() {
             error!("filesystem ready panicked");
             return Err(IoError::other("filesystem ready panicked"));
         }
-        Ok(Some(max_write))
+        Ok(max_write)
+    }
+
+    /// Runs `init` or `ready`. If the session has to stop meanwhile, the call gets
+    /// `callback_grace` to finish.
+    ///
+    /// `Break` means that the session has to stop. It holds the output if the call still finished,
+    /// and `None` if it was cancelled. The stop signal is consumed then, so the session must not
+    /// read from the device any more.
+    async fn run_startup_call<T>(
+        &mut self,
+        fuse_connection: &FuseConnection,
+        call: impl Future<Output = T>,
+    ) -> ControlFlow<Option<T>, T> {
+        let stop = fuse_connection.unmount_notify();
+        let mut call = pin!(call);
+        let mut output = None;
+
+        // The stop signal is polled first, so with a zero grace the call never resumes after it.
+        let stopped = pin!(stop.notified());
+        if let Either::Right((done, stopped)) = future::select(stopped, call.as_mut()).await {
+            // The stop can have come while the call blocked its thread.
+            if stopped.now_or_never().is_none() {
+                return ControlFlow::Continue(done);
+            }
+            output = Some(done);
+        }
+
+        self.stop_serving();
+        let grace = self.callback_grace;
+        if output.is_none() && !grace.is_zero() {
+            let expired = pin!(grace_expired(grace));
+            if let Either::Left((done, _)) = future::select(call, expired).await {
+                output = Some(done);
+            }
+        }
+        if output.is_none() {
+            warn!(
+                ?grace,
+                "init or ready outlived the shutdown grace period, cancelling it"
+            );
+        }
+        ControlFlow::Break(output)
     }
 
     #[instrument(
@@ -3171,16 +3218,19 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             Ok(Ok(Some(max_write))) => max_write.get() as usize,
             Ok(Ok(None)) => {
                 self.response_sender().notifications.close();
-                if let Err(drain_err) = self
+                let drained = self
                     .response_sender()
                     .notifications
                     .drain_within(self.notification_drain_timeout)
-                    .await
-                {
-                    warn!(%drain_err, "notification drain timed out before pre-init shutdown");
-                    return Err(drain_err);
+                    .await;
+                if let Err(drain_err) = &drained {
+                    warn!(%drain_err, "notification drain timed out after a stop during startup");
                 }
-                return Ok(());
+                if self.fs_initialized {
+                    fs.destroy(Request::default()).await;
+                    debug!("fuse destroyed");
+                }
+                return drained;
             }
             Ok(Err(err)) => {
                 self.stop_serving();
@@ -3347,11 +3397,13 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 fuse_opcode::FUSE_INIT => {
                     warn!("duplicated fuse init request");
 
-                    if let Err(err) = self
+                    match self
                         .handle_init(request, data_ref, fuse_connection, &fs)
                         .await
                     {
-                        return (Request::default(), Err(err));
+                        Ok(Some(_)) => {}
+                        Ok(None) => return (Request::default(), Ok(())),
+                        Err(err) => return (Request::default(), Err(err)),
                     }
                 }
 
@@ -3578,6 +3630,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         }
     }
 
+    /// Returns the largest write, or `None` if the session has to stop.
     #[instrument(level = "debug", skip(self, data, fuse_connection, fs))]
     async fn handle_init(
         &mut self,
@@ -3585,7 +3638,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         data: &[u8],
         fuse_connection: &FuseConnection,
         fs: &FS,
-    ) -> IoResult<NonZeroU32> {
+    ) -> IoResult<Option<NonZeroU32>> {
         let init_in = match fuse_init_in::read_from_prefix(data) {
             Err(err) => {
                 error!(
@@ -3819,7 +3872,34 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         }
 
         // TODO: pass init_in to init, so the file system will know which flags are in use.
-        let reply = match fs.init(request).await {
+        // An implementation can panic before it returns its future, or when the future is dropped.
+        let init = self.run_startup_call(fuse_connection, async { fs.init(request).await });
+        let result = match AssertUnwindSafe(init).catch_unwind().await {
+            Ok(ControlFlow::Continue(result)) => result,
+            ended => {
+                debug!("init panicked or the session stopped during init");
+                // Linux holds other requests back until INIT has a reply, and they keep the mount
+                // busy. An error lets them fail (`process_init_reply`, v6.18). FreeBSD takes an
+                // error as a disconnect (`fuse_internal_init_callback`, 15.0), and the unmount
+                // could not verify its mount then. Closing the device ends the wait there.
+                #[cfg(target_os = "linux")]
+                self.request_tasks()
+                    .shared
+                    .reply_eintr(request.unique)
+                    .await;
+
+                return match ended {
+                    Ok(ControlFlow::Break(Some(Ok(_)))) => {
+                        self.fs_initialized = true;
+                        Ok(None)
+                    }
+                    Ok(ControlFlow::Break(Some(Err(err)))) => Err(err.into()),
+                    Ok(_) => Ok(None),
+                    Err(panic) => resume_unwind(panic),
+                };
+            }
+        };
+        let reply = match result {
             Err(err) => {
                 let init_out_header = fuse_out_header {
                     len: FUSE_OUT_HEADER_SIZE as u32,
@@ -3902,7 +3982,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         debug!("fuse init done");
 
-        Ok(reply.max_write)
+        Ok(Some(reply.max_write))
     }
 
     async fn handle_lookup(
