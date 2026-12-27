@@ -134,7 +134,8 @@ pub struct ConnectionInfo {
 /// On Linux, persistent `EBUSY` on drop leaves the mount attached. Once the last `/dev/fuse`
 /// descriptor closes, accesses fail with `ENOTCONN` until something else detaches the mount.
 /// To avoid that, call `unmount_lazy` before you drop the handle.
-/// Use [`MountHandle::unmount`] to observe cleanup completion or errors.
+/// Use [`MountHandle::unmount`] to observe cleanup completion or errors, or [`MountHandle::stop`] if
+/// the session must end even when the unmount is refused.
 #[must_use = "dropping a MountHandle starts unmounting the filesystem"]
 #[derive(Debug)]
 pub struct MountHandle {
@@ -214,6 +215,58 @@ impl MountHandle {
     #[cfg(target_os = "linux")]
     pub async fn unmount_lazy(&mut self) -> IoResult<()> {
         self.request_unmount(true).await
+    }
+
+    /// Stops the session and waits until `destroy` has finished, also if the OS refuses the
+    /// unmount.
+    ///
+    /// This does what dropping the handle does, and also waits for the end and returns the result.
+    /// The session stops serving, handlers that still run get the time of
+    /// [`MountOptions::callback_grace`], `destroy` runs if `init` succeeded, and the filesystem is
+    /// released. Then, if the mount is not gone already, the session tries one normal unmount. `Ok`
+    /// means that the mount is gone.
+    ///
+    /// Call [`unmount`](Self::unmount) first, and use this when it keeps failing and you must stop.
+    /// A refused `unmount` keeps serving, but this does not: requests on files that are still open
+    /// fail, and data that the kernel has not written back yet is lost. This never detaches lazily.
+    /// On Linux, call `unmount_lazy` before it if the mount must be gone.
+    ///
+    /// If you cancel this, for example with a timeout, the teardown goes on as after a drop.
+    /// `destroy` and the unmount have no time limit of their own. If an attempt of `unmount` or
+    /// `unmount_lazy` is already running, this waits for it too. That attempt can detach the mount
+    /// before `destroy` has finished, and then no other attempt follows.
+    ///
+    /// # Errors
+    ///
+    /// The session has stopped after these errors too:
+    ///
+    /// - A session error that was not reported yet. It does not tell if the mount is gone.
+    /// - The reason why the mount can still be attached, for example `EBUSY`, or that its ownership
+    ///   cannot be verified any more.
+    /// - A blocking read did not return after the mount was detached.
+    ///
+    /// Only if the runtime of the session shuts down first, `destroy` may not have finished. The
+    /// error has no OS code then.
+    pub async fn stop(self) -> IoResult<()> {
+        let control = self.control.clone();
+        drop(self);
+
+        loop {
+            {
+                let mut state = control.lock_state();
+                if state.owner_finished {
+                    return take_detached_outcome(&mut state);
+                }
+                if state.owner_abandoned {
+                    // `take_abandoned_outcome` could return the `EBUSY` of a cancelled `unmount`,
+                    // which would look like a session that has stopped.
+                    return Err(IoError::other(
+                        "the runtime stopped before the fuse session ended",
+                    ));
+                }
+            }
+            control.wake_handle.notified().await;
+        }
     }
 
     async fn request_unmount(&mut self, lazy: bool) -> IoResult<()> {
@@ -1093,9 +1146,12 @@ struct ControlState {
     dropped: bool,
     drop_live_connection: Option<Arc<FuseConnection>>,
     owner_abandoned: bool,
+    /// The owner has ended normally, so the session has stopped and no unmount follows.
+    owner_finished: bool,
     in_flight_result: Option<(MountTarget, UnmountOutcome)>,
 }
 
+/// The result once the mount is detached, or once the owner has finished.
 fn take_detached_outcome(state: &mut ControlState) -> IoResult<()> {
     state.unreported_explicit_error = None;
     if let Some(err) = state.unreported_session_error.take() {
@@ -1875,9 +1931,8 @@ impl SessionOwner {
                 state.session_failed = true;
                 if on_drop {
                     warn!(%err, "unmount on drop failed");
-                } else {
-                    state.unreported_session_error = Some(err);
                 }
+                state.unreported_session_error = Some(err);
             }
 
             let reads_ok = match reads_res {
@@ -1889,13 +1944,14 @@ impl SessionOwner {
                     true
                 }
                 Err(reads_err) => {
-                    if state.unreported_session_error.is_some() {
+                    if on_drop {
+                        warn!(%reads_err, "unmount on drop failed");
+                        state.unreported_cleanup_error = Some((generation, reads_err));
+                    } else if state.unreported_session_error.is_some() {
                         error!(
                             %reads_err,
                             "waiting for blocking reads after a session error failed"
                         );
-                    } else if on_drop {
-                        warn!(%reads_err, "unmount on drop failed");
                     } else {
                         state.unreported_cleanup_error = Some((generation, reads_err));
                         state.cleanup_failed = true;
@@ -1906,6 +1962,7 @@ impl SessionOwner {
 
             let ok = !state.session_failed && reads_ok;
             let done = reads_ok || on_drop;
+            state.owner_finished = done;
             (state.poll_waker.take(), on_drop, ok, done)
         };
 
@@ -2017,6 +2074,11 @@ impl SessionOwner {
                 state.committed = true;
                 state.completed_generation = state.completed_generation.max(generation);
                 let _ = state.drop_live_connection.take();
+                // For `MountHandle::stop`. It gets the refusal even if `ok`, because a mount that
+                // cannot be verified can still be attached.
+                state.unreported_session_error = session_err;
+                state.unreported_cleanup_error = Some((generation, err));
+                state.owner_finished = true;
                 state.poll_waker.take()
             };
             if let Some(waker) = waker {
