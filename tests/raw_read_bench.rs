@@ -170,10 +170,7 @@ impl Filesystem for SharedBenchFs {
             n if n >= STREAM_INO_BASE => BenchFs::attr(n, FileType::RegularFile, FILE_SIZE),
             _ => return Err(libc::ENOENT.into()),
         };
-        Ok(ReplyAttr {
-            ttl: Duration::ZERO,
-            attr,
-        })
+        Ok(ReplyAttr::new(Duration::ZERO, attr))
     }
 
     async fn open(&self, _: Request, ino: u64, _: u32) -> Result<ReplyOpen> {
@@ -182,12 +179,12 @@ impl Filesystem for SharedBenchFs {
         } else {
             0
         };
-        Ok(ReplyOpen { fh: ino, flags })
+        Ok(ReplyOpen::new(ino, flags))
     }
 
     async fn read(&self, _: Request, _: u64, _: u64, offset: u64, size: u32) -> Result<ReplyData> {
         if offset >= FILE_SIZE {
-            return Ok(ReplyData { data: Bytes::new() });
+            return Ok(ReplyData::new(Bytes::new()));
         }
         let remaining = (FILE_SIZE - offset) as usize;
         let len = (size as usize).min(remaining);
@@ -199,7 +196,7 @@ impl Filesystem for SharedBenchFs {
         };
         self.0.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
         self.0.read_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(ReplyData { data })
+        Ok(ReplyData::new(data))
     }
 }
 

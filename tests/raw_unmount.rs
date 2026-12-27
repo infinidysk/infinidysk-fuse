@@ -670,10 +670,7 @@ impl Filesystem for ProbeFs {
             2 => probe_file_attr(),
             _ => return Err(libc::ENOENT.into()),
         };
-        Ok(ReplyAttr {
-            ttl: self.entry_ttl,
-            attr,
-        })
+        Ok(ReplyAttr::new(self.entry_ttl, attr))
     }
 
     async fn lookup(&self, _: Request, parent: Inode, name: &OsStr) -> Result<ReplyEntry> {
@@ -695,7 +692,7 @@ impl Filesystem for ProbeFs {
 
     async fn open(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
         if inode == 2 {
-            return Ok(ReplyOpen { fh: 1, flags: 0 });
+            return Ok(ReplyOpen::new(1, 0));
         }
         Err(libc::ENOENT.into())
     }
@@ -710,7 +707,7 @@ impl Filesystem for ProbeFs {
 
     async fn opendir(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
         if inode == 1 {
-            return Ok(ReplyOpen { fh: 2, flags: 0 });
+            return Ok(ReplyOpen::new(2, 0));
         }
         Err(libc::ENOENT.into())
     }

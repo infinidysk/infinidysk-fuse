@@ -325,9 +325,9 @@ impl Filesystem for BusyDirectFs {
             return Err(libc::ENOENT.into());
         }
         let time = Timestamp::new(0, 0);
-        Ok(ReplyAttr {
-            ttl: Duration::ZERO,
-            attr: FileAttr {
+        Ok(ReplyAttr::new(
+            Duration::ZERO,
+            FileAttr {
                 ino: 1,
                 size: 0,
                 blocks: 0,
@@ -342,12 +342,12 @@ impl Filesystem for BusyDirectFs {
                 rdev: 0,
                 blksize: 4096,
             },
-        })
+        ))
     }
 
     async fn opendir(&self, _: Request, inode: Inode, _: u32) -> Result<ReplyOpen> {
         if inode == 1 {
-            Ok(ReplyOpen { fh: 1, flags: 0 })
+            Ok(ReplyOpen::new(1, 0))
         } else {
             Err(libc::ENOENT.into())
         }

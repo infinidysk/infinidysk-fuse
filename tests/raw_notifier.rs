@@ -118,13 +118,10 @@ impl Filesystem for Probe {
         if ino != 1 && ino != 2 && ino != 3 {
             return Err(libc::ENOENT.into());
         }
-        Ok(ReplyAttr {
-            ttl: Duration::from_secs(60),
-            attr: attr(ino),
-        })
+        Ok(ReplyAttr::new(Duration::from_secs(60), attr(ino)))
     }
     async fn open(&self, _: Request, _: u64, _: u32) -> Result<ReplyOpen> {
-        Ok(ReplyOpen { fh: 1, flags: 0 })
+        Ok(ReplyOpen::new(1, 0))
     }
     async fn read(
         &self,
@@ -140,9 +137,7 @@ impl Filesystem for Probe {
         let content = self.0.content.lock().unwrap();
         let start = (offset as usize).min(content.len());
         let end = start.saturating_add(size as usize).min(content.len());
-        Ok(ReplyData {
-            data: Bytes::copy_from_slice(&content[start..end]),
-        })
+        Ok(ReplyData::new(Bytes::copy_from_slice(&content[start..end])))
     }
     async fn flush(&self, _: Request, _: u64, _: u64, _: u64) -> Result<()> {
         Ok(())

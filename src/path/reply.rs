@@ -142,12 +142,20 @@ impl ReplyEntry {
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// reply attr.
 pub struct ReplyAttr {
     /// the attribute TTL.
     pub ttl: Duration,
     /// the attribute.
     pub attr: FileAttr,
+}
+
+impl ReplyAttr {
+    /// Create a new `ReplyAttr`.
+    pub const fn new(ttl: Duration, attr: FileAttr) -> Self {
+        Self { ttl, attr }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
@@ -201,9 +209,17 @@ pub struct DirectoryEntry {
     pub offset: u64,
 }
 
+#[non_exhaustive]
 /// readdir reply.
 pub struct ReplyDirectory<S: Stream<Item = Result<DirectoryEntry>>> {
     pub entries: S,
+}
+
+impl<S: Stream<Item = Result<DirectoryEntry>>> ReplyDirectory<S> {
+    /// Create a new `ReplyDirectory` from a stream of entries.
+    pub const fn new(entries: S) -> Self {
+        Self { entries }
+    }
 }
 
 /*#[derive(Debug)]
@@ -231,7 +247,15 @@ pub struct DirectoryEntryPlus {
     pub attr_ttl: Duration,
 }
 
+#[non_exhaustive]
 /// the readdirplus reply.
 pub struct ReplyDirectoryPlus<S: Stream<Item = Result<DirectoryEntryPlus>>> {
     pub entries: S,
+}
+
+impl<S: Stream<Item = Result<DirectoryEntryPlus>>> ReplyDirectoryPlus<S> {
+    /// Create a new `ReplyDirectoryPlus` from a stream of entries.
+    pub const fn new(entries: S) -> Self {
+        Self { entries }
+    }
 }

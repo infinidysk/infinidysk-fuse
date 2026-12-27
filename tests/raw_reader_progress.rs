@@ -107,9 +107,9 @@ impl Filesystem for SharedProbeFs {
         if ino != 1 {
             return Err(libc::ENOENT.into());
         }
-        Ok(ReplyAttr {
-            ttl: Duration::ZERO,
-            attr: FileAttr {
+        Ok(ReplyAttr::new(
+            Duration::ZERO,
+            FileAttr {
                 ino,
                 size: 0,
                 blocks: 0,
@@ -124,7 +124,7 @@ impl Filesystem for SharedProbeFs {
                 rdev: 0,
                 blksize: 4096,
             },
-        })
+        ))
     }
 }
 

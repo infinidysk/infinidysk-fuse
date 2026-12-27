@@ -140,14 +140,11 @@ impl Filesystem for HangingReads {
     }
 
     async fn getattr(&self, _: Request, ino: Inode, _: Option<u64>, _: u32) -> Result<ReplyAttr> {
-        Ok(ReplyAttr {
-            ttl: Duration::from_secs(60),
-            attr: attr(ino),
-        })
+        Ok(ReplyAttr::new(Duration::from_secs(60), attr(ino)))
     }
 
     async fn open(&self, _: Request, _: Inode, _: u32) -> Result<ReplyOpen> {
-        Ok(ReplyOpen { fh: 0, flags: 0 })
+        Ok(ReplyOpen::new(0, 0))
     }
 
     async fn read(&self, _: Request, _: Inode, _: u64, _: u64, _: u32) -> Result<ReplyData> {

@@ -214,12 +214,20 @@ impl From<ReplyEntry> for fuse_entry_out {
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// reply attr.
 pub struct ReplyAttr {
     /// the attribute TTL.
     pub ttl: Duration,
     /// the attribute.
     pub attr: FileAttr,
+}
+
+impl ReplyAttr {
+    /// Create a new `ReplyAttr`.
+    pub const fn new(ttl: Duration, attr: FileAttr) -> Self {
+        Self { ttl, attr }
+    }
 }
 
 impl From<ReplyAttr> for fuse_attr_out {
@@ -234,10 +242,18 @@ impl From<ReplyAttr> for fuse_attr_out {
 }
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// data reply.
 pub struct ReplyData {
     /// the data.
     pub data: Bytes,
+}
+
+impl ReplyData {
+    /// Create a new `ReplyData`.
+    pub const fn new(data: Bytes) -> Self {
+        Self { data }
+    }
 }
 
 impl From<Bytes> for ReplyData {
@@ -247,6 +263,7 @@ impl From<Bytes> for ReplyData {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// open reply.
 pub struct ReplyOpen {
     /// the file handle id.
@@ -266,6 +283,13 @@ pub struct ReplyOpen {
     pub flags: u32,
 }
 
+impl ReplyOpen {
+    /// Create a new `ReplyOpen`. `flags` are the `FOPEN_*` flags, see [`ReplyOpen::flags`].
+    pub const fn new(fh: u64, flags: u32) -> Self {
+        Self { fh, flags }
+    }
+}
+
 impl From<ReplyOpen> for fuse_open_out {
     fn from(opened: ReplyOpen) -> Self {
         fuse_open_out {
@@ -277,10 +301,18 @@ impl From<ReplyOpen> for fuse_open_out {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// write reply.
 pub struct ReplyWrite {
     /// the data written.
     pub written: u32,
+}
+
+impl ReplyWrite {
+    /// Create a new `ReplyWrite`.
+    pub const fn new(written: u32) -> Self {
+        Self { written }
+    }
 }
 
 impl From<ReplyWrite> for fuse_write_out {
@@ -293,6 +325,7 @@ impl From<ReplyWrite> for fuse_write_out {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// statfs reply.
 pub struct ReplyStatFs {
     /// the number of blocks in the filesystem.
@@ -309,8 +342,35 @@ pub struct ReplyStatFs {
     pub bsize: u32,
     /// the maximum length of file name.
     pub namelen: u32,
-    /// the fragment size.
+    /// the fragment size, which is the unit of `blocks`, `bfree` and `bavail`.
+    ///
+    /// Avoid `0`: Linux then uses `bsize`, but FreeBSD reports a block size of 0.
     pub frsize: u32,
+}
+
+impl ReplyStatFs {
+    /// Create a new `ReplyStatFs` with `bsize` and `frsize` 512, and `namelen` 255.
+    ///
+    /// The other fields are `0`. Set the fields that differ. Set `frsize` to the size in bytes of
+    /// the units that `blocks`, `bfree` and `bavail` count.
+    pub const fn new() -> Self {
+        Self {
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            bsize: 512,
+            namelen: 255,
+            frsize: 512,
+        }
+    }
+}
+
+impl Default for ReplyStatFs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl From<ReplyStatFs> for fuse_statfs_out {
@@ -352,9 +412,17 @@ pub struct DirectoryEntry {
     pub offset: u64,
 }
 
+#[non_exhaustive]
 /// readdir reply.
 pub struct ReplyDirectory<S: Stream<Item = Result<DirectoryEntry>>> {
     pub entries: S,
+}
+
+impl<S: Stream<Item = Result<DirectoryEntry>>> ReplyDirectory<S> {
+    /// Create a new `ReplyDirectory` from a stream of entries.
+    pub const fn new(entries: S) -> Self {
+        Self { entries }
+    }
 }
 
 impl<S: Stream<Item = Result<DirectoryEntry>> + std::fmt::Debug> std::fmt::Debug
@@ -369,6 +437,7 @@ impl<S: Stream<Item = Result<DirectoryEntry>> + std::fmt::Debug> std::fmt::Debug
 
 #[cfg(feature = "file-lock")]
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// file lock reply.
 pub struct ReplyLock {
     /// starting offset for lock.
@@ -383,6 +452,19 @@ pub struct ReplyLock {
     pub r#type: u32,
     /// PID of process blocking our lock
     pub pid: u32,
+}
+
+#[cfg(feature = "file-lock")]
+impl ReplyLock {
+    /// Create a new `ReplyLock`.
+    pub const fn new(start: u64, end: u64, r#type: u32, pid: u32) -> Self {
+        Self {
+            start,
+            end,
+            r#type,
+            pid,
+        }
+    }
 }
 
 #[cfg(feature = "file-lock")]
@@ -464,10 +546,18 @@ impl From<ReplyCreated> for (fuse_entry_out, fuse_open_out) {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 // TODO need more detail
 /// bmap reply.
 pub struct ReplyBmap {
     pub block: u64,
+}
+
+impl ReplyBmap {
+    /// Create a new `ReplyBmap`.
+    pub const fn new(block: u64) -> Self {
+        Self { block }
+    }
 }
 
 impl From<ReplyBmap> for fuse_bmap_out {
@@ -485,10 +575,18 @@ pub struct ReplyIoctl {
 }*/
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 // TODO need more detail
 /// poll reply
 pub struct ReplyPoll {
     pub revents: u32,
+}
+
+impl ReplyPoll {
+    /// Create a new `ReplyPoll`.
+    pub const fn new(revents: u32) -> Self {
+        Self { revents }
+    }
 }
 
 impl From<ReplyPoll> for fuse_poll_out {
@@ -521,9 +619,17 @@ pub struct DirectoryEntryPlus {
     pub attr_ttl: Duration,
 }
 
+#[non_exhaustive]
 /// the readdirplus reply.
 pub struct ReplyDirectoryPlus<S: Stream<Item = Result<DirectoryEntryPlus>>> {
     pub entries: S,
+}
+
+impl<S: Stream<Item = Result<DirectoryEntryPlus>>> ReplyDirectoryPlus<S> {
+    /// Create a new `ReplyDirectoryPlus` from a stream of entries.
+    pub const fn new(entries: S) -> Self {
+        Self { entries }
+    }
 }
 
 impl<S: Stream<Item = Result<DirectoryEntryPlus>> + std::fmt::Debug> std::fmt::Debug
@@ -537,10 +643,18 @@ impl<S: Stream<Item = Result<DirectoryEntryPlus>> + std::fmt::Debug> std::fmt::D
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// the lseek reply.
 pub struct ReplyLSeek {
     /// lseek offset.
     pub offset: u64,
+}
+
+impl ReplyLSeek {
+    /// Create a new `ReplyLSeek`.
+    pub const fn new(offset: u64) -> Self {
+        Self { offset }
+    }
 }
 
 impl From<ReplyLSeek> for fuse_lseek_out {
@@ -552,10 +666,18 @@ impl From<ReplyLSeek> for fuse_lseek_out {
 }
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 /// copy_file_range reply.
 pub struct ReplyCopyFileRange {
     /// data copied size.
     pub copied: u64,
+}
+
+impl ReplyCopyFileRange {
+    /// Create a new `ReplyCopyFileRange`.
+    pub const fn new(copied: u64) -> Self {
+        Self { copied }
+    }
 }
 
 impl From<ReplyCopyFileRange> for fuse_write_out {

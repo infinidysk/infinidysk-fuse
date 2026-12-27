@@ -415,6 +415,12 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
   `ReplyCreated::new(entry_ttl, attr_ttl, attr, fh, flags)`. Pass the old `ttl`
   for both to keep the old behavior. `generation` is `0` after `new`; a raw
   filesystem that uses generations must set the field.
+- **0.15**: All `Reply*` structs are now `#[non_exhaustive]`. Replace struct
+  literals with `new(...)`, for example `ReplyAttr::new(ttl, attr)` and
+  `ReplyOpen::new(fh, flags)`. `ReplyStatFs::new()` takes no arguments. It
+  starts with `bsize` and `frsize` 512, `namelen` 255 and `0` for the rest: set
+  every field that differs. `blocks`, `bfree` and `bavail` count in units of
+  `frsize`. Add `..` when you match on a reply struct.
 - **0.14**: With `tokio-runtime`, direct Linux `raw::Session::mount` and
   `path::Session::mount` now require Tokio's I/O driver (`enable_io()` or
   `enable_all()`), matching `mount_with_unprivileged` and FreeBSD `mount`.

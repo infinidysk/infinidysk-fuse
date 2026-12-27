@@ -18,15 +18,14 @@ const FILE_NAME: &str = "hello-world.txt";
 const PARENT_MODE: u16 = 0o755;
 const FILE_MODE: u16 = 0o644;
 const TTL: Duration = Duration::from_secs(1);
-const STATFS: ReplyStatFs = ReplyStatFs {
-    blocks: 1,
-    bfree: 0,
-    bavail: 0,
-    files: 1,
-    ffree: 0,
-    bsize: 4096,
-    namelen: u32::MAX,
-    frsize: 0,
+const STATFS: ReplyStatFs = {
+    let mut statfs = ReplyStatFs::new();
+    statfs.blocks = 1;
+    statfs.files = 1;
+    statfs.bsize = 4096;
+    statfs.namelen = u32::MAX;
+    statfs.frsize = 0;
+    statfs
 };
 
 struct HelloWorld;
@@ -80,9 +79,9 @@ impl Filesystem for HelloWorld {
         _flags: u32,
     ) -> Result<ReplyAttr> {
         if inode == PARENT_INODE {
-            Ok(ReplyAttr {
-                ttl: TTL,
-                attr: FileAttr {
+            Ok(ReplyAttr::new(
+                TTL,
+                FileAttr {
                     ino: PARENT_INODE,
                     size: 0,
                     blocks: 0,
@@ -101,11 +100,11 @@ impl Filesystem for HelloWorld {
                     flags: 0,
                     blksize: 0,
                 },
-            })
+            ))
         } else if inode == FILE_INODE {
-            Ok(ReplyAttr {
-                ttl: TTL,
-                attr: FileAttr {
+            Ok(ReplyAttr::new(
+                TTL,
+                FileAttr {
                     ino: FILE_INODE,
                     size: CONTENT.len() as _,
                     blocks: 0,
@@ -124,7 +123,7 @@ impl Filesystem for HelloWorld {
                     flags: 0,
                     blksize: 0,
                 },
-            })
+            ))
         } else {
             Err(libc::ENOENT.into())
         }
@@ -135,7 +134,7 @@ impl Filesystem for HelloWorld {
             return Err(libc::ENOENT.into());
         }
 
-        Ok(ReplyOpen { fh: 0, flags })
+        Ok(ReplyOpen::new(0, flags))
     }
 
     async fn read(
@@ -151,7 +150,7 @@ impl Filesystem for HelloWorld {
         }
 
         if offset as usize >= CONTENT.len() {
-            Ok(ReplyData { data: Bytes::new() })
+            Ok(ReplyData::new(Bytes::new()))
         } else {
             let mut data = &CONTENT.as_bytes()[offset as usize..];
 
@@ -159,9 +158,7 @@ impl Filesystem for HelloWorld {
                 data = &data[..size as usize];
             }
 
-            Ok(ReplyData {
-                data: Bytes::copy_from_slice(data),
-            })
+            Ok(ReplyData::new(Bytes::copy_from_slice(data)))
         }
     }
 
@@ -201,9 +198,9 @@ impl Filesystem for HelloWorld {
             }),
         ];
 
-        Ok(ReplyDirectory {
-            entries: stream::iter(entries.into_iter().skip(offset as usize)),
-        })
+        Ok(ReplyDirectory::new(stream::iter(
+            entries.into_iter().skip(offset as usize),
+        )))
     }
 
     async fn access(&self, _req: Request, inode: u64, _mask: u32) -> Result<()> {
@@ -318,9 +315,9 @@ impl Filesystem for HelloWorld {
             }),
         ];
 
-        Ok(ReplyDirectoryPlus {
-            entries: stream::iter(entries.into_iter().skip(offset as usize)),
-        })
+        Ok(ReplyDirectoryPlus::new(stream::iter(
+            entries.into_iter().skip(offset as usize),
+        )))
     }
 
     async fn statfs(&self, _req: Request, _inode: u64) -> Result<ReplyStatFs> {
