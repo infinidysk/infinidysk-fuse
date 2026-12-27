@@ -207,6 +207,7 @@ impl MemoryConnection {
     }
 
     /// Records one write as one frame, like a single `writev` to the device.
+    #[cfg(target_os = "linux")]
     pub(crate) fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         let scripted = self
             .write_script
@@ -216,22 +217,14 @@ impl MemoryConnection {
         match scripted {
             Some(ScriptedWrite::Fail(errno)) => return Err(io::Error::from_raw_os_error(errno)),
             Some(ScriptedWrite::Short(written)) => return Ok(written),
-
-            #[cfg(target_os = "linux")]
             Some(ScriptedWrite::Gate(gate)) => gate.wait(),
-
-            #[cfg(not(target_os = "linux"))]
-            Some(ScriptedWrite::AsyncGate { .. }) => {
-                unreachable!("AsyncGate is only consumed by write_vectored_async")
-            }
-
             None => {}
         }
 
         self.record_write(bufs)
     }
 
-    /// Async version of [`Self::write_vectored`] that supports suspending on [`ScriptedWrite::AsyncGate`].
+    /// Records one write as one frame. Supports suspending on [`ScriptedWrite::AsyncGate`].
     #[cfg(not(target_os = "linux"))]
     pub(crate) async fn write_vectored_async(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         let scripted = self

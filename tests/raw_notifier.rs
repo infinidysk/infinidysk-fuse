@@ -1,10 +1,5 @@
 //! Opt-in Linux kernel regression, independent of path bridge and directory replies.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime"),
-    feature = "unprivileged"
-))]
+#![cfg(all(target_os = "linux", feature = "unprivileged"))]
 use std::{
     ffi::OsStr,
     io::{Read, Seek, SeekFrom},

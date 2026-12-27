@@ -1,9 +1,5 @@
 //! Opt-in Linux checks that the mount options reach the kernel.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime")
-))]
+#![cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::path::Path;

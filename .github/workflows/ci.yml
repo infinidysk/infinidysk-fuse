@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Only on pull requests: a new lint in stable Rust must not stop a release from `main`.
+  CLIPPY_FLAGS: ${{ github.event_name == 'pull_request' && '-D warnings' || '' }}
 
 jobs:
   linux:
@@ -17,19 +19,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt && rustup default stable
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Not on `main`, for the same reason as `CLIPPY_FLAGS`.
+      - name: Format
+        if: github.event_name == 'pull_request'
+        run: cargo fmt --all --check
+
       - name: Clippy (tokio-runtime)
-        run: cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (async-io-runtime)
-        run: cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (examples)
-        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets -- $CLIPPY_FLAGS
 
       - name: Test (tokio-runtime)
         run: cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
@@ -54,13 +61,20 @@ jobs:
           done
 
       - name: Doc
-        run: cargo doc --features=file-lock,unprivileged,tokio-runtime
+        run: cargo doc --locked --features=file-lock,unprivileged,tokio-runtime
 
   linux-mounted:
     name: Linux mounted tests
     runs-on: ubuntu-latest
     # A lock-cycle regression can deadlock in the kernel; the test's fusectl abort needs root.
     timeout-minutes: 20
+    env:
+      # Both runtimes run the same suites.
+      SUITES: >-
+        --test path_mount --test raw_cancel_mount --test raw_fd_inherit --test raw_lock_cycle
+        --test raw_mount_options --test raw_notifier --test raw_reader_progress
+        --test raw_shutdown_hang --test raw_unmount
+      ROOT_SUITES: --test raw_direct_unmount --test raw_mount_options --test raw_unmount
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -77,19 +91,18 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # Fail if none of the mounted tests ran.
+      # libtest prints `0 passed` for a suite if a `cfg`, a filter or `#[ignore]` leaves no test.
       - name: Mounted tests (tokio-runtime)
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_notifier --test raw_unmount --test raw_lock_cycle --test raw_fd_inherit --test raw_reader_progress --test raw_shutdown_hang --test raw_mount_options --test raw_cancel_mount --features=tokio-runtime,file-lock,unprivileged -- --ignored --skip direct_mount_honors_the_options 2>&1 | tee mounted.log
-          grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted.log
-          grep -q 'test helper_mount_honors_the_options \.\.\. ok' mounted.log
+          cargo test --locked -p infinidysk-fuse $SUITES --features=tokio-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted.log
+          if grep 'test result: ok\. 0 passed' mounted.log; then exit 1; fi
 
       - name: Mounted tests (async-io-runtime)
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_reader_progress --test raw_shutdown_hang --test raw_cancel_mount --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
-          grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-asyncio.log
+          cargo test --locked -p infinidysk-fuse $SUITES --features=async-io-runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted-asyncio.log
+          if grep 'test result: ok\. 0 passed' mounted-asyncio.log; then exit 1; fi
 
       - name: Mounted tests (examples)
         run: |
@@ -98,26 +111,22 @@ jobs:
           grep -q '^test memfs \.\.\. ok' mounted-examples.log
           grep -q '^test path_memfs \.\.\. ok' mounted-examples.log
 
-      # `without_unique_mount_ids` filters two system calls, which would take the setuid right of
-      # fusermount3. `unmount_lazy_spares` makes other mounts.
-      - name: Mounted tests that need root
+      # Some tests in these suites need root. Without it they print `skipped:` and pass.
+      - name: Mounted tests as root (tokio-runtime)
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_unmount --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture without_unique_mount_ids unmount_lazy_spares 2>&1 | tee mounted-root.log
-          grep -qE 'test result: ok\. [1-9][0-9]* passed' mounted-root.log
-          grep -q 'test unmount_lazy_spares' mounted-root.log
-          if grep 'skipped: needs root' mounted-root.log; then exit 1; fi
+          cargo test --locked -p infinidysk-fuse $ROOT_SUITES --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture 2>&1 | tee mounted-root.log
+          if grep -E 'skipped:|test result: ok\. 0 passed' mounted-root.log; then exit 1; fi
 
-      - name: Mount options on a direct mount (root)
+      - name: Mounted tests as root (async-io-runtime)
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse --test raw_mount_options --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture direct_mount_honors_the_options 2>&1 | tee mount-options-root.log
-          grep -qE 'test result: ok\. [1-9][0-9]* passed' mount-options-root.log
-          if grep 'skipped: needs root' mount-options-root.log; then exit 1; fi
+          cargo test --locked -p infinidysk-fuse $ROOT_SUITES --features=async-io-runtime,file-lock,unprivileged -- --ignored --nocapture 2>&1 | tee mounted-root-asyncio.log
+          if grep -E 'skipped:|test result: ok\. 0 passed' mounted-root-asyncio.log; then exit 1; fi
 
   msrv:
     name: MSRV
@@ -153,13 +162,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Clippy (tokio-runtime)
-        run: cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (async-io-runtime)
-        run: cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+        run: cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- $CLIPPY_FLAGS
 
       - name: Clippy (examples)
-        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+        run: cargo clippy --locked -p infinidysk-fuse-examples --all-targets -- $CLIPPY_FLAGS
 
       - name: Test (tokio-runtime)
         run: cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
@@ -173,11 +182,13 @@ jobs:
           cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=async-io-runtime
 
       - name: Doc
-        run: cargo doc --features=file-lock,unprivileged,tokio-runtime
+        run: cargo doc --locked --features=file-lock,unprivileged,tokio-runtime
 
   freebsd:
     name: FreeBSD
     runs-on: ubuntu-latest
+    # A stuck mount does not end on its own.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -187,20 +198,31 @@ jobs:
           release: "15.2"
           usesh: true
           prepare: |
-            pkg install -y curl
+            pkg install -y curl sudo
             fetch https://sh.rustup.rs -o rustup.sh
             sh rustup.sh -y --profile=minimal
           run: |
             . $HOME/.cargo/env || true
             rustup component add clippy
-            cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
-            cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
-            cargo clippy --locked -p infinidysk-fuse-examples --all-targets
+            cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- ${{ env.CLIPPY_FLAGS }}
+            cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- ${{ env.CLIPPY_FLAGS }}
+            cargo clippy --locked -p infinidysk-fuse-examples --all-targets -- ${{ env.CLIPPY_FLAGS }}
             cargo test --locked -p infinidysk-fuse --lib --features=tokio-runtime,file-lock,unprivileged
             cargo test --locked -p infinidysk-fuse --lib --features=async-io-runtime,file-lock,unprivileged
             cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=tokio-runtime
             cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=async-io-runtime
-            cargo doc --features=file-lock,unprivileged,tokio-runtime
+            cargo doc --locked --features=file-lock,unprivileged,tokio-runtime
+
+            # As root and as a user. FreeBSD lets a user mount only with `vfs.usermount=1`.
+            set -o pipefail
+            kldload -n fusefs
+            sysctl vfs.usermount=1
+            for runtime in tokio-runtime async-io-runtime; do
+              for runner in env "sudo -u nobody"; do
+                CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUNNER="$runner" cargo test --locked -p infinidysk-fuse --test path_mount --features=$runtime,file-lock,unprivileged -- --ignored 2>&1 | tee mounted.log
+                if grep 'test result: ok\. 0 passed' mounted.log; then exit 1; fi
+              done
+            done
 
   minver:
     name: MinVer
@@ -220,5 +242,5 @@ jobs:
       - name: MinVer check
         run: |
           cargo update -Zdirect-minimal-versions
-          cargo clippy --all-targets --features=tokio-runtime,file-lock,unprivileged
-          cargo clippy --all-targets --features=async-io-runtime,file-lock,unprivileged
+          cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged
+          cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged

@@ -1,10 +1,5 @@
 //! Opt-in Linux check that children do not inherit the FUSE device a mount helper hands back.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime"),
-    feature = "unprivileged"
-))]
+#![cfg(all(target_os = "linux", feature = "unprivileged"))]
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::Path;

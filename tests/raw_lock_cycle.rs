@@ -1,10 +1,5 @@
 //! Opt-in Linux check that a notification waiting for a kernel lock does not hold back replies.
-#![cfg(all(
-    target_os = "linux",
-    feature = "tokio-runtime",
-    not(feature = "async-io-runtime"),
-    feature = "unprivileged"
-))]
+#![cfg(all(target_os = "linux", feature = "unprivileged"))]
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
