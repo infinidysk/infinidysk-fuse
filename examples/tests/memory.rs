@@ -72,6 +72,7 @@ fn check(binary: &str) {
     let checks = thread::spawn(move || {
         check_files(&root);
         check_rename2(&root);
+        check_rename_onto_directory(&root);
         let _ = done.send(());
     });
 
@@ -131,15 +132,16 @@ fn check_files(root: &Path) {
     assert_eq!(fs::read(&path).unwrap(), b"new");
 }
 
+fn names(directory: &Path) -> Vec<OsString> {
+    let entries = fs::read_dir(directory).unwrap();
+    let mut names: Vec<OsString> = entries.map(|entry| entry.unwrap().file_name()).collect();
+    names.sort();
+    names
+}
+
 fn check_rename2(root: &Path) {
     let rename = |from: &Path, to: &Path, flags| {
         renameat2(AT_FDCWD, from, AT_FDCWD, to, flags).unwrap();
-    };
-    let names = |directory: &Path| {
-        let entries = fs::read_dir(directory).unwrap();
-        let mut names: Vec<OsString> = entries.map(|entry| entry.unwrap().file_name()).collect();
-        names.sort();
-        names
     };
 
     let root = root.join("rename");
@@ -163,6 +165,38 @@ fn check_rename2(root: &Path) {
     assert_eq!(fs::read(&a).unwrap(), b"three");
     assert_eq!(fs::read(&b).unwrap(), b"one");
     assert_eq!(fs::read(&c).unwrap(), b"two");
+}
+
+/// A plain rename replaces an empty directory, but not one with children.
+fn check_rename_onto_directory(root: &Path) {
+    // in the same parent, then across parents
+    for [parent, new_parent] in [["same", "same"], ["from", "to"]] {
+        let [parent, new_parent] = [parent, new_parent].map(|name| root.join(name));
+        let [source, target] = [parent.join("source"), new_parent.join("target")];
+        let child = target.join("child");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("own"), b"own").unwrap();
+        fs::write(&child, b"child").unwrap();
+
+        let err = fs::rename(&source, &target).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTEMPTY));
+
+        // List before reading, and not before the rename: the kernel caches names and listings, and
+        // keeps both after this error.
+        assert!(names(&parent).contains(&"source".into()));
+        assert!(names(&new_parent).contains(&"target".into()));
+        assert_eq!(names(&source), ["own"]);
+        assert_eq!(names(&target), ["child"]);
+        assert_eq!(fs::read(source.join("own")).unwrap(), b"own");
+        assert_eq!(fs::read(&child).unwrap(), b"child");
+
+        fs::remove_file(&child).unwrap();
+        fs::rename(&source, &target).unwrap();
+        assert!(!names(&parent).contains(&"source".into()));
+        assert!(names(&new_parent).contains(&"target".into()));
+        assert_eq!(fs::read(target.join("own")).unwrap(), b"own");
+    }
 }
 
 #[test]
