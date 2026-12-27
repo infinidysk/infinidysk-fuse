@@ -795,9 +795,11 @@ async fn init_negotiates_background_and_congestion_limits() {
 
 /// Flags the session must negotiate only when its `MountOptions` opt in.
 fn opt_in_flags() -> u32 {
-    let flags = FUSE_ATOMIC_O_TRUNC | FUSE_EXPORT_SUPPORT | FUSE_POSIX_ACL | FUSE_CACHE_SYMLINKS;
+    let flags = FUSE_ATOMIC_O_TRUNC | FUSE_EXPORT_SUPPORT | FUSE_POSIX_ACL;
     #[cfg(target_os = "macos")]
     let flags = flags | FUSE_CASE_INSENSITIVE;
+    #[cfg(not(target_os = "macos"))]
+    let flags = flags | FUSE_CACHE_SYMLINKS | FUSE_NO_OPENDIR_SUPPORT;
     flags
 }
 
@@ -833,7 +835,8 @@ async fn init_negotiates_each_opted_in_capability() {
         .atomic_o_trunc(true)
         .export_support(true)
         .posix_acl(true)
-        .cache_symlinks(true);
+        .cache_symlinks(true)
+        .no_open_dir_support(true);
     #[cfg(target_os = "macos")]
     options.case_insensitive(true);
 
@@ -843,6 +846,18 @@ async fn init_negotiates_each_opted_in_capability() {
     // An opt-in is still limited to what the kernel offers.
     let flags = negotiated_flags(options, 0).await;
     assert_eq!(flags & opt_in_flags(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn init_declines_linux_flags_that_macfuse_reuses() {
+    // Linux names: FUSE_MAX_PAGES, FUSE_CACHE_SYMLINKS, FUSE_NO_OPENDIR_SUPPORT.
+    // macFUSE names: FUSE_PAYLOAD_BUF, FUSE_ACCESS_EXTENDED, FUSE_NODE_RWLOCK.
+    let reused = 1 << 22 | 1 << 23 | 1 << 24;
+    let mut options = MountOptions::default();
+    options.cache_symlinks(true).no_open_dir_support(true);
+
+    assert_eq!(negotiated_flags(options, reused).await, 0);
 }
 
 #[cfg(all(target_os = "linux", feature = "file-lock"))]
