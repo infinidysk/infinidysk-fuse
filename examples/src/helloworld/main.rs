@@ -289,7 +289,7 @@ impl Filesystem for HelloWorld {
             Ok(DirectoryEntryPlus {
                 inode: FILE_INODE,
                 generation: 0,
-                kind: FileType::Directory,
+                kind: FileType::RegularFile,
                 name: OsString::from(FILE_NAME),
                 offset: 3,
                 attr: FileAttr {
