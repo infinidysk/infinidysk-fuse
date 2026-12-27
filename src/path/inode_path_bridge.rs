@@ -480,14 +480,8 @@ where
             .mknod(req, parent_path.as_ref(), name, mode, rdev)
             .await
         {
-            Err(err) => {
-                if err.is_exist() {
-                    let name = Name::new(parent, name.to_owned());
-                    inode_name_manager.remove_name(&name);
-                }
-
-                Err(err)
-            }
+            // EEXIST says that the name exists, so its mapping stays
+            Err(err) => Err(err),
 
             Ok(entry) => {
                 let name = Name::new(parent, name.to_owned());
@@ -525,14 +519,8 @@ where
             .mkdir(req, parent_path.as_ref(), name, mode, umask)
             .await
         {
-            Err(err) => {
-                if err.is_exist() {
-                    let name = Name::new(parent, name.to_owned());
-                    inode_name_manager.remove_name(&name);
-                }
-
-                Err(err)
-            }
+            // EEXIST says that the name exists, so its mapping stays
+            Err(err) => Err(err),
 
             Ok(entry) => {
                 let name = Name::new(parent, name.to_owned());
@@ -1537,6 +1525,17 @@ mod tests {
         ))
     }
 
+    /// `mknod` and `mkdir` fail with `EEXIST` for this name.
+    const TAKEN: &str = "taken";
+
+    fn creation_reply(name: &OsStr) -> Result<crate::path::reply::ReplyEntry> {
+        if name == TAKEN {
+            Err(Errno::new_exist())
+        } else {
+            entry_reply()
+        }
+    }
+
     impl PathFilesystem for Listing {
         async fn init(&self, _req: Request) -> Result<crate::path::reply::ReplyInit> {
             unimplemented!()
@@ -1598,22 +1597,22 @@ mod tests {
             &self,
             _req: Request,
             _parent: &OsStr,
-            _name: &OsStr,
+            name: &OsStr,
             _mode: u32,
             _rdev: u32,
         ) -> Result<crate::path::reply::ReplyEntry> {
-            entry_reply()
+            creation_reply(name)
         }
 
         async fn mkdir(
             &self,
             _req: Request,
             _parent: &OsStr,
-            _name: &OsStr,
+            name: &OsStr,
             _mode: u32,
             _umask: u32,
         ) -> Result<crate::path::reply::ReplyEntry> {
-            entry_reply()
+            creation_reply(name)
         }
 
         async fn link(
@@ -1749,6 +1748,37 @@ mod tests {
         let created = now(bridge.create(request(), ROOT_INODE, name, 0, 0)).unwrap();
         assert_eq!((created.entry_ttl, created.attr_ttl), (ENTRY_TTL, ATTR_TTL));
         assert_eq!((created.fh, created.flags), (5, 3));
+    }
+
+    #[test]
+    fn a_name_keeps_its_inode_when_its_creation_fails_with_eexist() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let taken = OsStr::new(TAKEN);
+        let inode = now(bridge.lookup(request(), ROOT_INODE, taken))
+            .unwrap()
+            .attr
+            .ino;
+
+        for operation in ["mknod", "mkdir"] {
+            let reply = match operation {
+                "mknod" => now(bridge.mknod(request(), ROOT_INODE, taken, 0, 0)),
+                _ => now(bridge.mkdir(request(), ROOT_INODE, taken, 0, 0)),
+            };
+            assert!(reply.unwrap_err().is_exist(), "{operation}");
+
+            let manager = now(bridge.inode_name_manager.read());
+            assert_eq!(
+                (
+                    manager.get_name_inode(&name(TAKEN)),
+                    manager.get_absolute_path(inode)
+                ),
+                (Some(inode), Some(PathBuf::from("/taken"))),
+                "{operation}"
+            );
+        }
     }
 
     #[test]
