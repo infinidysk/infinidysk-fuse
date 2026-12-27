@@ -424,8 +424,14 @@ impl PathFilesystem for Fs {
             }
         }
 
-        if parent_entry.is_file() {
+        let Entry::Dir(parent_dir) = parent_entry else {
             return Err(Errno::new_is_not_dir());
+        };
+
+        if let Some(Entry::Dir(target)) = parent_dir.children.get(name) {
+            if !target.children.is_empty() {
+                return Err(libc::ENOTEMPTY.into());
+            }
         }
 
         let mut origin_parent_entry = &mut inner_fs.root;

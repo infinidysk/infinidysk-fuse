@@ -460,7 +460,18 @@ impl Filesystem for Fs {
         new_parent: u64,
         new_name: &OsStr,
     ) -> Result<()> {
-        let inner = self.0.read().await;
+        // Keeps out every other request that uses the tree, so the check and the move are one step.
+        // The check comes before the write locks of the parents: the target can be the source's
+        // parent.
+        let inner = self.0.write().await;
+
+        if let Some(Entry::Dir(new_parent_dir)) = inner.inode_map.get(&new_parent) {
+            if let Some(Entry::Dir(target)) = new_parent_dir.read().await.children.get(new_name) {
+                if !target.read().await.children.is_empty() {
+                    return Err(libc::ENOTEMPTY.into());
+                }
+            }
+        }
 
         let parent_entry = inner
             .inode_map
