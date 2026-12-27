@@ -41,7 +41,7 @@ use std::path::Path;
     target_os = "macos"
 ))]
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use errno::Errno;
 pub use helper::{mode_from_kind_and_perm, perm_from_mode_and_kind};
@@ -234,12 +234,23 @@ impl Timestamp {
 
 impl From<SystemTime> for Timestamp {
     fn from(t: SystemTime) -> Self {
-        let d = t
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_else(|_| Duration::from_secs(0));
-        Timestamp {
-            sec: d.as_secs().try_into().unwrap_or(i64::MAX),
-            nsec: d.subsec_nanos(),
+        match t.duration_since(UNIX_EPOCH) {
+            Ok(after) => Timestamp {
+                sec: after.as_secs().try_into().unwrap_or(i64::MAX),
+                nsec: after.subsec_nanos(),
+            },
+            Err(err) => {
+                let before = err.duration();
+                let sec = 0i64.saturating_sub_unsigned(before.as_secs());
+                match before.subsec_nanos() {
+                    0 => Timestamp { sec, nsec: 0 },
+                    // `nsec` counts forward from `sec`, so `sec` is one lower.
+                    nanos => Timestamp {
+                        sec: sec.saturating_sub(1),
+                        nsec: 1_000_000_000 - nanos,
+                    },
+                }
+            }
         }
     }
 }
@@ -265,5 +276,26 @@ fn find_macfuse_mount() -> io::Result<PathBuf> {
             ErrorKind::NotFound,
             "macfuse mount binary not found, Please install macfuse first.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn times_before_1970_keep_their_date() {
+        for (time, sec, nsec) in [
+            (UNIX_EPOCH - Duration::from_millis(500), -1, 500_000_000),
+            (UNIX_EPOCH - Duration::from_secs(1), -1, 0),
+            (UNIX_EPOCH - Duration::from_millis(1_250), -2, 750_000_000),
+            // The earliest time that a Unix `SystemTime` can hold.
+            (UNIX_EPOCH - Duration::from_secs(1 << 63), i64::MIN, 0),
+            (UNIX_EPOCH + Duration::from_millis(1_500), 1, 500_000_000),
+        ] {
+            assert_eq!(Timestamp::from(time), Timestamp::new(sec, nsec));
+        }
     }
 }
