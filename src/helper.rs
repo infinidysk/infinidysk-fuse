@@ -42,10 +42,13 @@ pub const fn mode_from_kind_and_perm(kind: FileType, perm: u16) -> u32 {
     (kind.const_into_mode_t() | perm as mode_t) as u32
 }
 
-/// returns the permission for a given file kind and mode
+/// returns the permission bits of a mode, with setuid, setgid and sticky
+///
+/// The result never holds file type bits. `mode` can have any file type, or
+/// none. `_kind` has no effect and is kept for compatibility.
 #[allow(clippy::unnecessary_cast)] // Not unnecessary on all platforms.
-pub const fn perm_from_mode_and_kind(kind: FileType, mode: mode_t) -> u16 {
-    (mode ^ kind.const_into_mode_t()) as u16
+pub const fn perm_from_mode_and_kind(_kind: FileType, mode: mode_t) -> u16 {
+    (mode & 0o7777) as u16
 }
 
 #[inline]
@@ -98,5 +101,19 @@ mod tests {
         // the reported case: direntplus entries with 3-byte names and 4155 bytes
         #[cfg(target_os = "linux")]
         assert_eq!(pack(FUSE_DIRENTPLUS_SIZE, 4155), (25, 4000));
+    }
+
+    #[test]
+    fn perm_never_holds_file_type_bits() {
+        for (kind, mode, perm) in [
+            // no file type, like the mode of a mkdir request
+            (FileType::Directory, 0o755, 0o755),
+            // the same file type, and setuid, setgid and sticky
+            (FileType::RegularFile, libc::S_IFREG | 0o7777, 0o7777),
+            // every file type bit set
+            (FileType::Directory, libc::S_IFMT | 0o644, 0o644),
+        ] {
+            assert_eq!(perm_from_mode_and_kind(kind, mode), perm, "{mode:#o}");
+        }
     }
 }
