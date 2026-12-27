@@ -265,6 +265,16 @@ impl PathFilesystem for TestFs {
         Ok(())
     }
 
+    /// The checks remove only `/d`. It stays in [`TestFs::attr`], and nothing looks it up again.
+    async fn rmdir(&self, _: Request, _: &OsStr, _: &OsStr) -> Result<()> {
+        Ok(())
+    }
+
+    async fn statfs(&self, _: Request, path: &OsStr) -> Result<ReplyStatFs> {
+        self.0.record("statfs", Some(path));
+        Ok(ReplyStatFs::new())
+    }
+
     /// The kernel sends no `releasedir` if this returns `ENOSYS`, as the default does.
     async fn opendir(&self, _: Request, _: &OsStr, _: u32) -> Result<ReplyOpen> {
         Ok(ReplyOpen::new(0, 0))
@@ -406,6 +416,25 @@ async fn callbacks_get_the_current_path() {
             assert_eq!(error.raw_os_error(), Some(libc::EIO));
             state.wait_for("forget", Some("/c"));
         }
+    })
+    .await;
+}
+
+/// Linux only: FreeBSD always asks for the statistics of the root.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires /dev/fuse and the right to mount; run explicitly with --ignored"]
+async fn statfs_works_on_a_directory_removed_while_open() {
+    with_mount(|root, state| {
+        let directory = File::open(root.join("d")).unwrap();
+        let check_statfs = |path: &str| {
+            nix::sys::statfs::fstatfs(&directory).unwrap();
+            assert_eq!(state.take("statfs"), Some(Some(path.into())));
+        };
+
+        check_statfs("/d");
+        fs::remove_dir(root.join("d")).unwrap();
+        check_statfs("/");
     })
     .await;
 }

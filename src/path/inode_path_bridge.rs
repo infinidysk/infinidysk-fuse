@@ -749,6 +749,14 @@ where
         let inode_name_manager = self.inode_name_manager.read().await;
         let path = inode_name_manager
             .get_absolute_path(inode)
+            .or_else(|| {
+                // The kernel still uses this inode, for example as a directory that was removed
+                // while it was open. The root is on the same mount and always has a path.
+                inode_name_manager
+                    .lookups
+                    .contains_key(&inode)
+                    .then(|| PathBuf::from("/"))
+            })
             .ok_or_else(Errno::new_not_exist)?;
 
         self.path_filesystem.statfs(req, path.as_ref()).await
@@ -1980,6 +1988,27 @@ mod tests {
         let reply = now(bridge.statfs(request(), ROOT_INODE)).unwrap();
 
         assert_eq!(reply, ReplyStatFs::new());
+    }
+
+    #[test]
+    fn statfs_works_until_a_removed_inode_is_forgotten() {
+        let bridge = InodePathBridge::new(Listing {
+            fail_after: None,
+            stall_after: None,
+        });
+        let dir = OsStr::new("dir");
+        let inode = now(bridge.lookup(request(), ROOT_INODE, dir))
+            .unwrap()
+            .attr
+            .ino;
+        let statfs = || now(bridge.statfs(request(), inode));
+
+        assert!(statfs().is_ok());
+        now(bridge.rmdir(request(), ROOT_INODE, dir)).unwrap();
+        assert!(statfs().is_ok());
+
+        now(bridge.forget(request(), inode, 1));
+        assert!(statfs().unwrap_err().is_not_exist());
     }
 
     #[test]
