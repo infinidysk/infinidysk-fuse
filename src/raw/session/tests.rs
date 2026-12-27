@@ -7,9 +7,10 @@ use std::io::{ErrorKind, Result as IoResult};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::Poll;
 use std::time::Duration;
 
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt};
 use tokio::sync::Notify as Signal;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -43,6 +44,8 @@ const UNKNOWN_OPCODE: u32 = 9999;
 const OVERREPORTING_FH: u64 = 2;
 /// `readdirplus` yields an error in place of its third entry for this handle.
 const FAILING_DIR_FH: u64 = 2;
+/// `readdirplus` waits forever after its last entry for this handle.
+const WAITING_DIR_FH: u64 = 3;
 const WAIT: Duration = Duration::from_secs(5);
 const XATTR_DATA: &[u8] = b"abcd";
 
@@ -73,6 +76,10 @@ struct TestFs {
     batch_forgets: Mutex<Vec<Vec<(Inode, u64)>>>,
     batch_forget_done: Signal,
     destroy_done: Signal,
+    /// The `readdirplus` stream of `WAITING_DIR_FH` signals this when it starts to wait.
+    listing_waits: Signal,
+    /// The inodes that `on_unsent` reported.
+    unsent: Mutex<Vec<Inode>>,
 }
 
 impl TestFs {
@@ -87,6 +94,13 @@ impl TestFs {
         self.events
             .lock()
             .expect("no test panics while holding the events lock")
+            .clone()
+    }
+
+    fn unsent(&self) -> Vec<Inode> {
+        self.unsent
+            .lock()
+            .expect("no test panics while holding the unsent lock")
             .clone()
     }
 }
@@ -327,7 +341,7 @@ impl Filesystem for TestFs {
     }
 
     /// Lists `a` to `d` with `attr.ino` 10 to 13 and `inode` 110 to 113, and records each name
-    /// when the session polls for it.
+    /// when the session polls for it. Records `unsent` when it has to undo lookups.
     async fn readdirplus<'a>(
         &'a self,
         _req: Request,
@@ -362,9 +376,21 @@ impl Filesystem for TestFs {
             })
         });
 
-        Ok(ReplyDirectoryPlus {
-            entries: stream::iter(entries),
-        })
+        let entries = stream::iter(entries).chain(stream::poll_fn(move |_| {
+            if fh != WAITING_DIR_FH {
+                return Poll::Ready(None);
+            }
+            self.listing_waits.notify_one();
+            Poll::Pending
+        }));
+
+        Ok(ReplyDirectoryPlus::new(entries).on_unsent(move |inodes| {
+            self.record("unsent");
+            *self
+                .unsent
+                .lock()
+                .expect("no test panics while holding the unsent lock") = inodes;
+        }))
     }
 
     #[cfg(feature = "file-lock")]
@@ -5076,7 +5102,11 @@ async fn full_readdirplus_reply_leaves_out_the_next_entry() {
 
     // `c` was yielded although the buffer was already full
     let fs = harness.finish().await;
-    assert_eq!(fs.events(), ["a", "b", "c", "listing dropped", "destroy"]);
+    assert_eq!(
+        fs.events(),
+        ["a", "b", "c", "listing dropped", "unsent", "destroy"]
+    );
+    assert_eq!(fs.unsent(), [12]);
 }
 
 #[tokio::test]
@@ -5098,8 +5128,48 @@ async fn readdirplus_error_discards_the_entries_before_it() {
     let fs = harness.finish().await;
     assert_eq!(
         fs.events(),
-        ["a", "b", "error", "listing dropped", "destroy"]
+        ["a", "b", "error", "listing dropped", "unsent", "destroy"]
     );
+    assert_eq!(fs.unsent(), [10, 11]);
+}
+
+#[tokio::test]
+async fn cancelled_readdirplus_reports_its_entries_as_unsent_before_destroy() {
+    let mut harness = Harness::start_with_grace(Duration::ZERO);
+    harness.init(0).await;
+
+    harness.send(
+        fuse_opcode::FUSE_READDIRPLUS as u32,
+        2,
+        ROOT,
+        &readdirplus_body(WAITING_DIR_FH, 5),
+    );
+    timeout(WAIT, harness.fs.listing_waits.notified())
+        .await
+        .expect("the listing waits within the timeout");
+
+    let Harness {
+        mut kernel,
+        session,
+        fs,
+    } = harness;
+    drop(kernel.requests);
+    timeout(WAIT, session)
+        .await
+        .expect("session ends within the timeout")
+        .expect("session task does not panic")
+        .expect("session ends without an error");
+
+    let reply = kernel
+        .replies
+        .try_recv()
+        .expect("a cancelled request gets a reply");
+    assert_eq!(out_header(&reply), (FUSE_OUT_HEADER_SIZE, -libc::EINTR, 2));
+    assert_eq!(
+        fs.events(),
+        ["a", "b", "c", "d", "listing dropped", "unsent", "destroy"]
+    );
+    assert_eq!(fs.unsent(), [10, 11, 12, 13]);
 }
 
 #[tokio::test]
