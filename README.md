@@ -198,6 +198,12 @@ FreeBSD ignores both background fields.
   with `EBUSY` if another mount is below this one, because a lazy detach would
   take it along. If the session has already failed, it needs unique mount IDs
   (see [Linux `/proc` and seccomp](#linux-proc-and-seccomp)).
+- **Stopping a busy mount**: To stop the session even if the unmount is refused,
+  call `handle.stop().await`. It does the same as dropping the handle, waits
+  until that has finished, with `destroy` if `init` succeeded, and returns the
+  result. Call `unmount()` first: a refused `unmount()` keeps serving, and
+  `stop()` does not. If the runtime shuts down first, `stop()` returns an error
+  and `destroy` may not have finished.
 - **Dropping during an unmount**: If a cancelled `unmount()` already started
   an OS attempt, the owner waits up to two seconds after observing the drop
   before requesting dispatch shutdown. The OS attempt can still be running.

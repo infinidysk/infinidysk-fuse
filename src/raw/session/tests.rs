@@ -2352,6 +2352,110 @@ async fn dropping_handle_on_busy_refusal_commits_shutdown_and_runs_destroy_once(
 }
 
 #[tokio::test]
+async fn stop_waits_for_destroy_and_reports_the_refusal() {
+    let mount = SequenceMount::new([UnmountOutcome::Refused(std::io::Error::from_raw_os_error(
+        libc::EBUSY,
+    ))]);
+    let fs = TestFs::default();
+    fs.gate_destroy.store(true, Ordering::SeqCst);
+    let (handle, mut kernel, fs) = mount_handle_with(fs, mount.clone());
+    init_reply(&mut kernel).await;
+
+    let mut stop = Box::pin(handle.stop());
+    tokio::select! {
+        _ = fs.destroy_entered.notified() => {}
+        res = &mut stop => panic!("stop returned before destroy ran: {res:?}"),
+        _ = sleep(WAIT) => panic!("destroy did not start within timeout"),
+    }
+    assert!(
+        timeout(Duration::from_millis(30), &mut stop).await.is_err(),
+        "stop returned while destroy was still running"
+    );
+
+    fs.destroy_gate.notify_one();
+    let err = timeout(WAIT, stop)
+        .await
+        .expect("stop returns after destroy")
+        .expect_err("the mount is still attached");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
+    assert!(fs.destroyed.load(Ordering::SeqCst));
+    assert_eq!(Arc::strong_count(&fs), 1, "the session released it");
+    assert_eq!(mount.calls(), 1);
+}
+
+#[tokio::test]
+async fn stop_returns_an_unseen_session_error() {
+    // The unmount of `stop` detaches the mount.
+    let mount = SequenceMount::new([
+        UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+        UnmountOutcome::Unmounted,
+    ]);
+    let fs = TestFs::default();
+    fs.fail_init.store(true, Ordering::SeqCst);
+    let (handle, mut kernel, _fs) = mount_handle_with(fs, mount.clone());
+    init_reply(&mut kernel).await;
+    timeout(WAIT, handle.wait_completed_generation(1))
+        .await
+        .expect("automatic cleanup within timeout");
+    let err = timeout(WAIT, handle.stop())
+        .await
+        .expect("stop within timeout")
+        .expect_err("the session failed");
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
+    assert_eq!(mount.calls(), 2);
+
+    // The unmount of `stop` is refused.
+    let (handle, _kernel) = failed_mount_handle().await;
+    let err = timeout(WAIT, handle.stop())
+        .await
+        .expect("stop within timeout")
+        .expect_err("the session failed");
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV), "{err}");
+}
+
+// The async-io executor is global, so it cannot go away before the session.
+#[cfg(all(feature = "tokio-runtime", not(feature = "async-io-runtime")))]
+#[test]
+fn stop_is_an_error_when_the_runtime_is_gone() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let session_runtime = runtime();
+    let (handle, _kernel, _fs) = session_runtime.block_on(async {
+        let (mount, release) = GatedMount::new([
+            UnmountOutcome::Refused(std::io::Error::from_raw_os_error(libc::EBUSY)),
+            // For the teardown thread that takes over when the runtime goes away.
+            UnmountOutcome::Unmounted,
+        ]);
+        let (mut handle, mut kernel, fs) = mount_handle_with(TestFs::default(), mount.clone());
+        init_reply(&mut kernel).await;
+
+        // Cancel an `unmount` before it reports its `EBUSY`.
+        let entered = mount.entered.notified();
+        tokio::select! {
+            _ = entered => {}
+            res = handle.unmount() => panic!("gated unmount finished early: {res:?}"),
+            _ = sleep(WAIT) => panic!("unmount attempt did not start within timeout"),
+        }
+        release.send(()).expect("release gated EBUSY");
+        timeout(WAIT, handle.wait_completed_generation(1))
+            .await
+            .expect("owner processes the EBUSY within timeout");
+        (handle, kernel, fs)
+    });
+    drop(session_runtime);
+
+    let err = runtime()
+        .block_on(async { timeout(WAIT, handle.stop()).await })
+        .expect("stop does not wait for a session that is gone")
+        .expect_err("destroy may not have run");
+    assert_eq!(err.raw_os_error(), None, "{err}");
+}
+
+#[tokio::test]
 async fn dropping_handle_while_unmount_stuck_stops_dispatch_and_drops_fs_after_grace() {
     struct DropTrackedFs {
         inner: Arc<TestFs>,
@@ -2576,6 +2680,10 @@ async fn awaiting_handle_waits_for_automatic_cleanup_on_external_unmount() {
         .await
         .expect("idempotent unmount after await")
         .expect("idempotent unmount succeeds");
+    timeout(WAIT, handle.stop())
+        .await
+        .expect("stop of a finished session within timeout")
+        .expect("the mount is gone");
     assert_eq!(mount.calls(), 1);
 }
 
@@ -2699,6 +2807,11 @@ async fn clean_disconnect_without_unique_id_resolves_handle_await_but_fails_expl
         .expect_err("explicit unmount fails closed without unique mount ID");
     assert_eq!(err.kind(), ErrorKind::Other, "{err}");
     assert_eq!(mount.calls(), 2);
+
+    timeout(WAIT, handle.stop())
+        .await
+        .expect("stop within timeout")
+        .expect_err("stop does not claim a detach that it cannot verify");
 }
 
 #[tokio::test]
