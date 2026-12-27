@@ -510,6 +510,25 @@ impl ResponseSender {
         }
     }
 
+    /// Send the reply to a `FUSE_INTERRUPT`. FreeBSD 15 can reject it with `EINVAL` and stay
+    /// connected: `fuse_interrupt_callback` accepts only `ENOSYS` and `EAGAIN`, and
+    /// `fuse_device_write` only `EAGAIN` once the interrupted request is complete.
+    #[cfg(target_os = "freebsd")]
+    async fn send_interrupt_reply(&self, header: &fuse_out_header) {
+        let bufs = [IoSlice::new(header.as_bytes())];
+        let Err(err) = self.connection.write_vectored(&bufs).await else {
+            return;
+        };
+
+        let unique = header.unique;
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            debug!(%err, unique, "kernel rejected an interrupt reply, the session continues");
+        } else {
+            error!(%err, unique, "reply write failed");
+            self.fail();
+        }
+    }
+
     /// Linux v6.12 fuse_dev_do_write can reject a reply with EINVAL before matching its request.
     /// One header-only EIO completes the request if it is still pending.
     #[cfg(target_os = "linux")]
@@ -5985,10 +6004,13 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 request.unique, interrupt_in.unique
             );
 
-            let resp_value = if let Err(err) = fs.interrupt(request, interrupt_in.unique).await {
-                err.reply_code()
-            } else {
-                0
+            let resp_value = match fs.interrupt(request, interrupt_in.unique).await {
+                // FreeBSD 15 fuse_interrupt_callback rejects a success reply. Replies are optional.
+                #[cfg(target_os = "freebsd")]
+                Ok(()) => return,
+                #[cfg(not(target_os = "freebsd"))]
+                Ok(()) => 0,
+                Err(err) => err.reply_code(),
             };
 
             let out_header = fuse_out_header {
@@ -5997,7 +6019,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 unique: request.unique,
             };
 
-            let _ = resp_sender.send1(&out_header).await;
+            #[cfg(target_os = "freebsd")]
+            resp_sender.send_interrupt_reply(&out_header).await;
+            #[cfg(not(target_os = "freebsd"))]
+            resp_sender.send1(&out_header).await;
         });
     }
 

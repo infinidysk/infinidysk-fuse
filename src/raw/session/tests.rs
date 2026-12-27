@@ -43,6 +43,9 @@ const UNKNOWN_OPCODE: u32 = 9999;
 const OVERREPORTING_FH: u64 = 2;
 /// `readdirplus` yields an error in place of its third entry for this handle.
 const FAILING_DIR_FH: u64 = 2;
+/// `interrupt` succeeds for this request.
+#[cfg(target_os = "freebsd")]
+const HANDLED_INTERRUPT: u64 = 100;
 const WAIT: Duration = Duration::from_secs(5);
 const XATTR_DATA: &[u8] = b"abcd";
 
@@ -218,6 +221,15 @@ impl Filesystem for TestFs {
         };
 
         Ok(ReplyCopyFileRange { copied })
+    }
+
+    #[cfg(target_os = "freebsd")]
+    async fn interrupt(&self, _req: Request, unique: u64) -> Result<()> {
+        if unique == HANDLED_INTERRUPT {
+            Ok(())
+        } else {
+            Err(libc::ENOSYS.into())
+        }
     }
 
     async fn unlink(&self, _req: Request, _parent: Inode, name: &OsStr) -> Result<()> {
@@ -1488,6 +1500,39 @@ async fn rejected_reply_ends_session() {
     let (err, fs) = session_error(harness).await;
     assert_eq!(err.kind(), ErrorKind::Other, "{err}");
     assert!(fs.destroyed.load(Ordering::SeqCst));
+}
+
+/// FreeBSD 15 rejects a success reply, and once the interrupted request is complete, all but
+/// `EAGAIN`.
+#[cfg(target_os = "freebsd")]
+#[tokio::test]
+async fn interrupt_replies_do_not_end_the_session() {
+    let mut harness = Harness::start();
+    harness.init(0).await;
+
+    // The first write takes the rejection, so one of the two ENOSYS replies arrives.
+    harness.kernel.fail_next_write(libc::EINVAL);
+    for (unique, interrupted) in [(2, HANDLED_INTERRUPT), (3, 101), (4, 101)] {
+        let body = u64::to_ne_bytes(interrupted);
+        harness.send(fuse_opcode::FUSE_INTERRUPT as u32, unique, ROOT, &body);
+    }
+
+    let Harness {
+        mut kernel,
+        session,
+        ..
+    } = harness;
+    drop(kernel.requests);
+    timeout(WAIT, session)
+        .await
+        .expect("session ends within the timeout")
+        .expect("session task does not panic")
+        .expect("a rejected interrupt reply keeps the session");
+
+    let reply = kernel.replies.try_recv().expect("one ENOSYS reply arrives");
+    assert_eq!(out_header(&reply).1, -libc::ENOSYS);
+    let extra = kernel.replies.try_recv();
+    assert!(extra.is_err(), "a handled interrupt got a reply: {extra:?}");
 }
 
 /// Inits the session and leaves a GETATTR (unique 2) waiting in `getattr`.
