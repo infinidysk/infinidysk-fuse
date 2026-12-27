@@ -242,8 +242,12 @@ pub trait PathFilesystem {
         Err(libc::ENOSYS.into())
     }
 
-    /// get an extended attribute. If size is too small, use [`ReplyXAttr::Size`] to return correct
-    /// size. If size is enough, use [`ReplyXAttr::Data`] to send it, or return error.
+    /// Get an extended attribute.
+    ///
+    /// If `size` is 0, use [`ReplyXAttr::Size`] to return the length of the value in bytes.
+    /// Otherwise, use [`ReplyXAttr::Data`] to send the value, or return `ERANGE` if it does not fit
+    /// in `size` bytes. If the attribute does not exist, return `ENODATA` on Linux or `ENOATTR` on
+    /// macOS and FreeBSD.
     async fn getxattr(
         &self,
         req: Request,
@@ -254,8 +258,11 @@ pub trait PathFilesystem {
         Err(libc::ENOSYS.into())
     }
 
-    /// list extended attribute names. If size is too small, use [`ReplyXAttr::Size`] to return
-    /// correct size. If size is enough, use [`ReplyXAttr::Data`] to send it, or return error.
+    /// List extended attribute names.
+    ///
+    /// The list contains every name followed by a NUL byte. If `size` is 0, use
+    /// [`ReplyXAttr::Size`] to return its length in bytes. Otherwise, use [`ReplyXAttr::Data`] to
+    /// send it, or return `ERANGE` if it does not fit in `size` bytes.
     async fn listxattr(&self, req: Request, path: &OsStr, size: u32) -> Result<ReplyXAttr> {
         Err(libc::ENOSYS.into())
     }
