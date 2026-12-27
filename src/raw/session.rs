@@ -89,9 +89,7 @@ pub struct ConnectionInfo {
     /// The INIT flags in the reply, as in [`raw::flags`](crate::raw::flags).
     ///
     /// [`MountOptions::force_readdir_plus`] sends `FUSE_DO_READDIRPLUS` even if the kernel did not
-    /// offer it. On macOS, [`MountOptions::cache_symlinks`] and
-    /// [`MountOptions::no_open_dir_support`] accept bits 23 and 24 if the kernel offers them. The
-    /// macFUSE names of these bits are `FUSE_ACCESS_EXTENDED` and `FUSE_NODE_RWLOCK`.
+    /// offer it.
     pub flags: u32,
 
     /// Largest write in bytes. Linux applies at least 4096.
@@ -3763,18 +3761,22 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             reply_flags |= FUSE_POSIX_ACL;
         }
 
+        // macFUSE uses bits 22 to 24, which are the next three flags, for other features.
+        #[cfg(not(target_os = "macos"))]
         if init_in.flags & FUSE_MAX_PAGES > 0 {
             debug!("enable FUSE_MAX_PAGES");
 
             reply_flags |= FUSE_MAX_PAGES;
         }
 
+        #[cfg(not(target_os = "macos"))]
         if init_in.flags & FUSE_CACHE_SYMLINKS > 0 && self.mount_options.cache_symlinks {
             debug!("enable FUSE_CACHE_SYMLINKS");
 
             reply_flags |= FUSE_CACHE_SYMLINKS;
         }
 
+        #[cfg(not(target_os = "macos"))]
         if init_in.flags & FUSE_NO_OPENDIR_SUPPORT > 0 && self.mount_options.no_open_dir_support {
             debug!("enable FUSE_NO_OPENDIR_SUPPORT");
 

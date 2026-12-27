@@ -338,6 +338,8 @@ impl MountOptions {
     }
 
     /// make kernel support zero-message opendir, default is disable
+    ///
+    /// This has no effect on macOS, where macFUSE uses the flag bit for another feature.
     pub fn no_open_dir_support(&mut self, no_open_dir_support: bool) -> &mut Self {
         self.no_open_dir_support = no_open_dir_support;
 
@@ -437,6 +439,8 @@ impl MountOptions {
     ///
     /// When enabled, the kernel caches `readlink` results in the page cache. Use it only when
     /// symlink targets do not change, or invalidate them with the notify API when they do.
+    ///
+    /// This has no effect on macOS, where macFUSE uses the flag bit for another feature.
     pub fn cache_symlinks(&mut self, cache_symlinks: bool) -> &mut Self {
         self.cache_symlinks = cache_symlinks;
 
