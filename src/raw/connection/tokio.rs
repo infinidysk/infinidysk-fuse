@@ -1,7 +1,5 @@
 #[cfg(target_os = "macos")]
 use std::env;
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
-use std::ffi::OsString;
 #[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -18,10 +16,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(target_os = "freebsd")]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos",
-))]
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -31,10 +26,7 @@ use futures_util::lock::Mutex;
 use futures_util::{FutureExt, select};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use nix::fcntl::{FcntlArg, OFlag};
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos",
-))]
+#[cfg(target_os = "macos")]
 use nix::sys::socket::SockType;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use nix::sys::uio;
@@ -42,28 +34,16 @@ use nix::sys::uio;
 use tokio::io::Interest;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use tokio::io::unix::AsyncFd;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use tokio::task;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use tracing::debug;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "freebsd"
-))]
+#[cfg(target_os = "freebsd")]
 use tracing::warn;
 
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use super::handoff;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use super::rescue::DriverRescue;
@@ -72,10 +52,7 @@ use super::{BlockingReads, CompleteIoResult};
 use super::{Reader, shut_down_error};
 #[cfg(target_os = "macos")]
 use super::{Slot, combine_macos_handoff_error};
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use crate::MountOptions;
 
 #[derive(Debug)]
@@ -127,29 +104,6 @@ impl FuseConnection {
     ) -> io::Result<Self> {
         let reads = Arc::default();
         let connection = NonBlockFuseConnection::from_shared_fd(fd, &reads)?;
-
-        Ok(Self {
-            unmount_notify,
-            reads,
-            mode: ConnectionMode::NonBlock(connection),
-        })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    pub async fn new_with_unprivileged(
-        helper: &Path,
-        mount_options: MountOptions,
-        mount_path: impl AsRef<Path>,
-        unmount_notify: Arc<Notify>,
-    ) -> io::Result<Self> {
-        let reads = Arc::default();
-        let connection = NonBlockFuseConnection::new_with_unprivileged(
-            helper,
-            mount_options,
-            mount_path,
-            &reads,
-        )
-        .await?;
 
         Ok(Self {
             unmount_notify,
@@ -488,78 +442,7 @@ impl NonBlockFuseConnection {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    async fn new_with_unprivileged(
-        helper: &Path,
-        mount_options: MountOptions,
-        mount_path: impl AsRef<Path>,
-        reads: &Arc<BlockingReads>,
-    ) -> io::Result<Self> {
-        let (helper_end, our_end) = handoff::comm_pair(SockType::SeqPacket)?;
-
-        let (helper_stderr, stderr) = handoff::stderr_pipe()?;
-
-        let options = mount_options.build_with_unprivileged();
-
-        debug!("mount options {:?}", options);
-
-        let mount_path = mount_path.as_ref().as_os_str().to_os_string();
-
-        let mut command = std::process::Command::new(helper);
-        command
-            .env("LC_ALL", "C")
-            .args([OsString::from("-o"), options, mount_path.clone()]);
-        // Our copy of the helper end closes once spawned, so the receive below ends when the
-        // helper exits without sending.
-        let mut child = handoff::spawn_helper(command, helper_end, |command| {
-            Command::from(command).stderr(helper_stderr).spawn()
-        })?;
-
-        handoff::check_mount_helper(helper, child.wait().await?, stderr)?;
-
-        let fd = {
-            let helper = helper.to_owned();
-            let mount_path = mount_path.clone();
-            task::spawn_blocking(move || {
-                handoff::recv_fd(our_end).inspect_err(|_| {
-                    handoff::unmount_after_failed_handoff(&helper, &mount_path);
-                })
-            })
-            .await
-            .map_err(io::Error::other)??
-        };
-
-        let helper = helper.to_owned();
-        Self::from_fd_or_unmount(fd, reads, move || {
-            handoff::unmount_after_failed_handoff(&helper, &mount_path);
-        })
-        .await
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    async fn from_fd_or_unmount(
-        fd: OwnedFd,
-        reads: &Arc<BlockingReads>,
-        unmount: impl FnOnce() + Send + 'static,
-    ) -> io::Result<Self> {
-        match Self::from_fd(fd, reads) {
-            Ok(connection) => Ok(connection),
-            Err(err) => {
-                // `fd` was moved into `from_fd` and dropped on error, so the device is closed
-                // before unmounting the helper's mount.
-                if let Err(join_err) = task::spawn_blocking(unmount).await {
-                    warn!(%join_err, "unmount task after failed connection setup failed");
-                }
-                Err(err)
-            }
-        }
-    }
-
-    #[cfg(any(
-        all(target_os = "linux", feature = "unprivileged"),
-        target_os = "freebsd",
-        test,
-    ))]
+    #[cfg(any(target_os = "freebsd", test))]
     fn from_fd(fd: OwnedFd, reads: &Arc<BlockingReads>) -> io::Result<Self> {
         Self::from_shared_fd(Arc::new(fd), reads)
     }
@@ -1088,66 +971,6 @@ mod nonblock_tests {
             assert!(
                 !shared_probe.is_alive(),
                 "retained BlockingReads must not keep RescueShared or its shutdown fd alive after drop"
-            );
-        });
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    #[test]
-    fn nonblock_from_fd_or_unmount_cleans_up_on_error_only() {
-        use std::io::Read;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("build runtime");
-
-        rt.block_on(async {
-            let (ours, _peer) = pair();
-            let reads = Arc::new(BlockingReads::default());
-            let unmounted = Arc::new(AtomicBool::new(false));
-            let unmounted_flag = unmounted.clone();
-            let connection = NonBlockFuseConnection::from_fd_or_unmount(
-                OwnedFd::from(ours),
-                &reads,
-                move || {
-                    unmounted_flag.store(true, Ordering::Release);
-                },
-            )
-            .await
-            .expect("from_fd succeeds on open reads");
-            assert!(
-                !unmounted.load(Ordering::Acquire),
-                "successful setup must not unmount"
-            );
-            reads.close();
-            drop(connection);
-            assert!(within(LIMIT, reads.exited()).await.is_some());
-
-            let (ours, mut peer) = pair();
-            let closed_reads = Arc::new(BlockingReads::default());
-            closed_reads.close();
-            let saw_closed_before_unmount = Arc::new(AtomicBool::new(false));
-            let saw_closed_flag = saw_closed_before_unmount.clone();
-            let err = NonBlockFuseConnection::from_fd_or_unmount(
-                OwnedFd::from(ours),
-                &closed_reads,
-                move || {
-                    // Wait: a child that another test forks holds a copy until it execs.
-                    peer.set_read_timeout(Some(LIMIT)).expect("set timeout");
-                    let mut buf = [0u8; 1];
-                    let closed = matches!(peer.read(&mut buf), Ok(0));
-                    saw_closed_flag.store(closed, Ordering::Release);
-                },
-            )
-            .await
-            .expect_err("from_fd fails on closed reads");
-            assert_eq!(err.raw_os_error(), Some(libc::ENODEV));
-            assert!(
-                saw_closed_before_unmount.load(Ordering::Acquire),
-                "device descriptor must be closed before unmount runs"
             );
         });
     }

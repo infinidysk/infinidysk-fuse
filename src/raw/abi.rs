@@ -179,12 +179,17 @@ pub const FUSE_POSIX_ACL: u32 = 1 << 20;
 /// reading the device after abort returns ECONNABORTED
 pub const FUSE_ABORT_ERROR: u32 = 1 << 21;
 
+// macFUSE uses bits 22 to 24 for `FUSE_PAYLOAD_BUF`, `FUSE_ACCESS_EXTENDED` and `FUSE_NODE_RWLOCK`
+// (`fuse_kernel.h` 7.19 in its libfuse 2.9).
+
 /// init_out.max_pages contains the max number of req pages
 pub const FUSE_MAX_PAGES: u32 = 1 << 22;
 
+#[cfg(not(target_os = "macos"))]
 /// cache READLINK responses
 pub const FUSE_CACHE_SYMLINKS: u32 = 1 << 23;
 
+#[cfg(not(target_os = "macos"))]
 /// kernel supports zero-message opendir
 pub const FUSE_NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 

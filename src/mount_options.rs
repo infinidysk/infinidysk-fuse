@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::ffi::OsString;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(target_os = "macos")]
 use std::io;
 #[cfg(target_os = "freebsd")]
 use std::os::unix::ffi::OsStrExt;
@@ -343,6 +343,8 @@ impl MountOptions {
     }
 
     /// make kernel support zero-message opendir, default is disable
+    ///
+    /// This has no effect on macOS, where macFUSE uses the flag bit for another feature.
     pub fn no_open_dir_support(&mut self, no_open_dir_support: bool) -> &mut Self {
         self.no_open_dir_support = no_open_dir_support;
 
@@ -442,6 +444,8 @@ impl MountOptions {
     ///
     /// When enabled, the kernel caches `readlink` results in the page cache. Use it only when
     /// symlink targets do not change, or invalidate them with the notify API when they do.
+    ///
+    /// This has no effect on macOS, where macFUSE uses the flag bit for another feature.
     pub fn cache_symlinks(&mut self, cache_symlinks: bool) -> &mut Self {
         self.cache_symlinks = cache_symlinks;
 
@@ -529,7 +533,9 @@ impl MountOptions {
 
     /// Rejects options that fusefs accepts without an error, but does not support or cannot handle.
     #[cfg(target_os = "freebsd")]
-    pub(crate) fn check_options(&self) -> io::Result<()> {
+    pub(crate) fn check_options(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+
         let custom_options = self.custom_options.as_deref().unwrap_or_default();
         let mut custom_options = split_custom_options(custom_options.as_bytes());
         let error = if self.allow_root {
@@ -542,7 +548,7 @@ impl MountOptions {
             return Ok(());
         };
 
-        Err(io::Error::new(io::ErrorKind::InvalidInput, error))
+        Err(Error::new(ErrorKind::InvalidInput, error))
     }
 
     #[cfg(target_os = "freebsd")]

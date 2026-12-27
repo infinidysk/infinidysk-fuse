@@ -1,7 +1,5 @@
 #[cfg(target_os = "macos")]
 use std::env;
-#[cfg(all(target_os = "linux", feature = "unprivileged"))]
-use std::ffi::OsString;
 #[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -17,10 +15,7 @@ use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "freebsd")]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -29,34 +24,19 @@ use std::sync::Arc;
 use async_io::Async;
 use async_lock::Mutex;
 use async_notify::Notify;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use async_process::Command;
 use futures_util::{FutureExt, select};
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use nix::sys::socket::SockType;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use nix::sys::uio;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use tracing::debug;
 
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use crate::MountOptions;
-#[cfg(any(
-    all(target_os = "linux", feature = "unprivileged"),
-    target_os = "macos"
-))]
+#[cfg(target_os = "macos")]
 use crate::raw::connection::handoff;
 use crate::raw::connection::{BlockingReads, CompleteIoResult};
 #[cfg(target_os = "macos")]
@@ -106,24 +86,6 @@ impl FuseConnection {
         unmount_notify: Arc<Notify>,
     ) -> io::Result<Self> {
         let connection = NonBlockFuseConnection::from_shared_fd(fd)?;
-
-        Ok(Self {
-            unmount_notify,
-            reads: Arc::default(),
-            mode: ConnectionMode::NonBlock(connection),
-        })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    pub async fn new_with_unprivileged(
-        helper: &Path,
-        mount_options: MountOptions,
-        mount_path: impl AsRef<Path>,
-        unmount_notify: Arc<Notify>,
-    ) -> io::Result<Self> {
-        let connection =
-            NonBlockFuseConnection::new_with_unprivileged(helper, mount_options, mount_path)
-                .await?;
 
         Ok(Self {
             unmount_notify,
@@ -435,45 +397,6 @@ impl NonBlockFuseConnection {
             read: Mutex::new(()),
             write: Mutex::new(()),
         })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-    async fn new_with_unprivileged(
-        helper: &Path,
-        mount_options: MountOptions,
-        mount_path: impl AsRef<Path>,
-    ) -> io::Result<Self> {
-        let (helper_end, our_end) = handoff::comm_pair(SockType::SeqPacket)?;
-
-        let (helper_stderr, stderr) = handoff::stderr_pipe()?;
-
-        let options = mount_options.build_with_unprivileged();
-
-        debug!("mount options {:?}", options);
-
-        let mount_path = mount_path.as_ref().as_os_str().to_os_string();
-
-        let mut command = std::process::Command::new(helper);
-        command
-            .env("LC_ALL", "C")
-            .args([OsString::from("-o"), options, mount_path.clone()]);
-        // Our copy of the helper end closes once spawned, so the receive below ends when the
-        // helper exits without sending.
-        let mut child = handoff::spawn_helper(command, helper_end, |command| {
-            Command::from(command).stderr(helper_stderr).spawn()
-        })?;
-
-        handoff::check_mount_helper(helper, child.status().await?, stderr)?;
-
-        let helper = helper.to_owned();
-        let fd = async_global_executor::spawn_blocking(move || {
-            handoff::recv_fd(our_end).inspect_err(|_| {
-                handoff::unmount_after_failed_handoff(&helper, &mount_path);
-            })
-        })
-        .await?;
-
-        Self::from_shared_fd(Arc::new(fd))
     }
 
     #[cfg(target_os = "linux")]
