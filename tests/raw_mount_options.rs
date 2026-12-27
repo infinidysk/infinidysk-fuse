@@ -89,7 +89,8 @@ fn session() -> Session<Empty> {
         .sync(true)
         .dirsync(true)
         .max_read(65536)
-        .subtype("sub");
+        .subtype("sub")
+        .rootmode(0o40755);
     Session::new(options)
 }
 

@@ -72,7 +72,7 @@ pub struct MountOptions {
     pub(crate) case_insensitive: bool,
 
     // Other FUSE mount options
-    // default 40000
+    // default 0o40000
     pub(crate) rootmode: Option<u32>,
 }
 
@@ -108,7 +108,11 @@ impl MountOptions {
         self
     }
 
-    /// set fuse filesystem `rootmode`, default is 40000.
+    /// set fuse filesystem `rootmode`, default is `0o40000`.
+    ///
+    /// It must include the file type, for example `0o40755` for a directory. The same octal digits
+    /// as a decimal number, such as `40755` for `0o40755`, still work for a directory or a regular
+    /// file.
     ///
     /// Only a direct mount uses it. `fusermount3` writes its own value.
     #[cfg(target_os = "linux")]
@@ -540,6 +544,17 @@ impl MountOptions {
         }
     }
 
+    /// The `rootmode` option. The kernel reads the value as octal.
+    #[cfg(target_os = "linux")]
+    fn rootmode_option(&self) -> String {
+        match self.rootmode.unwrap_or(0o40000) {
+            // Octal digits as a decimal number, which 0.14 and older needed. No mode of a
+            // directory or regular file has such a value.
+            digits @ (40000..=47777 | 100000..=107777) => format!("rootmode={digits}"),
+            mode => format!("rootmode={mode:o}"),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn build(&self, fd: RawFd) -> OsString {
         let mut opts = vec![
@@ -552,7 +567,7 @@ impl MountOptions {
                 "group_id={}",
                 self.gid.unwrap_or_else(|| unistd::getgid().as_raw())
             ),
-            format!("rootmode={}", self.rootmode.unwrap_or(40000)),
+            self.rootmode_option(),
         ];
 
         if self.allow_root {
@@ -659,7 +674,7 @@ impl MountOptions {
                 "group_id={}",
                 self.gid.unwrap_or_else(|| unistd::getgid().as_raw())
             ),
-            format!("rootmode={}", self.rootmode.unwrap_or(40000)),
+            self.rootmode_option(),
             format!(
                 "fsname={}",
                 escape_helper_value(self.fs_name.as_deref().unwrap_or("fuse"))
@@ -884,6 +899,24 @@ mod linux_tests {
             options.build(3),
             format!("{DEFAULT},max_read=4096,a=b").as_str()
         );
+    }
+
+    #[test]
+    fn rootmode_is_sent_as_octal_text() {
+        for (mode, text) in [
+            (0o40755, "40755"),
+            (0o100644, "100644"),
+            // The form that 0.14 and older needed.
+            (40755, "40755"),
+            (100644, "100644"),
+        ] {
+            let mut options = options();
+            options.rootmode(mode);
+            assert_eq!(
+                options.build(3),
+                format!("fd=3,user_id=1,group_id=2,rootmode={text}").as_str()
+            );
+        }
     }
 
     #[cfg(feature = "unprivileged")]
