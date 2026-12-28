@@ -73,10 +73,10 @@ jobs:
     env:
       # Both runtimes run the same suites.
       SUITES: >-
-        --test path_mount --test raw_cancel_mount --test raw_fd_inherit --test raw_lock_cycle
-        --test raw_mount_options --test raw_notifier --test raw_reader_progress
-        --test raw_shutdown_hang --test raw_unmount
-      ROOT_SUITES: --test raw_direct_unmount --test raw_mount_options --test raw_unmount
+        --test mount_flags --test path_mount --test raw_cancel_mount --test raw_fd_inherit
+        --test raw_lock_cycle --test raw_mount_options --test raw_notifier
+        --test raw_reader_progress --test raw_shutdown_hang --test raw_unmount
+      ROOT_SUITES: --test mount_flags --test raw_direct_unmount --test raw_mount_options --test raw_unmount
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -114,12 +114,14 @@ jobs:
           grep -q '^test path_memfs \.\.\. ok' mounted-examples.log
 
       # Some tests in these suites need root. Without it they print `skipped:` and pass.
+      # The runner can refuse a `fusermount3` mount without `nosuid` or `nodev`, even to root. So the
+      # helper opt-out test runs only as a regular user, in the steps above.
       - name: Mounted tests as root (tokio-runtime)
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse $ROOT_SUITES --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture 2>&1 | tee mounted-root.log
+          cargo test --locked -p infinidysk-fuse $ROOT_SUITES --features=tokio-runtime,file-lock,unprivileged -- --ignored --nocapture --skip only_root_turns_off_nosuid_and_nodev_for_helper_mounts 2>&1 | tee mounted-root.log
           if grep -E 'skipped:|test result: ok\. 0 passed' mounted-root.log; then exit 1; fi
 
       - name: Mounted tests as root (async-io-runtime)
@@ -127,7 +129,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           set -o pipefail
-          cargo test --locked -p infinidysk-fuse $ROOT_SUITES --features=async-io-runtime,file-lock,unprivileged -- --ignored --nocapture 2>&1 | tee mounted-root-asyncio.log
+          cargo test --locked -p infinidysk-fuse $ROOT_SUITES --features=async-io-runtime,file-lock,unprivileged -- --ignored --nocapture --skip only_root_turns_off_nosuid_and_nodev_for_helper_mounts 2>&1 | tee mounted-root-asyncio.log
           if grep -E 'skipped:|test result: ok\. 0 passed' mounted-root-asyncio.log; then exit 1; fi
 
   msrv:
