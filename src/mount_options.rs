@@ -42,10 +42,12 @@ pub struct MountOptions {
     #[cfg(target_os = "linux")]
     pub(crate) nodiratime: bool,
     pub(crate) noatime: bool,
+    // `None` keeps the platform default, which is on for Linux mounts.
     #[cfg(target_os = "linux")]
-    pub(crate) nodev: bool,
+    pub(crate) nodev: Option<bool>,
     pub(crate) noexec: bool,
-    pub(crate) nosuid: bool,
+    // `None` keeps the platform default, which is on for Linux and FreeBSD mounts.
+    pub(crate) nosuid: Option<bool>,
     pub(crate) read_only: bool,
     #[cfg(target_os = "linux")]
     pub(crate) subtype: Option<String>,
@@ -192,26 +194,43 @@ impl MountOptions {
         self
     }
 
-    /// set the `nosuid` mount flag, default is disable. The kernel then ignores setuid and setgid
-    /// bits on this filesystem.
+    /// set the `nosuid` mount flag, default is enable. The kernel then ignores setuid and setgid
+    /// bits, and on Linux also file capabilities, when it executes a program from this filesystem.
     ///
-    /// `fusermount3` sets this flag by default. Only root can clear it, with `suid` in
-    /// [`custom_options`](Self::custom_options). FreeBSD always sets it for a mount without root.
+    /// Turn it off only if the filesystem needs those bits and you trust everything it serves.
+    ///
+    /// | Platform | Mount function | Default | `nosuid(false)` |
+    /// |---|---|---|---|
+    /// | Linux | `mount` | on | turns the flag off |
+    /// | Linux | `mount_with_unprivileged` | on | turns the flag off for root only |
+    /// | FreeBSD | both | on | turns the flag off for root only |
+    ///
+    /// On Linux, `mount_with_unprivileged` passes the request to `fusermount3`. The helper always
+    /// sets the flag for a user who is not root. It then prints a warning, and the mount succeeds.
+    ///
+    /// On FreeBSD, the kernel always sets the flag for unprivileged users, without a warning. The
+    /// default differs from `mount_fusefs`, which does not set the flag for a mount by root. Use
+    /// `nosuid(false)` to get that behavior.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn nosuid(&mut self, nosuid: bool) -> &mut Self {
-        self.nosuid = nosuid;
+        self.nosuid = Some(nosuid);
 
         self
     }
 
-    /// set the `nodev` mount flag, default is disable. The kernel then refuses to open device nodes
+    /// set the `nodev` mount flag, default is enable. The kernel then refuses to open device nodes
     /// on this filesystem.
     ///
-    /// `fusermount3` sets this flag by default. Only root can clear it, with `dev` in
-    /// [`custom_options`](Self::custom_options).
+    /// Turn it off only if the filesystem needs device nodes and you trust everything it serves.
+    ///
+    /// `nodev(false)` turns the flag off for `mount`. For `mount_with_unprivileged` it does so for
+    /// root only: `fusermount3` always sets the flag for a user who is not root. It then prints a
+    /// warning, and the mount succeeds.
+    ///
+    /// Linux only. FreeBSD never opens device nodes on a FUSE filesystem.
     #[cfg(target_os = "linux")]
     pub fn nodev(&mut self, nodev: bool) -> &mut Self {
-        self.nodev = nodev;
+        self.nodev = Some(nodev);
 
         self
     }
@@ -528,7 +547,8 @@ impl MountOptions {
     /// On Linux, this is a raw, comma-separated option list. It is passed on without escaping.
     /// A direct Linux mount rejects `noatime`, `nodiratime`, `noexec`, `nosuid` and `nodev` here. Use
     /// their setters. `mount_with_unprivileged` on Linux rejects `auto_unmount`, which it does not
-    /// support.
+    /// support. It puts this list after the options of the setters, and the last option wins: for a
+    /// mount by root, `suid` or `dev` here turns off `nosuid` or `nodev`.
     ///
     /// On macOS, this is also a raw, comma-separated option list. Do not put a space after a comma:
     /// macFUSE ignores a name that it does not know, without an error. The form `-o a -o b` works too:
@@ -538,7 +558,8 @@ impl MountOptions {
     /// On FreeBSD, this is also a raw, comma-separated option list. Do not put a space after a comma:
     /// fusefs ignores a name that it does not know, without an error. `max_read=0` makes the mount fail
     /// with [`InvalidInput`](std::io::ErrorKind::InvalidInput), because reads would never end. This
-    /// includes any value that starts with `0`, such as `0x10000`.
+    /// includes any value that starts with `0`, such as `0x10000`. `suid` here does not turn off
+    /// `nosuid`, only `nosuid(false)` does.
     pub fn custom_options(&mut self, custom_options: impl Into<OsString>) -> &mut Self {
         self.custom_options = Some(custom_options.into());
 
@@ -769,12 +790,16 @@ impl MountOptions {
             opts.push("default_permissions".to_string());
         }
 
+        // Without an option, `fusermount3` sets `nosuid` and `nodev` itself. It lets only root turn
+        // them off.
         for (enabled, option) in [
             (self.noatime, "noatime"),
             (self.nodiratime, "nodiratime"),
             (self.noexec, "noexec"),
-            (self.nosuid, "nosuid"),
-            (self.nodev, "nodev"),
+            (self.nosuid == Some(true), "nosuid"),
+            (self.nosuid == Some(false), "suid"),
+            (self.nodev == Some(true), "nodev"),
+            (self.nodev == Some(false), "dev"),
             (self.sync, "sync"),
             (self.dirsync, "dirsync"),
         ] {
@@ -812,7 +837,8 @@ impl MountOptions {
         if self.noexec {
             flags.insert(MntFlags::MNT_NOEXEC);
         }
-        if self.nosuid {
+        // On by default, unlike `mount_fusefs`.
+        if self.nosuid != Some(false) {
             flags.insert(MntFlags::MNT_NOSUID);
         }
         if self.read_only {
@@ -838,7 +864,8 @@ impl MountOptions {
         if self.noatime {
             flags.insert(MsFlags::MS_NOATIME);
         }
-        if self.nodev {
+        // On by default, like libfuse.
+        if self.nodev != Some(false) {
             flags.insert(MsFlags::MS_NODEV);
         }
         if self.nodiratime {
@@ -847,7 +874,8 @@ impl MountOptions {
         if self.noexec {
             flags.insert(MsFlags::MS_NOEXEC);
         }
-        if self.nosuid {
+        // On by default, like libfuse.
+        if self.nosuid != Some(false) {
             flags.insert(MsFlags::MS_NOSUID);
         }
         if self.read_only {
@@ -948,6 +976,8 @@ mod linux_tests {
         (MountOptions::dirsync, "dirsync", MsFlags::MS_DIRSYNC),
     ];
 
+    const DEFAULT_FLAGS: MsFlags = MsFlags::MS_NOSUID.union(MsFlags::MS_NODEV);
+
     /// Options with fixed IDs, so that the option strings do not depend on the test user.
     fn options() -> MountOptions {
         let mut options = MountOptions::default();
@@ -965,7 +995,11 @@ mod linux_tests {
         for (set, name, flag) in FLAGS {
             let mut options = options();
             set(&mut options, true);
-            assert_eq!(options.flags(), flag, "{name}");
+            assert_eq!(options.flags(), DEFAULT_FLAGS | flag, "{name}");
+            assert_eq!(options.build(3), DEFAULT, "{name}");
+
+            set(&mut options, false);
+            assert_eq!(options.flags(), DEFAULT_FLAGS - flag, "{name}");
             assert_eq!(options.build(3), DEFAULT, "{name}");
         }
 
@@ -981,6 +1015,22 @@ mod linux_tests {
         assert_eq!(
             options.build(3),
             format!("{DEFAULT},max_read=4096,a=b").as_str()
+        );
+    }
+
+    #[test]
+    fn direct_mounts_are_nosuid_and_nodev_unless_turned_off() {
+        let mut options = MountOptions::default();
+        assert_eq!(options.flags(), DEFAULT_FLAGS);
+
+        assert_eq!(options.nosuid(false).flags(), MsFlags::MS_NODEV);
+        assert_eq!(options.nodev(false).flags(), MsFlags::empty());
+        assert_eq!(options.nosuid(true).flags(), MsFlags::MS_NOSUID);
+        assert_eq!(options.nodev(true).flags(), DEFAULT_FLAGS);
+
+        assert_eq!(
+            MountOptions::default().read_only(true).flags(),
+            DEFAULT_FLAGS | MsFlags::MS_RDONLY
         );
     }
 
@@ -1027,6 +1077,40 @@ mod linux_tests {
             options.build_with_unprivileged(),
             format!("{DEFAULT},max_read=65536,subtype=sub,a=b").as_str()
         );
+    }
+
+    #[cfg(feature = "unprivileged")]
+    #[test]
+    fn helper_mounts_ask_for_suid_and_dev_only_when_turned_off() {
+        type Set = fn(&mut MountOptions) -> &mut MountOptions;
+        let cases: [(Set, &str); 7] = [
+            (|options| options, "a=b"),
+            (|options| options.nosuid(false), "suid,a=b"),
+            (|options| options.nodev(false), "dev,a=b"),
+            (|options| options.nosuid(false).nodev(false), "suid,dev,a=b"),
+            (
+                |options| options.nosuid(true).nodev(false),
+                "nosuid,dev,a=b",
+            ),
+            (
+                |options| options.nosuid(false).nodev(true),
+                "suid,nodev,a=b",
+            ),
+            // The last call wins, and its option replaces the earlier one.
+            (
+                |options| options.nosuid(false).nodev(false).nosuid(true).nodev(true),
+                "nosuid,nodev,a=b",
+            ),
+        ];
+        let default = options().build_with_unprivileged().into_string().unwrap();
+        for (set, expected) in cases {
+            let mut options = options();
+            set(&mut options).custom_options("a=b");
+            assert_eq!(
+                options.build_with_unprivileged(),
+                format!("{default},{expected}").as_str()
+            );
+        }
     }
 
     #[cfg(feature = "unprivileged")]
@@ -1097,8 +1181,19 @@ mod freebsd_tests {
         for (set, flag) in setters {
             let mut options = MountOptions::default();
             set(&mut options, true);
-            assert_eq!(options.flags(), flag);
+            assert_eq!(options.flags(), MntFlags::MNT_NOSUID | flag);
+
+            set(&mut options, false);
+            assert_eq!(options.flags(), MntFlags::MNT_NOSUID - flag);
         }
+    }
+
+    #[test]
+    fn mounts_are_nosuid_unless_turned_off() {
+        let mut options = MountOptions::default();
+        assert_eq!(options.flags(), MntFlags::MNT_NOSUID);
+        assert_eq!(options.nosuid(false).flags(), MntFlags::empty());
+        assert_eq!(options.nosuid(true).flags(), MntFlags::MNT_NOSUID);
     }
 
     #[test]

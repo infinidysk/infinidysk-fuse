@@ -377,8 +377,10 @@ Prefer the `MountOptions` setters for the options below.
 
 | Option | Platforms and limits |
 |--------|----------------------|
-| `noatime`, `noexec`, `nosuid`, `sync` | Linux and FreeBSD. |
-| `nodiratime`, `nodev`, `dirsync`, `subtype` | Linux. For `nodiratime`, the helper must be `fusermount3` 3.14.1 or newer. |
+| `noatime`, `noexec`, `sync` | Linux and FreeBSD. |
+| `nosuid` | Linux and FreeBSD, on by default. Turn it off with `nosuid(false)`. This needs root for `mount_with_unprivileged` on Linux, and for both mount methods on FreeBSD. |
+| `nodev` | Linux, on by default. Turn it off with `nodev(false)`. This needs root for `mount_with_unprivileged`. |
+| `nodiratime`, `dirsync`, `subtype` | Linux. For `nodiratime`, the helper must be `fusermount3` 3.14.1 or newer. |
 | `intr`, `suiddir` | FreeBSD. |
 | `max_read` | Linux and FreeBSD. The setter raises a value below 4096 to 4096, so `0` does not mean "no limit". |
 | `uid`, `gid`, `rootmode` | Only a direct Linux `mount` uses them. The `rootmode` setter is Linux-only. Write the mode in octal with the file type, for example `0o40755`. |
@@ -386,15 +388,27 @@ Prefer the `MountOptions` setters for the options below.
 | `allow_root` | macOS only. On Linux and FreeBSD, enabling it makes both mount methods fail with `InvalidInput`. |
 | `fs_name` | On macOS, a comma in the name makes the mount fail with `InvalidInput`. The volume name is a separate option there, `volname=` in `custom_options`. |
 
+With `nosuid`, the kernel ignores setuid and setgid bits when it runs a program.
+Linux also ignores file capabilities. With `nodev`, the kernel refuses to open
+device nodes. Disable these flags only if you trust everything the filesystem
+serves and need that behavior.
+
+If an unprivileged caller tries to disable either flag, `fusermount3` keeps it
+and issues a warning. The library reports the warning through `tracing`.
+FreeBSD keeps `nosuid` for unprivileged callers without a warning. For root,
+the library enables `nosuid` by default even though `mount_fusefs` leaves it off.
+
 `custom_options` takes a raw, comma-separated list. Omit spaces after commas.
 
 - On Linux, `mount` rejects `noatime`, `nodiratime`, `noexec`, `nosuid` and
   `nodev` in the list. Use their setters. `mount_with_unprivileged` rejects
-  `auto_unmount` with `InvalidInput`.
+  `auto_unmount` with `InvalidInput`. It puts the list after the setters, so
+  root can override `nosuid` or `nodev` with `suid` or `dev` in the list.
 - On macOS, an option in the list wins over its setter. For example, `rw` undoes
   `read_only(true)`.
 - On FreeBSD, a `max_read` value that starts with `0` makes the mount fail with
-  `InvalidInput`.
+  `InvalidInput`. `suid` in the list does not turn off `nosuid`. Use
+  `nosuid(false)`.
 
 ### Linux `/proc` and seccomp
 
