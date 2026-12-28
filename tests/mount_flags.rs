@@ -5,12 +5,20 @@
 #[cfg(feature = "file-lock")]
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
 
 use infinidysk_fuse::path::prelude::*;
 use infinidysk_fuse::{MountOptions, Result};
 use tokio::time::timeout;
+
+#[expect(
+    dead_code,
+    reason = "this test needs only the path escaping, not the mount checks"
+)]
+mod common;
+use common::escape_mountinfo_path;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -76,20 +84,26 @@ async fn mounted_flags(options: &MountOptions, mount: Mount) -> (bool, bool) {
     }
     .expect("explicitly requested kernel test requires working FUSE");
 
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo");
+    let mountinfo = std::fs::read("/proc/self/mountinfo");
     timeout(WAIT, handle.unmount())
         .await
         .expect("unmount within the timeout")
         .expect("unmount");
 
     let mountinfo = mountinfo.expect("read /proc/self/mountinfo");
+    let expected = escape_mountinfo_path(path.as_os_str().as_bytes());
     let flags = mountinfo
-        .lines()
-        .map(|line| line.split(' ').collect::<Vec<_>>())
-        .find(|fields| Path::new(fields[4]) == path)
-        .expect("the mount is in the mount table")[5];
-    let has = |flag| flags.split(',').any(|part| part == flag);
-    (has("nosuid"), has("nodev"))
+        .split(|&b| b == b'\n')
+        .find_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            if fields.nth(4)? != expected {
+                return None;
+            }
+            fields.next()
+        })
+        .expect("the mount is in the mount table");
+    let has = |flag: &[u8]| flags.split(|&b| b == b',').any(|part| part == flag);
+    (has(b"nosuid"), has(b"nodev"))
 }
 
 #[tokio::test]
