@@ -71,3 +71,7 @@ targets = [
 [dev-dependencies]
 tempfile = "3.27"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+# The unit tests in `src/raw/connection/reject.rs` use a socket pair, also without `unprivileged`.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["socket"] }
