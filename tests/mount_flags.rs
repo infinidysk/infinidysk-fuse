@@ -65,7 +65,7 @@ impl PathFilesystem for Empty {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Mount {
     Direct,
     #[cfg(feature = "unprivileged")]
@@ -82,7 +82,7 @@ async fn mounted_flags(options: &MountOptions, mount: Mount) -> (bool, bool) {
         #[cfg(feature = "unprivileged")]
         Mount::Helper => session.mount_with_unprivileged(Empty, &path).await,
     }
-    .expect("explicitly requested kernel test requires working FUSE");
+    .unwrap_or_else(|error| panic!("{mount:?} mount with {options:?}: {error}"));
 
     let mountinfo = std::fs::read("/proc/self/mountinfo");
     timeout(WAIT, handle.unmount())
@@ -124,18 +124,36 @@ async fn direct_mounts_are_nosuid_and_nodev_unless_turned_off() {
 }
 
 #[cfg(feature = "unprivileged")]
+fn helper_is_available() -> bool {
+    let available = Path::new("/dev/fuse").exists() && which::which("fusermount3").is_ok();
+    if !available {
+        eprintln!("skipped: needs /dev/fuse and fusermount3");
+    }
+    available
+}
+
+#[cfg(feature = "unprivileged")]
 #[tokio::test]
 #[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
-async fn helper_mounts_are_nosuid_and_nodev_unless_root_turns_them_off() {
-    if !Path::new("/dev/fuse").exists() || which::which("fusermount3").is_err() {
-        eprintln!("skipped: needs /dev/fuse and fusermount3");
+async fn helper_mounts_are_nosuid_and_nodev_by_default() {
+    if !helper_is_available() {
+        return;
+    }
+    let options = MountOptions::default();
+    assert_eq!(mounted_flags(&options, Mount::Helper).await, (true, true));
+}
+
+/// As root, this needs a system that lets `fusermount3` mount without the flags.
+#[cfg(feature = "unprivileged")]
+#[tokio::test]
+#[ignore = "requires Linux /dev/fuse and fusermount3; run explicitly with --ignored"]
+async fn only_root_turns_off_nosuid_and_nodev_for_helper_mounts() {
+    if !helper_is_available() {
         return;
     }
     // `fusermount3` decides by the real user ID.
     let forced = !nix::unistd::getuid().is_root();
     let mut options = MountOptions::default();
-    assert_eq!(mounted_flags(&options, Mount::Helper).await, (true, true));
-
     options.nosuid(false);
     assert_eq!(mounted_flags(&options, Mount::Helper).await, (forced, true));
 
