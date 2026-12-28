@@ -48,6 +48,8 @@ jobs:
         run: |
           cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=tokio-runtime
           cargo check --locked -p infinidysk-fuse --lib --no-default-features --features=async-io-runtime
+          cargo check --locked -p infinidysk-fuse --tests --no-default-features --features=tokio-runtime
+          cargo check --locked -p infinidysk-fuse --tests --no-default-features --features=async-io-runtime
 
       - name: Check invalid runtime selections fail clearly
         env:
