@@ -1,5 +1,6 @@
 //! Opt-in Linux checks that a failed session still unmounts.
 #![cfg(all(target_os = "linux", feature = "unprivileged"))]
+use std::assert_matches;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Debug;
@@ -1757,10 +1758,10 @@ async fn busy_unmount_drop_runs_destroy_drops_fs_and_disconnects_mount() {
         assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
     }
     assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(
+    assert_matches!(
         dropped_rx.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
+    );
 
     // Drop the handle while still busy: destroy runs once, FS drops, drop-time OS unmount fails
     // with EBUSY, `/dev/fuse` closes, and the mount stays attached returning ENOTCONN.
@@ -2202,10 +2203,10 @@ async fn shared_peer_namespace_busy_unmount_repro_and_control() {
             assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
         }
         assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
-        assert!(matches!(
+        assert_matches!(
             dropped_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
+        );
 
         drop(handle);
         let _ = timeout(WAIT, dropped_rx)

@@ -2842,6 +2842,7 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
@@ -2951,13 +2952,13 @@ mod tests {
             |_| Ok(false),
             |_| unreachable!("no unique mount ID"),
         );
-        assert!(matches!(
+        assert_matches!(
             probe,
             MountProbe::Unknown {
                 unverifiable_dead_conn: false,
                 ..
             }
-        ));
+        );
     }
 
     #[test]
@@ -2977,13 +2978,13 @@ mod tests {
             |_| Ok(false),
             |_| Ok(()),
         );
-        assert!(matches!(
+        assert_matches!(
             probe,
             MountProbe::Unknown {
                 unverifiable_dead_conn: false,
                 ..
             }
-        ));
+        );
     }
 
     #[test]
@@ -3004,13 +3005,13 @@ mod tests {
                 |_| Ok(true),
                 |_| unreachable!("no unique mount ID"),
             );
-            assert!(matches!(
+            assert_matches!(
                 probe,
                 MountProbe::Unknown {
                     unverifiable_dead_conn,
                     ..
-                } if unverifiable_dead_conn == gone
-            ));
+                } if unverifiable_dead_conn == gone,
+            );
         }
     }
 
@@ -3095,7 +3096,7 @@ mod tests {
             |_| Ok(true),
             |_| Ok(()),
         );
-        assert!(matches!(probe, MountProbe::Unknown { .. }));
+        assert_matches!(probe, MountProbe::Unknown { .. });
     }
 
     #[test]
@@ -3111,8 +3112,9 @@ mod tests {
                 |_| Ok(true),
                 |_| Err(io::Error::from_raw_os_error(errno)),
             );
-            assert!(
-                matches!(probe, MountProbe::Unknown { .. }),
+            assert_matches!(
+                probe,
+                MountProbe::Unknown { .. },
                 "errno {errno} must fail closed"
             );
         }
@@ -3126,7 +3128,7 @@ mod tests {
             |_| unreachable!("should fail before poll"),
             |_| unreachable!("should fail before statmount"),
         );
-        assert!(matches!(probe, MountProbe::Unknown { .. }));
+        assert_matches!(probe, MountProbe::Unknown { .. });
     }
 
     #[test]
@@ -3145,7 +3147,7 @@ mod tests {
                 Err(io::Error::from_raw_os_error(libc::ENOENT))
             },
         );
-        assert!(matches!(probe, MountProbe::Unknown { .. }));
+        assert_matches!(probe, MountProbe::Unknown { .. });
     }
 
     #[test]
@@ -3617,13 +3619,13 @@ mod tests {
             |_| Ok(false),
             |_| unreachable!("no unique mount ID"),
         );
-        assert!(matches!(
+        assert_matches!(
             probe,
             MountProbe::Unknown {
                 unverifiable_dead_conn: false,
                 ..
             }
-        ));
+        );
 
         // Ancestor mount `/p` (25) with a stacked overmount (40) showing `/q` after rename.
         let mixed_ancestor: &[u8] = b"\
@@ -3813,7 +3815,7 @@ mod tests {
             || unreachable!("must never drop/unmount FSID:0:0"),
             |_| unreachable!("must never unmount FSID:0:0"),
         );
-        assert!(matches!(redacted, UnmountOutcome::UnknownOwnership { .. }));
+        assert_matches!(redacted, UnmountOutcome::UnknownOwnership { .. });
 
         // Recycled 16-bit FSID at the EXACT original path with dead device MUST fail closed
         // without calling unmount(MNT_BYFSID) so replacement mount B is never detached.
@@ -3831,13 +3833,13 @@ mod tests {
             || unreachable!("must never unmount recycled FSID after disconnect"),
             |_| unreachable!("must never unmount recycled FSID after disconnect"),
         );
-        assert!(matches!(
+        assert_matches!(
             recycled_at_same_path,
             UnmountOutcome::UnknownOwnership {
                 unverifiable_dead_conn: true,
                 ..
             }
-        ));
+        );
 
         // Dead device with absent MNT_NOWAIT entry also fails closed (cannot distinguish
         // completed external unmount from an in-progress competing dounmount).
@@ -3849,13 +3851,13 @@ mod tests {
             || unreachable!("must not unmount when device is dead"),
             |_| unreachable!("must not unmount when device is dead"),
         );
-        assert!(matches!(
+        assert_matches!(
             dead_absent,
             UnmountOutcome::UnknownOwnership {
                 unverifiable_dead_conn: true,
                 ..
             }
-        ));
+        );
 
         // FSID reused at another path refuses without calling unmount(MNT_BYFSID).
         let reused = try_unmount_freebsd_with(
@@ -3872,7 +3874,7 @@ mod tests {
             || unreachable!("must never unmount reused FSID at another path"),
             |_| unreachable!("must never unmount reused FSID at another path"),
         );
-        assert!(matches!(reused, UnmountOutcome::UnknownOwnership { .. }));
+        assert_matches!(reused, UnmountOutcome::UnknownOwnership { .. });
 
         // Absent from MNT_NOWAIT while device is still alive (competing dounmount in progress):
         // must still check MNT_BYFSID authoritatively and preserve EBUSY.
@@ -3884,10 +3886,10 @@ mod tests {
             || {},
             |_| Err(io::Error::from_raw_os_error(libc::EBUSY)),
         );
-        assert!(matches!(
+        assert_matches!(
             busy_in_progress,
-            UnmountOutcome::Refused(err) if err.raw_os_error() == Some(libc::EBUSY)
-        ));
+            UnmountOutcome::Refused(err) if err.raw_os_error() == Some(libc::EBUSY),
+        );
 
         // Absent from MNT_NOWAIT while alive, then authoritative ENOENT confirms external unmount.
         let confirmed = try_unmount_freebsd_with(
@@ -3898,10 +3900,7 @@ mod tests {
             || {},
             |_| Err(io::Error::from_raw_os_error(libc::ENOENT)),
         );
-        assert!(matches!(
-            confirmed,
-            UnmountOutcome::ConfirmedExternalUnmount
-        ));
+        assert_matches!(confirmed, UnmountOutcome::ConfirmedExternalUnmount);
 
         // Live mount with `fusefs.<subtype>` verifies order: snapshot -> is_dead -> close fd -> unmount.
         let order = std::cell::RefCell::new(Vec::new());
@@ -3927,7 +3926,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(matches!(ok, UnmountOutcome::Unmounted));
+        assert_matches!(ok, UnmountOutcome::Unmounted);
         assert_eq!(
             *order.borrow(),
             ["snapshot", "is_dead", "before_unmount", "unmount"]
@@ -3962,13 +3961,13 @@ mod tests {
             },
             || Ok(true),
         );
-        assert!(matches!(
+        assert_matches!(
             recycled,
             MountProbe::Unknown {
                 unverifiable_dead_conn: true,
                 ..
             }
-        ));
+        );
 
         // Live device checks snapshot before is_dead and verifies topmost mount at path.
         let order = std::cell::RefCell::new(Vec::new());
@@ -4008,13 +4007,13 @@ mod tests {
             },
             || Ok(false),
         );
-        assert!(matches!(
+        assert_matches!(
             overmounted,
             MountProbe::Unknown {
                 unverifiable_dead_conn: false,
                 ..
             }
-        ));
+        );
     }
 
     #[test]
@@ -4120,10 +4119,10 @@ mod tests {
             !mount_timeout.is_resolved(),
             "timed-out wait_for_capture must leave identity pending"
         );
-        assert!(matches!(
+        assert_matches!(
             mount_timeout.resolve_identity(None),
             MacOsResolution::Probe(MountProbe::Unknown { .. })
-        ));
+        );
     }
 
     #[cfg(target_os = "macos")]
