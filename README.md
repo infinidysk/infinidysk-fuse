@@ -597,8 +597,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
 ## Minimum Rust version
 
-This crate requires Rust 1.91 and uses edition 2024. To have Cargo prefer
-dependencies compatible with Rust 1.91, set `rust-version = "1.91"` in your
+This crate requires Rust 1.100 and uses edition 2024. To have Cargo prefer
+dependencies compatible with Rust 1.100, set `rust-version = "1.100"` in your
 package and use [resolver 3](https://doc.rust-lang.org/edition-guide/rust-2024/cargo-resolver.html)
 at the workspace root (the default for edition 2024 packages). If your
 lockfile already selects a dependency that requires a newer compiler,
