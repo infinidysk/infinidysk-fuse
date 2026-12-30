@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.16.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.15.0...v0.16.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** Building infinidysk-fuse now requires Rust 1.100 or newer.
+
+### Bug Fixes
+
+* **deps:** bump the cargo-minor-patch group with 4 updates ([#224](https://github.com/infinidysk/infinidysk-fuse/issues/224)) ([@dependabot](https://github.com/dependabot)[bot]) ([830fdfe](https://github.com/infinidysk/infinidysk-fuse/commit/830fdfe962d19158c77d4e91cd12dd6d6249b74d))
+
+
+### Build System
+
+* **deps:** require Rust 1.100 and trim async-io dependencies on Linux and FreeBSD ([#222](https://github.com/infinidysk/infinidysk-fuse/issues/222)) ([@hoivikaj](https://github.com/hoivikaj)) ([5c88e02](https://github.com/infinidysk/infinidysk-fuse/commit/5c88e02a253175d5d7d7954e9b749fb4f7300751))
+
 ## [0.15.0](https://github.com/infinidysk/infinidysk-fuse/compare/v0.14.0...v0.15.0) (2026-12-28)
 
 
