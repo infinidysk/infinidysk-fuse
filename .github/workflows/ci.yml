@@ -10,6 +10,7 @@ env:
   CARGO_TERM_COLOR: always
   # Only on pull requests: a new lint in stable Rust must not stop a release from `main`.
   CLIPPY_FLAGS: ${{ github.event_name == 'pull_request' && '-D warnings' || '' }}
+  CARGO_BUILD_WARNINGS: ${{ github.event_name == 'pull_request' && 'deny' || 'warn' }}
 
 jobs:
   linux:
@@ -207,6 +208,7 @@ jobs:
             sh rustup.sh -y --profile=minimal
           run: |
             . $HOME/.cargo/env || true
+            export CARGO_BUILD_WARNINGS=${{ env.CARGO_BUILD_WARNINGS }}
             rustup component add clippy
             cargo clippy --locked --all-targets --features=tokio-runtime,file-lock,unprivileged -- ${{ env.CLIPPY_FLAGS }}
             cargo clippy --locked --all-targets --features=async-io-runtime,file-lock,unprivileged -- ${{ env.CLIPPY_FLAGS }}
@@ -232,6 +234,9 @@ jobs:
     name: MinVer
     runs-on: ubuntu-latest
     needs: [linux, macos, freebsd]
+    # Check the oldest dependencies without making new nightly lints block a PR.
+    env:
+      CARGO_BUILD_WARNINGS: warn
     # On `main` this must not stop a release: it needs nightly, which can break without a change here.
     continue-on-error: ${{ github.event_name == 'push' }}
     steps:
