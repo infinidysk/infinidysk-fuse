@@ -11,6 +11,7 @@
     )
 ))]
 
+use std::assert_matches;
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -830,26 +831,23 @@ mod tokio_matrix {
                 | "1 / M driver-holder self-mount"
                 | "1 / M driver-holder non-FUSE + external stat"
                 | "(M - 1) / M driver-holder last + external stat" => {
-                    assert!(
-                        matches!(row.outcome, ProbeOutcome::Completed(_)),
-                        "expected completion for {} (M={}), got {:?}",
+                    assert_matches!(
+                        row.outcome,
+                        ProbeOutcome::Completed(_),
+                        "expected completion for {} (M={})",
                         row.shape,
-                        row.workers,
-                        row.outcome
+                        row.workers
                     );
                 }
                 "M / M all workers blocked + external stat" => {
-                    assert!(
-                        matches!(
-                            row.outcome,
-                            ProbeOutcome::Stalled {
-                                cleared_by_poke: false,
-                                recovery: "release_blockers",
-                            }
-                        ),
-                        "expected full stall recovered by releasing blockers (M={}), got {:?}",
-                        row.workers,
-                        row.outcome
+                    assert_matches!(
+                        row.outcome,
+                        ProbeOutcome::Stalled {
+                            cleared_by_poke: false,
+                            recovery: "release_blockers",
+                        },
+                        "expected full stall recovered by releasing blockers (M={})",
+                        row.workers
                     );
                 }
                 other => panic!("unexpected row shape: {other}"),
@@ -1106,31 +1104,28 @@ mod async_io_matrix {
 
         print_table(&rows);
 
-        assert!(
-            matches!(rows[0].outcome, ProbeOutcome::Completed(_)),
-            "expected control row to complete, got {:?}",
-            rows[0].outcome
+        assert_matches!(
+            rows[0].outcome,
+            ProbeOutcome::Completed(_),
+            "expected control row to complete"
         );
-        assert!(
-            matches!(rows[1].outcome, ProbeOutcome::Completed(_)),
-            "expected self-mount row to complete, got {:?}",
-            rows[1].outcome
+        assert_matches!(
+            rows[1].outcome,
+            ProbeOutcome::Completed(_),
+            "expected self-mount row to complete"
         );
-        assert!(
-            matches!(rows[2].outcome, ProbeOutcome::Completed(_)),
-            "expected non-FUSE row to complete, got {:?}",
-            rows[2].outcome
+        assert_matches!(
+            rows[2].outcome,
+            ProbeOutcome::Completed(_),
+            "expected non-FUSE row to complete"
         );
-        assert!(
-            matches!(
-                rows[3].outcome,
-                ProbeOutcome::Stalled {
-                    cleared_by_poke: false,
-                    recovery: "release_blockers",
-                }
-            ),
-            "expected all-blocked row to recover by releasing blockers, got {:?}",
-            rows[3].outcome
+        assert_matches!(
+            rows[3].outcome,
+            ProbeOutcome::Stalled {
+                cleared_by_poke: false,
+                recovery: "release_blockers",
+            },
+            "expected all-blocked row to recover by releasing blockers"
         );
         for row in &rows {
             assert!(

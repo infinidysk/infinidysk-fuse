@@ -1,0 +1,3 @@
+[registry]
+# Match the Dependabot cooldown for local updates and the MinVer job.
+global-min-publish-age = "7 days"

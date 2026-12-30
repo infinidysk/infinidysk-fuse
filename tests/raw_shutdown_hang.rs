@@ -11,6 +11,7 @@
         all(feature = "async-io-runtime", not(feature = "tokio-runtime")),
     )
 ))]
+use std::assert_matches;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
@@ -515,8 +516,9 @@ fn drop_handle(runtime: Runtime, path: &Path) {
     let answered_before_destroy = !state.destroyed.load(Ordering::SeqCst);
     let late = late.expect_err("the session no longer serves reads");
     // Linux v7.0 `fuse_read_folio` drops the error of the reply, and the page cache reports EIO.
-    assert!(
-        matches!(late.raw_os_error(), Some(libc::ENOTCONN | libc::EIO)),
+    assert_matches!(
+        late.raw_os_error(),
+        Some(libc::ENOTCONN | libc::EIO),
         "{late}"
     );
     let late_lookup = late_lookup.expect_err("the session no longer serves lookups");

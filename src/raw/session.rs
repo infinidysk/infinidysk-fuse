@@ -5,6 +5,8 @@ use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::IoSlice;
 use std::io::Result as IoResult;
+#[cfg(target_os = "linux")]
+use std::mem::DropGuard;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::ops::ControlFlow;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1520,37 +1522,14 @@ fn spawn_abandoned_outcome_finish(
     }
 }
 
-/// Unwind-safe rollback guard for a new Linux mount. On error, panic or cancel before `disarm`,
-/// verifies ownership in the calling thread's mount namespace, closes `/dev/fuse`, and detaches
-/// only if the newly created mount is still ours.
+/// On error, panic or cancellation before `DropGuard::dismiss`, verify ownership in the calling
+/// thread's mount namespace, close `/dev/fuse` and detach only if the mount is still ours.
 #[cfg(target_os = "linux")]
-struct MountRollback {
-    state: Option<(OsMount, Arc<std::os::fd::OwnedFd>)>,
-}
-
-#[cfg(target_os = "linux")]
-impl MountRollback {
-    fn new(os_mount: OsMount, fuse_fd: Arc<std::os::fd::OwnedFd>) -> Self {
-        Self {
-            state: Some((os_mount, fuse_fd)),
-        }
-    }
-
-    fn disarm(mut self) -> OsMount {
-        self.state
-            .take()
-            .expect("rollback guard is constructed with Some and disarm consumes self")
-            .0
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for MountRollback {
-    fn drop(&mut self) {
-        if let Some((os_mount, fuse_fd)) = self.state.take() {
-            os_mount.rollback_failed_mount(fuse_fd);
-        }
-    }
+fn rollback_on_drop(
+    os_mount: OsMount,
+    fuse_fd: Arc<std::os::fd::OwnedFd>,
+) -> DropGuard<OsMount, impl FnOnce(OsMount)> {
+    DropGuard::new(os_mount, move |mount| mount.rollback_failed_mount(fuse_fd))
 }
 
 /// Runs `mount` on its own thread and returns its result. If this future is dropped first, that
@@ -2698,14 +2677,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
             let fuse_fd = Arc::new(mount_with_helper(&helper, &options, &path)?);
             let os_mount = OsMount::capture_linux(path, pre_mount, fuse_fd.as_fd(), true);
-            let rollback = MountRollback::new(os_mount, fuse_fd.clone());
+            let rollback = rollback_on_drop(os_mount, fuse_fd.clone());
             let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, unmount_notify)?;
             // The connection drops first, so the rollback closes the last copy of the device.
             Ok((fuse_connection, rollback))
         })
         .await?;
 
-        let mount_target = MountTarget::Os(Box::new(rollback.disarm()));
+        let mount_target = MountTarget::Os(Box::new(DropGuard::dismiss(rollback)));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
         let connection_weak = Arc::downgrade(&connection);
@@ -2769,9 +2748,9 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         let os_mount =
             OsMount::capture_linux(canonical_path.clone(), pre_mount, fuse_fd.as_fd(), false);
-        let rollback = MountRollback::new(os_mount, fuse_fd.clone());
+        let rollback = rollback_on_drop(os_mount, fuse_fd.clone());
         let fuse_connection = FuseConnection::from_mounted_fd(fuse_fd, notify.clone())?;
-        let mount_target = MountTarget::Os(Box::new(rollback.disarm()));
+        let mount_target = MountTarget::Os(Box::new(DropGuard::dismiss(rollback)));
         let reads = fuse_connection.blocking_reads();
         let connection = Arc::new(fuse_connection);
         let connection_weak = Arc::downgrade(&connection);

@@ -6,6 +6,7 @@
 //! `fuse_dev_release`). Until the device closes, every request needs an answer.
 
 use std::io::{IoSlice, IoSliceMut};
+use std::mem::DropGuard;
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,18 +33,10 @@ const MAX_DATA_SIZE: usize = 0x7fff_f000;
 
 /// Runs `work` while another thread rejects requests, so `work` cannot wait for one forever.
 pub(crate) fn reject_during<T>(fd: BorrowedFd<'_>, work: impl FnOnce() -> T) -> T {
-    /// Also ends the thread when `work` panics, because the scope waits for it.
-    struct Finish<'a>(&'a AtomicBool);
-
-    impl Drop for Finish<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let _finish = Finish(&finished);
+        // Signal the thread before the scope joins it, even if `work` panics.
+        let _finish = DropGuard::new(&finished, |finished| finished.store(true, Ordering::SeqCst));
         let spawned = std::thread::Builder::new()
             .name("fuse-reject".into())
             .spawn_scoped(scope, || {
